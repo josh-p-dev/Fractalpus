@@ -13,8 +13,11 @@ transports:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import fnmatch
 import hashlib
+import hmac
 import importlib
 import ipaddress
 import json
@@ -1134,12 +1137,304 @@ def run_depot_pack(
     }
 
 
+_PQC_ENVELOPE_INDICATORS: frozenset[str] = frozenset(
+    {
+        "envelope",
+        "pqc_envelope",
+        "signature_envelope",
+        "alg",
+        "sig_b64",
+        "signature_b64",
+        "signature",
+        "sha384",
+        "payload_digest",
+        "digest_alg",
+        "key_id",
+        "public_key",
+        "public_key_b64",
+        "pubkey",
+        "pubkey_b64",
+    }
+)
+
+_ENVELOPE_META_KEYS: frozenset[str] = frozenset(
+    {
+        "alg",
+        "sig_b64",
+        "signature_b64",
+        "signature",
+        "sha384",
+        "payload_digest",
+        "digest_alg",
+        "key_id",
+        "created_utc",
+        "public_key",
+        "public_key_b64",
+        "pubkey",
+        "pubkey_b64",
+    }
+)
+
+
+def _decode_key_material(raw: bytes | str | Path | None) -> tuple[bytes | None, str | None]:
+    """Decode public key material from bytes, file path, base64, or hex."""
+    if raw is None:
+        return None, None
+    if isinstance(raw, bytes):
+        return (raw, None) if raw else (None, "Empty public key bytes.")
+    if isinstance(raw, Path):
+        try:
+            data = raw.read_bytes()
+        except OSError as exc:
+            return None, f"Failed to read public key file: {exc}"
+        if not data:
+            return None, "Empty public key file."
+        try:
+            text = data.decode("ascii").strip()
+        except UnicodeDecodeError:
+            return data, None
+        return _decode_key_material(text)
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None, "Empty public key string."
+        candidate_path = Path(cleaned)
+        try:
+            if candidate_path.is_file():
+                return _decode_key_material(candidate_path)
+        except OSError:
+            pass
+        try:
+            decoded = base64.b64decode(cleaned.encode("ascii"), validate=True)
+            if decoded:
+                return decoded, None
+        except (ValueError, binascii.Error, UnicodeEncodeError):
+            pass
+        try:
+            decoded_hex = bytes.fromhex(cleaned)
+            if decoded_hex:
+                return decoded_hex, None
+        except ValueError:
+            pass
+        return None, "Malformed public key encoding (expected file path, base64, or hex)."
+    return None, f"Unsupported public key type: {type(raw).__name__}"
+
+
+def _extract_pqc_fields(
+    manifest: Mapping[str, Any],
+) -> tuple[bool, dict[str, Any] | None, Any, str | None]:
+    """Detect whether ``manifest`` carries PQC/signature fields.
+
+    Returns ``(has_pqc_fields, envelope_dict, payload, error)``.
+    """
+    has_indicator = any(k in manifest for k in _PQC_ENVELOPE_INDICATORS)
+    schema_ver = str(manifest.get("schema_version") or "").strip().lower()
+    if schema_ver.startswith("pack_envelope"):
+        has_indicator = True
+    if not has_indicator:
+        return False, None, manifest, None
+
+    for nested_key in ("envelope", "pqc_envelope", "signature_envelope"):
+        if nested_key in manifest:
+            raw_env = manifest[nested_key]
+            if not isinstance(raw_env, Mapping):
+                return True, None, None, f"Field '{nested_key}' must be a JSON object."
+            env_dict = dict(raw_env)
+            if "payload" in manifest:
+                payload: Any = manifest["payload"]
+            else:
+                payload = {
+                    k: v
+                    for k, v in manifest.items()
+                    if k not in {nested_key, "public_key", "public_key_b64", "pubkey", "pubkey_b64"}
+                }
+            return True, env_dict, payload, None
+
+    env_dict = {
+        "schema_version": str(manifest.get("schema_version") or "pack_envelope.v2"),
+        "alg": str(manifest.get("alg") or ""),
+        "digest_alg": str(manifest.get("digest_alg") or "sha384"),
+        "payload_digest": str(manifest.get("payload_digest") or manifest.get("sha384") or ""),
+        "key_id": str(manifest.get("key_id") or ""),
+        "signature_b64": str(
+            manifest.get("signature_b64")
+            or manifest.get("sig_b64")
+            or manifest.get("signature")
+            or ""
+        ),
+        "created_utc": str(manifest.get("created_utc") or ""),
+    }
+    if "payload" in manifest:
+        payload = manifest["payload"]
+    else:
+        payload = {k: v for k, v in manifest.items() if k not in _ENVELOPE_META_KEYS}
+    return True, env_dict, payload, None
+
+
+def _verify_pqc_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    source_label: str,
+    public_key: bytes | str | Path | None = None,
+) -> dict[str, Any]:
+    """Fail-closed FIPS 205 SLH-DSA + SHA-384 verification for signed manifests."""
+    def _fail(verdict: str, error: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "target": source_label,
+            "installed": is_depot_available(),
+            "calls_ssdepot": True,
+            "verified": False,
+            "signature_verified": False,
+            "verdict": verdict,
+            "error": error,
+            **extra,
+        }
+
+    _, env_dict, payload, extract_err = _extract_pqc_fields(manifest)
+    if extract_err is not None or env_dict is None:
+        return _fail("INVALID_ENVELOPE", extract_err or "Malformed PQC envelope.")
+
+    pqc_env_mod = safe_import_subpackage("verification.pqc_envelope")
+    if pqc_env_mod is None:
+        return _fail(
+            "PQC_VERIFIER_UNAVAILABLE",
+            f"smartscript_depot.verification.pqc_envelope is unavailable. {MISSING_DEPOT_HINT}",
+            installed=False,
+            calls_ssdepot=False,
+            missing_hint=MISSING_DEPOT_HINT,
+        )
+
+    verify_fn = getattr(pqc_env_mod, "verify_pack_envelope", None)
+    compute_digest_fn = getattr(pqc_env_mod, "compute_payload_digest", None)
+    approved_sigs = getattr(pqc_env_mod, "APPROVED_SIGNATURE_ALGS", frozenset())
+    approved_digests = getattr(pqc_env_mod, "APPROVED_DIGEST_ALGS", frozenset())
+    deprecated_algs = getattr(pqc_env_mod, "DEPRECATED_ALGS", frozenset())
+
+    if not callable(verify_fn) or not callable(compute_digest_fn):
+        return _fail(
+            "PQC_VERIFIER_UNAVAILABLE",
+            "smartscript_depot.verification.pqc_envelope is missing verify_pack_envelope/compute_payload_digest.",
+        )
+
+    norm_alg = str(env_dict.get("alg") or "").strip().lower()
+    norm_digest = str(env_dict.get("digest_alg") or "sha384").strip().lower()
+    sig_b64 = str(
+        env_dict.get("signature_b64")
+        or env_dict.get("sig_b64")
+        or env_dict.get("signature")
+        or ""
+    ).strip()
+    claimed_digest = str(
+        env_dict.get("payload_digest") or env_dict.get("sha384") or ""
+    ).strip()
+
+    if not norm_alg:
+        return _fail("MISSING_ALG", "PQC envelope is missing required 'alg' field.")
+    if norm_alg in deprecated_algs:
+        return _fail("DEPRECATED_ALG_BLOCKED", f"Deprecated signature algorithm blocked: {norm_alg!r}.")
+    if approved_sigs and norm_alg not in {str(a).lower() for a in approved_sigs}:
+        return _fail("UNSUPPORTED_ALG", f"Unsupported signature algorithm: {norm_alg!r}.")
+    if approved_digests and norm_digest not in {str(a).lower() for a in approved_digests}:
+        return _fail("UNSUPPORTED_DIGEST_ALG", f"Unsupported digest algorithm: {norm_digest!r}.")
+    if not sig_b64:
+        return _fail("MISSING_SIGNATURE", "PQC envelope is missing required signature.")
+    if not claimed_digest:
+        return _fail("MISSING_DIGEST", "PQC envelope is missing required payload digest.")
+
+    try:
+        sig_bytes = base64.b64decode(sig_b64.encode("ascii"), validate=True)
+        if not sig_bytes:
+            return _fail("SIGNATURE_INVALID", "Signature decoded to empty bytes.")
+    except (ValueError, binascii.Error, UnicodeEncodeError) as exc:
+        return _fail("SIGNATURE_INVALID", f"Malformed base64 signature: {exc}")
+
+    try:
+        computed_digest = str(compute_digest_fn(payload, digest_alg=norm_digest))
+    except Exception as exc:
+        return _fail("DIGEST_ERROR", f"Failed to compute payload digest: {exc}")
+
+    if not hmac.compare_digest(computed_digest.lower(), claimed_digest.lower()):
+        return _fail(
+            "DIGEST_MISMATCH",
+            f"Payload {norm_digest} digest mismatch (expected {claimed_digest!r}, got {computed_digest!r}).",
+            alg=norm_alg,
+            digest_alg=norm_digest,
+            payload_digest=computed_digest,
+        )
+
+    raw_pk: bytes | str | Path | None = public_key
+    if raw_pk is None:
+        for container in (manifest, env_dict):
+            for pk_key in ("public_key_b64", "pubkey_b64", "public_key", "pubkey"):
+                val = container.get(pk_key)
+                if val is not None and val != "":
+                    raw_pk = val
+                    break
+            if raw_pk is not None:
+                break
+
+    pk_bytes, pk_err = _decode_key_material(raw_pk)
+    if pk_err is not None:
+        return _fail("INVALID_PUBLIC_KEY", pk_err, alg=norm_alg, digest_alg=norm_digest)
+    if pk_bytes is None:
+        return _fail(
+            "MISSING_PUBLIC_KEY",
+            "Public key is required to verify FIPS 205 SLH-DSA signature (pass --public-key or embed public_key_b64).",
+            alg=norm_alg,
+            digest_alg=norm_digest,
+        )
+
+    normalized_env = {
+        "schema_version": str(env_dict.get("schema_version") or "pack_envelope.v2"),
+        "alg": norm_alg,
+        "digest_alg": norm_digest,
+        "payload_digest": claimed_digest,
+        "key_id": str(env_dict.get("key_id") or ""),
+        "signature_b64": sig_b64,
+        "created_utc": str(env_dict.get("created_utc") or ""),
+    }
+
+    try:
+        env_res = verify_fn(payload, normalized_env, public_key=pk_bytes, pqc_strict=True)
+    except Exception as exc:
+        return _fail("SIGNATURE_INVALID", f"PQC verification raised {type(exc).__name__}: {exc}")
+
+    res_dict = env_res.to_dict() if callable(getattr(env_res, "to_dict", None)) else _to_plain(env_res)
+    if not bool(getattr(env_res, "ok", False)):
+        err_code = str(getattr(env_res, "error", None) or "SIGNATURE_INVALID")
+        return _fail(
+            err_code,
+            f"FIPS 205 PQC signature verification failed: {err_code}",
+            alg=norm_alg,
+            digest_alg=norm_digest,
+            pqc_verification=res_dict,
+        )
+
+    return {
+        "ok": True,
+        "target": source_label,
+        "installed": True,
+        "calls_ssdepot": True,
+        "verified": True,
+        "signature_verified": True,
+        "verdict": "VERIFIED",
+        "alg": norm_alg,
+        "digest_alg": norm_digest,
+        "key_id": normalized_env["key_id"],
+        "payload_digest": computed_digest,
+        "pqc_verification": res_dict,
+    }
+
+
 def verify_depot_pack(
     target: str | Path,
     *,
     policy: Mapping[str, Any] | None = None,
+    allow_unsigned: bool = False,
+    public_key: bytes | str | Path | None = None,
 ) -> dict[str, Any]:
-    """Verify a pack manifest file or pack id, using ``verify_manifest_certificate`` when available."""
+    """Verify a pack manifest file or pack id with fail-closed PQC enforcement."""
     target_path = Path(target)
     manifest: Mapping[str, Any] | None = None
     source_label = str(target)
@@ -1152,6 +1447,7 @@ def verify_depot_pack(
                 "ok": False,
                 "target": source_label,
                 "verified": False,
+                "signature_verified": False,
                 "verdict": "INVALID_JSON",
                 "error": f"{type(exc).__name__}: {exc}",
             }
@@ -1160,6 +1456,7 @@ def verify_depot_pack(
                 "ok": False,
                 "target": source_label,
                 "verified": False,
+                "signature_verified": False,
                 "verdict": "INVALID_SCHEMA",
                 "error": "Expected JSON object manifest.",
             }
@@ -1174,16 +1471,58 @@ def verify_depot_pack(
         except Exception:
             manifest = None
 
+    if manifest is None:
+        return {
+            "ok": False,
+            "target": source_label,
+            "installed": is_depot_available(),
+            "calls_ssdepot": False,
+            "verified": False,
+            "signature_verified": False,
+            "verdict": "NOT_FOUND",
+            "error": f"Pack manifest not found: {source_label}",
+            **({"missing_hint": MISSING_DEPOT_HINT} if not is_depot_available() else {}),
+        }
+
+    # If the manifest carries ANY PQC/signature/digest fields, ALWAYS enforce
+    # strict fail-closed cryptographic verification (even if allow_unsigned=True).
+    has_pqc, _, _, _ = _extract_pqc_fields(manifest)
+    if has_pqc:
+        return _verify_pqc_manifest(
+            manifest,
+            source_label=source_label,
+            public_key=public_key,
+        )
+
+    # Genuinely unsigned manifest: fail closed by default.
+    if not allow_unsigned:
+        return {
+            "ok": False,
+            "target": source_label,
+            "installed": is_depot_available(),
+            "calls_ssdepot": False,
+            "verified": False,
+            "signature_verified": False,
+            "verdict": "UNSIGNED",
+            "error": (
+                "Pack manifest is unsigned; cryptographic signature verification is required "
+                "(pass --allow-unsigned for static preview only)."
+            ),
+        }
+
+    # Explicit --allow-unsigned preview: static inspection only, NEVER verified=True
+    # and NEVER signature_verified=True.
     if is_depot_available():
         try:
-            cert_res = verify_manifest_certificate(
-                manifest if manifest is not None else target,
-                policy=policy,
-            )
+            cert_res = verify_manifest_certificate(manifest, policy=policy)
+            static_ok = bool(cert_res.get("verified"))
             return {
-                "ok": bool(cert_res.get("verified")),
-                "target": source_label,
                 **cert_res,
+                "ok": static_ok,
+                "target": source_label,
+                "verified": False,
+                "signature_verified": False,
+                "verdict": "UNSIGNED_PREVIEW_OK" if static_ok else str(cert_res.get("verdict") or "VIOLATION"),
             }
         except Exception as exc:
             return {
@@ -1192,49 +1531,39 @@ def verify_depot_pack(
                 "installed": True,
                 "calls_ssdepot": True,
                 "verified": False,
-                "verdict": "NOT_FOUND" if isinstance(exc, FileNotFoundError) else "ERROR",
+                "signature_verified": False,
+                "verdict": "ERROR",
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
-    # Absent smartscript_depot: validate locally via pack_loader if manifest loaded
-    if manifest is not None:
-        try:
-            from fractalpus.smartscripts.pack_loader import validate_pack_manifest
+    try:
+        from fractalpus.smartscripts.pack_loader import validate_pack_manifest
 
-            validation = validate_pack_manifest(manifest)
-            ok = bool(validation.get("ok"))
-            return {
-                "ok": ok,
-                "target": source_label,
-                "installed": False,
-                "calls_ssdepot": False,
-                "verified": ok,
-                "verdict": "VALID_LOCAL" if ok else "INVALID_SCHEMA",
-                "validation": _to_plain(validation),
-                "missing_hint": MISSING_DEPOT_HINT,
-            }
-        except Exception as exc:
-            return {
-                "ok": False,
-                "target": source_label,
-                "installed": False,
-                "calls_ssdepot": False,
-                "verified": False,
-                "verdict": "UNAVAILABLE",
-                "error": f"{type(exc).__name__}: {exc}",
-                "missing_hint": MISSING_DEPOT_HINT,
-            }
-
-    return {
-        "ok": False,
-        "target": source_label,
-        "installed": False,
-        "calls_ssdepot": False,
-        "verified": False,
-        "verdict": "NOT_FOUND",
-        "error": f"Pack manifest not found: {source_label}",
-        "missing_hint": MISSING_DEPOT_HINT,
-    }
+        validation = validate_pack_manifest(manifest)
+        static_ok = bool(validation.get("ok"))
+        return {
+            "ok": static_ok,
+            "target": source_label,
+            "installed": False,
+            "calls_ssdepot": False,
+            "verified": False,
+            "signature_verified": False,
+            "verdict": "UNSIGNED_PREVIEW_OK" if static_ok else "INVALID_SCHEMA",
+            "validation": _to_plain(validation),
+            "missing_hint": MISSING_DEPOT_HINT,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "target": source_label,
+            "installed": False,
+            "calls_ssdepot": False,
+            "verified": False,
+            "signature_verified": False,
+            "verdict": "UNAVAILABLE",
+            "error": f"{type(exc).__name__}: {exc}",
+            "missing_hint": MISSING_DEPOT_HINT,
+        }
 
 
 # ---------------------------------------------------------------------------

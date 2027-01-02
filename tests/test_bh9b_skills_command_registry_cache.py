@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -52,13 +53,14 @@ def test_warm_cache_hit_skips_frontmatter_and_glob(tmp_path: Path, monkeypatch: 
     assert first == uncached
     assert cache_path.is_file()
 
-    parse_calls = 0
-    orig_parse = help_cmd._parse_frontmatter
+    read_calls = 0
+    orig_read_text = Path.read_text
 
-    def _counting_parse(text: str) -> tuple[dict[str, Any], str]:
-        nonlocal parse_calls
-        parse_calls += 1
-        return orig_parse(text)
+    def _counting_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal read_calls
+        if skills_dir in self.parents and self.name == "SKILL.md":
+            read_calls += 1
+        return orig_read_text(self, *args, **kwargs)
 
     glob_calls = 0
     orig_glob = Path.glob
@@ -69,12 +71,12 @@ def test_warm_cache_hit_skips_frontmatter_and_glob(tmp_path: Path, monkeypatch: 
             glob_calls += 1
         return orig_glob(self, pattern)
 
-    monkeypatch.setattr(help_cmd, "_parse_frontmatter", _counting_parse)
+    monkeypatch.setattr(Path, "read_text", _counting_read_text)
     monkeypatch.setattr(Path, "glob", _counting_glob)
 
     second = help_cmd._discover_skills(alias_map, skills_dir=skills_dir, cache_path=cache_path)
     assert second == uncached
-    assert parse_calls == 0
+    assert read_calls == 0
     assert glob_calls == 0
 
 
@@ -233,9 +235,14 @@ def test_fingerprint_and_skill_config_warmup(tmp_path: Path) -> None:
     fp = compute_registry_fingerprint(skills_dir, commands_dir)
     assert fp["skills_count"] == 1
     assert fp["commands_count"] == 1
-    assert len(fp["skills"]) == 96  # SHA-384 hex length
-    assert len(fp["commands"]) == 96
-    assert len(fp["combined"]) == 96
+    expected_digest_len = hashlib.sha384().digest_size * 2
+    hex_chars = set("0123456789abcdef")
+    for key in ("skills", "commands", "combined"):
+        digest = fp[key]
+        assert isinstance(digest, str)
+        assert len(digest) == expected_digest_len
+        assert set(digest) <= hex_chars
+    assert fp["combined"] == hashlib.sha384(f"skills:{fp['skills']}|commands:{fp['commands']}".encode()).hexdigest()
 
     default_path = default_cache_path(tmp_path)
     assert default_path == tmp_path / ".ops" / "cache" / "registry_index.json"

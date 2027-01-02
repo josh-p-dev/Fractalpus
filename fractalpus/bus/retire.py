@@ -796,6 +796,58 @@ def schedule_deferred_retire_sweeps(
     return thread
 
 
+def _schedule_closed_loop_retire_outcomes(
+    *,
+    target_ops: pathlib.Path,
+    repo_root: pathlib.Path | None,
+    retired_cids: Sequence[str],
+    slot: str = "",
+    wave_id: str = "",
+    shifts_dir: pathlib.Path | str | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> threading.Thread:
+    """Schedule closed-loop retire outcome recording on a tracked daemon thread."""
+    global _DEFERRED_SWEEP_SCHEDULED
+    cids_snapshot = [str(c).strip() for c in retired_cids if str(c).strip()]
+    ctx_snapshot = dict(context) if isinstance(context, Mapping) else None
+
+    def _runner() -> None:
+        global _DEFERRED_SWEEP_COMPLETED
+        try:
+            _record_closed_loop_retire_outcomes(
+                target_ops=target_ops,
+                repo_root=repo_root,
+                retired_cids=cids_snapshot,
+                slot=slot,
+                wave_id=wave_id,
+                shifts_dir=shifts_dir,
+                context=ctx_snapshot,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-open background thread
+            _log_degraded_hook(
+                "deferred_closed_loop_retire_outcomes",
+                exc,
+                ops_dir=target_ops,
+            )
+        finally:
+            cur = threading.current_thread()
+            with _DEFERRED_SWEEP_LOCK:
+                _DEFERRED_SWEEP_COMPLETED += 1
+                if cur in _DEFERRED_SWEEP_THREADS:
+                    _DEFERRED_SWEEP_THREADS.remove(cur)
+
+    thread = threading.Thread(
+        target=_runner,
+        name="bus-retire-closed-loop-outcomes",
+        daemon=True,
+    )
+    with _DEFERRED_SWEEP_LOCK:
+        _DEFERRED_SWEEP_SCHEDULED += 1
+        _DEFERRED_SWEEP_THREADS.append(thread)
+    thread.start()
+    return thread
+
+
 def drain_deferred_retire_sweeps(timeout: float = 10.0) -> int:
     """Join currently tracked deferred retire sweep threads up to ``timeout`` seconds."""
     with _DEFERRED_SWEEP_LOCK:
@@ -1049,17 +1101,30 @@ def _run_post_retire_hooks(
             )
             if pre_card:
                 outcome_ctx["retired_card"] = pre_card
-        outcomes = _record_closed_loop_retire_outcomes(
-            target_ops=target_ops,
-            repo_root=pathlib.Path(repo_root),
-            retired_cids=list(retired_cids or ()),
-            slot=slot,
-            wave_id=wave_id or "",
-            shifts_dir=eff_shifts_dir,
-            context=outcome_ctx,
-        )
-        if isinstance(result, dict):
-            result["closed_loop_outcomes"] = outcomes
+        if _should_run_sync_retire_sweeps(context):
+            outcomes = _record_closed_loop_retire_outcomes(
+                target_ops=target_ops,
+                repo_root=pathlib.Path(repo_root),
+                retired_cids=list(retired_cids or ()),
+                slot=slot,
+                wave_id=wave_id or "",
+                shifts_dir=eff_shifts_dir,
+                context=outcome_ctx,
+            )
+            if isinstance(result, dict):
+                result["closed_loop_outcomes"] = outcomes
+        else:
+            _schedule_closed_loop_retire_outcomes(
+                target_ops=target_ops,
+                repo_root=pathlib.Path(repo_root),
+                retired_cids=list(retired_cids or ()),
+                slot=slot,
+                wave_id=wave_id or "",
+                shifts_dir=eff_shifts_dir,
+                context=outcome_ctx,
+            )
+            if isinstance(result, dict):
+                result["closed_loop_outcomes"] = {"deferred": True, "scheduled": True}
     return result
 
 
@@ -1159,13 +1224,14 @@ def cmd_retire(args: argparse.Namespace) -> int:
     raw_root = getattr(args, "repo_root", None) or getattr(args, "repo", None)
     raw_ops = getattr(args, "ops_dir", None)
     handoff_text = str(getattr(args, "handoff", None) or getattr(args, "message", None) or "")
-    _run_retire_smartscript_and_s2_hooks(
-        repo_root=pathlib.Path(raw_root) if raw_root else None,
-        ops_dir=pathlib.Path(raw_ops) if raw_ops else None,
-        handoff_text=handoff_text,
-        dry_run=bool(getattr(args, "dry_run", False)),
-        emit_receipt=False,
-    )
+    if len(handoff_text) > 1200:
+        _run_retire_smartscript_and_s2_hooks(
+            repo_root=pathlib.Path(raw_root) if raw_root else None,
+            ops_dir=pathlib.Path(raw_ops) if raw_ops else None,
+            handoff_text=handoff_text,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            emit_receipt=False,
+        )
     target_level = _resolve_retire_target_level(args)
     if target_level == "l0":
         # L0 -> L0 shift rotations MUST stay strictly non-recursive so active L1/L2/L3 trees survive.

@@ -151,7 +151,8 @@ class BusStateStore:
         conn = sqlite3.connect(str(self.db_path), timeout=timeout_s)
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms};")
-        conn.execute("PRAGMA journal_mode=WAL;")
+        if not self._initialized:
+            conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
@@ -727,6 +728,9 @@ def project_card_json(
     return store.project_card_json(conversation_id, shifts_dir=shifts_dir)
 
 
+_INITIALIZED_DB_PATHS: set[str] = set()
+
+
 def record_bus_event_safe(
     event_type: str,
     *,
@@ -739,7 +743,14 @@ def record_bus_event_safe(
 ) -> int | None:
     """Best-effort event append that returns the event ID or ``None`` on error."""
     try:
-        store = get_state_store(db_path=db_path, ops_dir=ops_dir)
+        resolved_path = Path(db_path) if db_path is not None else default_state_db_path(ops_dir)
+        key = str(resolved_path.resolve())
+        store = BusStateStore(db_path=resolved_path, ops_dir=ops_dir)
+        if key in _INITIALIZED_DB_PATHS and resolved_path.is_file():
+            store._initialized = True
+        else:
+            store.initialize()
+            _INITIALIZED_DB_PATHS.add(key)
         return store.append_event(
             event_type,
             conversation_id=conversation_id,

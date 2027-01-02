@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.76] - 2027-01-02
+
+**Pure-Blood `backpressure_s0` (`GG #9098`), Atomic UTF-8 BOM-Free `DONE.json` Guard (`HJ-1 #9370`), 100K-Node Upgrade Soak (`GO-3`), `HP #9343` (3/3), `HN #9318` (3/3), `HL-2/3`, `HO-3` & `HR-1`** (**33/33 consecutive published green micro-releases!**) shipping **12 merged commits** since `v5.21.75`!
+
+### Added & Fixed — Pure-Blood `backpressure_s0` (`GG #9098`), BOM-Free `DONE.json` Guard (`HJ-1`) & Scale Soak (`GO-3`)
+- **`GG-1` Pure-Blood `backpressure_s0` (`#9099`, `#9313`):** Native Blood S0 `429`/`Retry-After` pacing crate wired into `fractalpus-native` (completing **`GG #9098` 3/3**).
+- **`HJ-1` Atomic UTF-8 BOM-Free `DONE.json` Auto-Stripper & Guard (`#9282`, `#9370`):** Eliminates PowerShell 5.1 UTF-8 BOM failures in `fractalpus census` (completing **`HJ #9279` 3/3**).
+- **`GO-3` 100K-Node Fleet Upgrade Soak Crucible (`#9175`, `#9390`):** Large-scale fleet upgrade soak and convergence crucible.
+
+### Added & Refactored — Provenance, WAL Failover, Release Bundle Parity (`HP #9343`), Board (`HN #9318`), Quota/Ledger (`HL`), Strangler (`HO-3`) & RSI (`HR-1`)
+- **`HP-1`, `HP-2` & `HP-3` (`#9346` `#9364`, `#9348` `#9368`, `#9350` `#9371`):** PR-origin provenance & fork-boundary SHA-384 verifier, SQLite-WAL contention & writer-starvation failover verifier, and release asset bundle wheel/sdist & SHA-384 manifest parity verifier (**Epic `HP #9343` 3/3**).
+- **`HN-1` & `HN-3` (`#9320` `#9347`, `#9322` `#9344`):** Roadmap track-layer transition & invariant verifier and native work-market portal claim & disjointness verifier (completing **`HN #9318` 3/3**).
+- **`HL-2` & `HL-3` (`#9327` `#9340`, `#9328` `#9341`):** CNSA 2.0 tenant quota isolation SHA-384 verifier and SHA-384 convergence receipt-ledger chain verifier.
+- **`HO-3` & `HR-1` (`#9331` `#9363`, `#9351` `#9365`):** `wire_protocol` & `jev_s1_adapter` strangler-fig helper decomposition and RSI experiment reproducibility & SHA-384 receipt verifier.
+
 ## [5.21.75] - 2027-01-01
 
 **P0 `claude -p` Downstream Superpower (`CL #9296` 3/3) + `GZ`/`HC`/`HD`/`HF`/`GX`/`HG` Completions, `GG-2/3`, `HH-2`, `HJ-2/3` & `HB-2`** (**32/32 consecutive published green micro-releases!**) shipping **24 merged commits** since `v5.21.74`!

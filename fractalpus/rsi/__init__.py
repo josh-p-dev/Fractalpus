@@ -14,6 +14,7 @@ _SUBMODULES: tuple[str, ...] = (
     "harvest",
     "harvest_evidence_verifier",
     "retire",
+    "retire_safety_verifier",
     "adapter",
     "cli",
     "anomaly_and_synthesis",
@@ -25,6 +26,7 @@ _SUBMODULES: tuple[str, ...] = (
     "experiment",
     "loop",
     "pareto_evolver",
+    "pareto_evolver_verifier",
     "policy_mutator",
     "reflective_mutator",
     "scar_compiler",
@@ -89,9 +91,19 @@ _SYMBOL_MAP: dict[str, tuple[str, str]] = {
     "verify_record_digest": (".harvest_evidence_verifier", "verify_record_digest"),
     # retire
     "audit_retirements": (".retire", "audit_retirements"),
+    # retire_safety_verifier
+    "verify_retire_candidate": (".retire_safety_verifier", "verify_retire_candidate"),
+    "verify_retire_batch": (".retire_safety_verifier", "verify_retire_batch"),
     # adapter
     "on_launch_brief": (".adapter", "on_launch_brief"),
     "on_retire_closeout": (".adapter", "on_retire_closeout"),
+    # pareto_evolver_verifier
+    "VerifierFinding": (".pareto_evolver_verifier", "VerifierFinding"),
+    "FrontierVerificationReport": (".pareto_evolver_verifier", "FrontierVerificationReport"),
+    "PromotionCheckResult": (".pareto_evolver_verifier", "PromotionCheckResult"),
+    "verify_frontier": (".pareto_evolver_verifier", "verify_frontier"),
+    "verify_candidate_promotion": (".pareto_evolver_verifier", "verify_candidate_promotion"),
+    "verify_frontier_transition": (".pareto_evolver_verifier", "verify_frontier_transition"),
 }
 
 __all__ = [*_SUBMODULES, *_SYMBOL_MAP.keys()]

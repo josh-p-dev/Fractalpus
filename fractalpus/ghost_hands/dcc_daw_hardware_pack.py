@@ -289,6 +289,21 @@ def validate_studio_step_purity(step: StudioStep) -> None:
             ),
         )
 
+    from fractalpus.ghost_hands.dcc_daw_pack_canon_verifier import (
+        scan_step_canon_bypasses,
+    )
+
+    findings = scan_step_canon_bypasses(step)
+    if findings:
+        first = findings[0]
+        raise CanonLawViolationError(
+            first.family,
+            (
+                f"Canon Law 1 violation in step {step.step_id!r}: "
+                f"forbidden bypass {first.family!r} ({first.evidence!r}) in {first.field_name}"
+            ),
+        )
+
 
 def _check_artifact_receipt(path: str | None) -> bool:
     if not path:
@@ -610,8 +625,25 @@ def run_studio_hardware_pack(
     vision_model: str = HOSTED_JEV_MODEL_ID,
     planner_model: str = DEFAULT_DEEPSEEK_PLANNER_MODEL,
     min_pixel_delta: float = 0.0001,
+    verify_manifest_sha384: str | None = None,
 ) -> StudioPackResult:
     """Execute a :class:`StudioWorkflowPack` through the 4-gear hardware loop."""
+    if verify_manifest_sha384 is not None:
+        from fractalpus.ghost_hands.dcc_daw_pack_canon_verifier import (
+            enforce_studio_pack_canon,
+        )
+
+        enforce_studio_pack_canon(
+            pack,
+            expected_manifest_sha384=verify_manifest_sha384,
+        )
+    else:
+        from fractalpus.ghost_hands.dcc_daw_pack_canon_verifier import (
+            enforce_studio_pack_canon,
+        )
+
+        enforce_studio_pack_canon(pack)
+
     deliverable_err = validate_studio_deliverable_path(pack.deliverable_path)
     if deliverable_err is not None:
         return StudioPackResult(

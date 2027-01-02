@@ -63,6 +63,24 @@ VALID_EFFORTS: tuple[str, ...] = ("auto",) + CONCRETE_EFFORTS
 VALID_MODES: tuple[str, ...] = ("audit", "review", "challenger")
 DEFAULT_AUDIT_DISALLOWED_TOOLS: tuple[str, ...] = ("Edit", "Write", "NotebookEdit")
 
+CLAUDE_AUTH_HINT = "Run 'claude auth login' (or '/login' inside claude) to authenticate your local Claude Code CLI."
+
+_AUTH_FAILURE_PATTERNS: tuple[str, ...] = (
+    "not logged in",
+    "please run /login",
+    "claude auth login",
+    "authentication required",
+    "invalid api key",
+    "unauthorized",
+)
+
+
+def _detect_auth_failure(text: str) -> bool:
+    """Return True if output text indicates Claude CLI authentication is required."""
+    low = (text or "").lower()
+    return any(pat in low for pat in _AUTH_FAILURE_PATTERNS)
+
+
 _SCAR_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?\[(P[012])\](?:\*\*)?\s*[:\-]?\s*(.+?)\s*$")
 
 
@@ -105,6 +123,8 @@ class ClaudeRunReceipt:
     effort: str | None = None
     mode: str = "audit"
     scars: list[dict[str, Any]] = field(default_factory=list)
+    auth_required: bool = False
+    auth_hint: str | None = None
 
 
 def _is_usable_exe(candidate: Path) -> bool:
@@ -403,6 +423,14 @@ def _atomic_write_text(target: Path, content: str) -> None:
         raise
 
 
+def _write_meta_json(meta_target: Path | None, receipt: ClaudeRunReceipt) -> None:
+    if meta_target is None:
+        return
+    meta_payload = asdict(receipt)
+    meta_payload["completed_utc"] = datetime.now(timezone.utc).isoformat()
+    _atomic_write_text(meta_target, json.dumps(meta_payload, indent=2) + "\n")
+
+
 def run_claude(
     prompt: str,
     *,
@@ -527,27 +555,31 @@ def run_claude(
             **popen_kwargs,
         )
     except subprocess.TimeoutExpired:
-        return ClaudeRunReceipt(
+        receipt = ClaudeRunReceipt(
             exit_code=124,
             error=f"claude timed out after {timeout}s",
             status="timeout",
             output_path=None,
-            meta_path=None,
+            meta_path=str(meta_target) if meta_target is not None else None,
             model=model,
             effort=eff_effort,
             mode=norm_mode,
         )
+        _write_meta_json(meta_target, receipt)
+        return receipt
     except OSError as exc:
-        return ClaudeRunReceipt(
+        receipt = ClaudeRunReceipt(
             exit_code=1,
             error=f"Failed to execute claude CLI: {exc}",
             status="error",
             output_path=None,
-            meta_path=None,
+            meta_path=str(meta_target) if meta_target is not None else None,
             model=model,
             effort=eff_effort,
             mode=norm_mode,
         )
+        _write_meta_json(meta_target, receipt)
+        return receipt
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     parsed = parse_claude_json_payload(proc.stdout or "")
@@ -563,13 +595,15 @@ def run_claude(
 
     if exit_code != 0:
         err_detail = (proc.stderr or "").strip() or (result_text or "").strip() or f"claude exited with code {exit_code}"
-        return ClaudeRunReceipt(
+        combined_err = f"{proc.stderr or ''}\n{result_text or ''}"
+        auth_req = _detect_auth_failure(combined_err)
+        receipt = ClaudeRunReceipt(
             exit_code=exit_code,
             result_text=result_text,
             error=err_detail,
             status="failed",
             output_path=None,
-            meta_path=None,
+            meta_path=str(meta_target) if meta_target is not None else None,
             sha384=None,
             input_tokens=parsed.get("input_tokens"),
             cache_read_input_tokens=parsed.get("cache_read_input_tokens"),
@@ -581,7 +615,11 @@ def run_claude(
             effort=eff_effort,
             mode=norm_mode,
             scars=[],
+            auth_required=auth_req,
+            auth_hint=CLAUDE_AUTH_HINT if auth_req else None,
         )
+        _write_meta_json(meta_target, receipt)
+        return receipt
 
     final_text = result_text if isinstance(result_text, str) else ""
     digest = hashlib.sha384(final_text.encode("utf-8")).hexdigest()
@@ -614,10 +652,7 @@ def run_claude(
         scars=scars,
     )
 
-    if meta_target is not None:
-        meta_payload = asdict(receipt)
-        meta_payload["completed_utc"] = datetime.now(timezone.utc).isoformat()
-        _atomic_write_text(meta_target, json.dumps(meta_payload, indent=2) + "\n")
+    _write_meta_json(meta_target, receipt)
 
     return receipt
 

@@ -662,6 +662,10 @@ class BiTemporalCausalGraph:
     def all_nodes(self) -> list[CausalNode]:
         return [self._nodes[nid] for nid in self._node_order]
 
+    def archived_nodes(self) -> list[CausalNode]:
+        """Return archived lineage nodes sorted deterministically by node ID."""
+        return [self._archive[nid] for nid in sorted(self._archive)]
+
     def get_recurring_scars(
         self,
         *,

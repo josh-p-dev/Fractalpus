@@ -73,6 +73,30 @@ def _emit_post_wave_scorecard(
         return {"status": "error", "written": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _verify_causal_memory_integrity(ops_path: Path) -> dict[str, Any]:
+    """Run causal-memory integrity & decay verification during post-wave sleep (fail-open)."""
+    try:
+        from fractalpus.rsi.causal_memory import load_causal_graph
+        from fractalpus.rsi.causal_memory_integrity_verifier import verify_causal_graph
+    except ImportError:
+        return {"status": "unavailable", "passed": True}
+    try:
+        graph = load_causal_graph(ops_path)
+        report = verify_causal_graph(graph)
+        return {
+            "status": "ok" if report.passed else "issues_found",
+            "passed": report.passed,
+            "total_entries": report.total_entries,
+            "valid_entries": report.valid_entries,
+            "dangling_edge_count": len(report.dangling_edges),
+            "cycle_count": len(report.cycles),
+            "stale_entry_count": len(report.stale_entries),
+            "malformed_entry_count": len(report.malformed_entries),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "passed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _run_bounded_octopus_cycle(
     repo_path: Path,
     *,
@@ -303,11 +327,13 @@ def run_post_wave_consolidation(
             )
 
     wave_scorecard_receipt: dict[str, Any] = {"status": "skipped", "written": False}
+    causal_memory_integrity_receipt: dict[str, Any] = {"status": "skipped", "passed": True}
     octopus_cycle_receipt: dict[str, Any] = {"status": "skipped", "ran": False}
     if not repo_error and (deadline - _facade("time", time).monotonic()) > 0.0:
         wave_scorecard_receipt = _facade("_emit_post_wave_scorecard", _emit_post_wave_scorecard)(
             repo_path, ops_path, wave_id=str(wave_id), persist=persist
         )
+        causal_memory_integrity_receipt = _verify_causal_memory_integrity(ops_path)
         rem_octo = deadline - _facade("time", time).monotonic()
         if persist and enable_octopus_cycle and rem_octo > 0.5:
             if ops_path.resolve() == (repo_path / ".ops").resolve():
@@ -443,6 +469,7 @@ def run_post_wave_consolidation(
         "stages": stages,
         "all_stages_ok": all_stages_ok,
         "wave_scorecard": wave_scorecard_receipt,
+        "causal_memory_integrity": causal_memory_integrity_receipt,
         "octopus_brain_cycle": octopus_cycle_receipt,
         "wave_autophagy": wave_autophagy,
         "semantic_state_digest": post_wave_semantic_digest,

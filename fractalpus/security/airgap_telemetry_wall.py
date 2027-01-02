@@ -254,9 +254,40 @@ def enforce_airgap_telemetry_wall(
     )
 
 
+def verify_zero_egress_proof(
+    payload: dict[str, Any] | None,
+    *,
+    mode: str | None = DEFAULT_TELEMETRY_MODE,
+    sink_type: str = "none",
+    sink_target: str = "",
+    sockets_opened: int = 0,
+    sink_metadata: dict[str, Any] | None = None,
+    allow_external: bool = False,
+    bypass_airgap: bool = False,
+    attested_at_utc: str | None = None,
+) -> Any:
+    """Delegate zero-egress proof verification and SHA-384 attestation."""
+    from fractalpus.security.airgap_egress_pqc_verifier import (
+        verify_zero_egress_proof as _verify_zero_egress_proof,
+    )
+
+    return _verify_zero_egress_proof(
+        payload,
+        mode=mode,
+        sink_type=sink_type,
+        sink_target=sink_target,
+        sockets_opened=sockets_opened,
+        sink_metadata=sink_metadata,
+        allow_external=allow_external,
+        bypass_airgap=bypass_airgap,
+        attested_at_utc=attested_at_utc,
+    )
+
+
 __all__ = [
     "DEFAULT_TELEMETRY_MODE",
     "OPT_IN_CONSENTED_MODE",
     "TelemetryEgressDecision",
     "enforce_airgap_telemetry_wall",
+    "verify_zero_egress_proof",
 ]

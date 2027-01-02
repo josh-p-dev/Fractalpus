@@ -1,0 +1,185 @@
+namespace quorum_fence_s0
+
+// Pure-Blood S0 deterministic monotonic lease-epoch fencing and strict quorum
+// majority evaluator.
+//
+// Strict quorum majority rule:
+//   voters <= 0          -> reject ("invalid_voters")
+//   acks < 0 || > voters -> reject ("invalid_acks")
+//   acks * 2 > voters    -> accept ("quorum_reached")
+//   acks * 2 == voters   -> reject ("split_quorum")
+//   otherwise            -> reject ("insufficient_acks")
+//
+// Monotonic lease-epoch acceptance rule:
+//   candidate_seq < active_seq                            -> reject ("stale_seq")
+//   candidate_seq == active_seq && candidate_cid != active_cid
+//                                                         -> reject ("owner_conflict")
+//   candidate_epoch_ms < active_epoch_ms                  -> reject ("stale_epoch")
+//   candidate_seq == active_seq && candidate_cid == active_cid
+//                                                         -> accept ("idempotent_owner")
+//   candidate_seq > active_seq                            -> accept ("monotonic_advance")
+//
+// Zero invented concurrency caps or static worker limits. Zero unsafe effects.
+
+@derive(Eq, Show, std.Json)
+pub struct QuorumDecision {
+    pub ok: bool,
+    pub engine: str,
+    pub acks: i64,
+    pub voters: i64,
+    pub quorum_ok: bool,
+    pub reason: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseFenceDecision {
+    pub ok: bool,
+    pub engine: str,
+    pub active_seq: u64,
+    pub active_epoch_ms: u64,
+    pub active_cid: str,
+    pub candidate_seq: u64,
+    pub candidate_epoch_ms: u64,
+    pub candidate_cid: str,
+    pub accepted: bool,
+    pub reason: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct QuorumFenceError {
+    pub ok: bool,
+    pub engine: str,
+    pub error_code: str,
+    pub error: str,
+}
+
+pub fn eval_quorum(acks: i64, voters: i64) -> QuorumDecision {
+    if voters <= 0i64 {
+        return QuorumDecision {
+            ok: true,
+            engine: "quorum_fence_s0",
+            acks,
+            voters,
+            quorum_ok: false,
+            reason: "invalid_voters",
+        }
+    }
+    if acks < 0i64 || acks > voters {
+        return QuorumDecision {
+            ok: true,
+            engine: "quorum_fence_s0",
+            acks,
+            voters,
+            quorum_ok: false,
+            reason: "invalid_acks",
+        }
+    }
+    let quorum_ok = acks * 2i64 > voters
+    let reason = if quorum_ok {
+        "quorum_reached"
+    } else if acks * 2i64 == voters {
+        "split_quorum"
+    } else {
+        "insufficient_acks"
+    }
+    QuorumDecision {
+        ok: true,
+        engine: "quorum_fence_s0",
+        acks,
+        voters,
+        quorum_ok,
+        reason,
+    }
+}
+
+pub fn eval_lease_fence(
+    active_seq: u64,
+    active_epoch_ms: u64,
+    active_cid: str,
+    candidate_seq: u64,
+    candidate_epoch_ms: u64,
+    candidate_cid: str,
+) -> LeaseFenceDecision {
+    let accepted = false
+    let reason = "stale_seq"
+
+    if candidate_seq < active_seq {
+        accepted = false
+        reason = "stale_seq"
+    } else if candidate_seq == active_seq {
+        if candidate_cid != active_cid {
+            accepted = false
+            reason = "owner_conflict"
+        } else if candidate_epoch_ms < active_epoch_ms {
+            accepted = false
+            reason = "stale_epoch"
+        } else {
+            accepted = true
+            reason = "idempotent_owner"
+        }
+    } else if candidate_epoch_ms < active_epoch_ms {
+        accepted = false
+        reason = "stale_epoch"
+    } else {
+        accepted = true
+        reason = "monotonic_advance"
+    }
+
+    LeaseFenceDecision {
+        ok: true,
+        engine: "quorum_fence_s0",
+        active_seq,
+        active_epoch_ms,
+        active_cid: active_cid.clone(),
+        candidate_seq,
+        candidate_epoch_ms,
+        candidate_cid: candidate_cid.clone(),
+        accepted,
+        reason,
+    }
+}
+
+pub fn encode_quorum_json(decision: QuorumDecision) -> str {
+    std.json.encode(decision)
+}
+
+pub fn encode_lease_json(decision: LeaseFenceDecision) -> str {
+    std.json.encode(decision)
+}
+
+pub fn encode_error_json(error_code: str, error: str) -> str {
+    std.json.encode(QuorumFenceError {
+        ok: false,
+        engine: "quorum_fence_s0",
+        error_code: error_code.clone(),
+        error: error.clone(),
+    })
+}
+
+priv fn json_field_i64_default(cursor: std.json.Cursor, name: str, fallback: i64) -> i64 {
+    let field = cursor.field(name) catch {
+        std.json.Bad { .. } => return fallback
+    }
+    field.as_i64() catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn eval_quorum_json(raw: str) -> Result<QuorumDecision, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("empty JSON payload")
+    }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let _probe = cursor.field("acks") catch {
+        std.json.Bad { .. } => {
+            let _probe2 = cursor.field("voters") catch {
+                std.json.Bad { .. } => return .Err("malformed JSON payload")
+            }
+            _probe2
+        }
+    }
+    let acks = json_field_i64_default(cursor, "acks", 0i64)
+    let voters = json_field_i64_default(cursor, "voters", 0i64)
+    .Ok(eval_quorum(acks, voters))
+}

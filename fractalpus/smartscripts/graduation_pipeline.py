@@ -638,6 +638,7 @@ def mine_and_graduate(
     min_sessions: int = DEFAULT_PROMOTION_MIN_SESSIONS,
     shadow_cwd: Path | str | None = None,
     timeout_sec: float = 30.0,
+    deadline: float | None = None,
     post_swap_check: Callable[[Path], bool | tuple[bool, str]] | None = None,
     cutover_receipts_path: Path | str | None = None,
 ) -> GraduationPipelineReport:
@@ -685,6 +686,13 @@ def mine_and_graduate(
     skills_failed = 0
 
     for motif in motifs:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        motif_timeout_sec = (
+            max(0.05, min(float(timeout_sec), deadline - time.monotonic()))
+            if deadline is not None
+            else float(timeout_sec)
+        )
         if isinstance(motif, Mapping):
             motif_sha = str(motif.get("digest_sha256") or "")
             raw_effects = motif.get("effects")
@@ -903,7 +911,7 @@ def mine_and_graduate(
                 store_dir=staging_root,
                 expected_commands=commands,
                 cwd=verify_cwd,
-                timeout_sec=timeout_sec,
+                timeout_sec=motif_timeout_sec,
             )
 
             if not sv.passed:
@@ -1011,6 +1019,8 @@ def mine_and_graduate(
                 capability_id=skill_id,
                 state="verified",
                 kind="smartscript",
+                gear="S0",
+                newly_crystallized=True,
                 detail={
                     "version": 1,
                     "motif_sha256": motif_sha,

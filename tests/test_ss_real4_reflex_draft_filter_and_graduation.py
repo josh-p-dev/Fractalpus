@@ -260,7 +260,8 @@ def test_genuine_reflex_draft_graduates_end_to_end_on_disk(tmp_path: Path) -> No
 
     manifest = json.loads((skill_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["skill_id"] == skill_id
-    assert manifest["provenance"] == "reflex_draft_shadow_verified"
+    assert manifest["provenance"] == "live_execution"
+    assert manifest["source_kind"] == "reflex_draft_shadow_verified"
     receipt_path = manifest["shadow_receipt_path"]
     assert receipt_path and Path(receipt_path).is_file()
     assert verify_shadow_receipt_integrity(receipt_path) is True

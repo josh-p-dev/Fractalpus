@@ -454,19 +454,83 @@ def _extract_failing_lines(log_text: str, *, limit: int = 20) -> list[str]:
     return hits
 
 
+def _emit_triage_ledger_event(
+    *,
+    tier: str,
+    triage_source: str,
+    task: str,
+    capability_id: str,
+    cwd: Path | None = None,
+    ledger_path: Path | None = None,
+    model: str = "",
+    cost_usd: float = 0.0,
+) -> bool:
+    """Emit an honest non-plumbing capability ledger receipt for a completed triage call."""
+    target_ledger: Path | None = ledger_path
+    if target_ledger is None and cwd is not None:
+        ops_dir = cwd / ".ops"
+        if ops_dir.is_dir():
+            target_ledger = ops_dir / "capability_ledger.jsonl"
+    if target_ledger is None:
+        return False
+    norm_tier = str(tier or "S0").strip().upper()
+    if norm_tier not in {"S0", "S1", "S2"}:
+        return False
+    cap_id = (capability_id or task or "smartscript-triage").strip()
+    try:
+        from fractalpus.smartscripts.recorder import (
+            PROVENANCE_LIVE,
+            emit_capability_ledger_event,
+        )
+
+        detail: dict[str, Any] = {
+            "tier": norm_tier,
+            "triage_source": str(triage_source or ""),
+            "task": str(task or ""),
+            "workflow_class": "end_user",
+        }
+        if model:
+            detail["model"] = str(model)
+        if cost_usd > 0.0:
+            detail["cost_usd"] = round(float(cost_usd), 6)
+        emit_capability_ledger_event(
+            target_ledger,
+            capability_id=cap_id,
+            state="effective",
+            kind="smartscript",
+            gear=norm_tier,
+            pareto_usd_uplift=round(float(cost_usd), 6) if cost_usd > 0.0 else None,
+            provenance=PROVENANCE_LIVE,
+            detail=detail,
+        )
+        return True
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return False
+
+
 def _run_3gear_triage(
     *,
     task: str,
     context_text: str,
     fallback_summary: str,
     cwd: Path | None = None,
+    prefer_s2: bool = False,
+    capability_id: str = "",
+    ledger_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Invoke S1 (Jev) / S2 (DeepSeek) triage when API keys are set; honestly fall back to S0."""
+    """Invoke S1 (Jev) / S2 (DeepSeek) triage when API keys are set; honestly fall back to S0.
+
+    Emits a non-plumbing capability ledger receipt with the actual tier that succeeded
+    (never emits ``tier="S2"`` when S2 is skipped, unavailable, or errors).
+    """
     has_jev = bool(str(os.environ.get("JEV_API_KEY") or "").strip())
     has_openrouter = bool(str(os.environ.get("OPENROUTER_API_KEY") or "").strip())
     excerpt = (context_text or "")[:3500]
+    s1_err = ""
+    s2_err = ""
+    s1_result: dict[str, Any] | None = None
 
-    if has_jev:
+    if has_jev and not (prefer_s2 and has_openrouter):
         try:
             from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
 
@@ -485,16 +549,24 @@ def _run_3gear_triage(
             answers = getattr(decision, "answers", None) or (
                 decision.get("answers") if isinstance(decision, dict) else {}
             )
-            return {
+            s1_result = {
                 "tier": "S1",
                 "triage_source": "jev_s1",
                 "summary": fallback_summary,
                 "s1_answers": answers if isinstance(answers, dict) else {},
             }
+            if not prefer_s2:
+                s1_result["ledger_recorded"] = _emit_triage_ledger_event(
+                    tier="S1",
+                    triage_source="jev_s1",
+                    task=task,
+                    capability_id=capability_id,
+                    cwd=cwd,
+                    ledger_path=ledger_path,
+                )
+                return s1_result
         except Exception as exc:  # noqa: BLE001
             s1_err = f"s1_error: {type(exc).__name__}: {exc}"
-    else:
-        s1_err = ""
 
     if has_openrouter:
         try:
@@ -511,21 +583,45 @@ def _run_3gear_triage(
                         f"Provide a concise 1-2 sentence root-cause triage summary and next action:\n"
                         f"{excerpt}"
                     ),
-                    cwd=cwd,
+                    repo_root=cwd,
                 )
                 resp = provider.invoke(req)
                 if getattr(resp, "status", "") == "ok" and getattr(resp, "raw_text", "").strip():
+                    model_name = str(getattr(resp, "model", "") or "")
+                    cost_usd = float(getattr(resp, "cost_usd", 0.0) or 0.0)
+                    ledger_recorded = _emit_triage_ledger_event(
+                        tier="S2",
+                        triage_source="openrouter_deepseek_s2",
+                        task=task,
+                        capability_id=capability_id,
+                        cwd=cwd,
+                        ledger_path=ledger_path,
+                        model=model_name,
+                        cost_usd=cost_usd,
+                    )
                     return {
                         "tier": "S2",
                         "triage_source": "openrouter_deepseek_s2",
                         "summary": resp.raw_text.strip()[:500],
-                        "model": getattr(resp, "model", ""),
-                        "cost_usd": float(getattr(resp, "cost_usd", 0.0) or 0.0),
+                        "model": model_name,
+                        "cost_usd": cost_usd,
+                        "ledger_recorded": ledger_recorded,
                     }
         except Exception as exc:  # noqa: BLE001
             s2_err = f"s2_error: {type(exc).__name__}: {exc}"
-    else:
-        s2_err = ""
+
+    if s1_result is not None:
+        if s2_err:
+            s1_result["fallback_note"] = s2_err
+        s1_result["ledger_recorded"] = _emit_triage_ledger_event(
+            tier="S1",
+            triage_source="jev_s1",
+            task=task,
+            capability_id=capability_id,
+            cwd=cwd,
+            ledger_path=ledger_path,
+        )
+        return s1_result
 
     result: dict[str, Any] = {
         "tier": "S0",
@@ -535,6 +631,14 @@ def _run_3gear_triage(
     errors = [e for e in (s1_err, s2_err) if e]
     if errors:
         result["fallback_note"] = "; ".join(errors)
+    result["ledger_recorded"] = _emit_triage_ledger_event(
+        tier="S0",
+        triage_source="s0_offline_fallback",
+        task=task,
+        capability_id=capability_id,
+        cwd=cwd,
+        ledger_path=ledger_path,
+    )
     return result
 
 
@@ -1299,6 +1403,8 @@ def _fleet_ci_inspect_and_classify(
         context_text="\n".join(failing_lines) or filtered_log_text[:3500],
         fallback_summary=fallback_summary,
         cwd=root,
+        prefer_s2=(classification == "deterministic"),
+        capability_id="ci-unblock",
     )
 
     return {
@@ -1715,6 +1821,7 @@ def _fleet_issue_and_link(
         context_text=f"Title: {clean_title}\nLabels: {', '.join(lbls)}\nBody: {clean_body[:2000]}",
         fallback_summary=f"Issue spec valid (title={len(clean_title)} chars, body={len(clean_body)} chars)",
         cwd=root,
+        capability_id="issue-and-link",
     )
     return {
         "exit_code": 0,

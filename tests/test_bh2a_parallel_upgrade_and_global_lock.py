@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -14,31 +15,27 @@ import pytest
 from fractalpus import local_self_upgrade as lsu
 
 
-def test_parallel_worker_count_uses_os_headroom_no_invented_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(os, "cpu_count", lambda: 16)
-    monkeypatch.setattr(lsu, "_available_ram_mb", lambda: 16384.0)
-    assert lsu._compute_parallel_worker_count(1) == 1
-    assert lsu._compute_parallel_worker_count(4) == 4
-    assert lsu._compute_parallel_worker_count(12) == 12
-    assert lsu._compute_parallel_worker_count(24) == 16
+def _write_minimal_wheel(path: Path, payload: bytes = b"__version__ = '0.0.1'\n") -> Path:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("fractalpus/__init__.py", payload)
+    return path
 
-    monkeypatch.setattr(lsu, "_available_ram_mb", lambda: 256.0)
-    assert lsu._compute_parallel_worker_count(8) == 2
 
-    monkeypatch.setattr(lsu, "_available_ram_mb", lambda: None)
-    assert lsu._compute_parallel_worker_count(8) == 8
+def test_parallel_worker_count_uses_os_headroom_no_invented_cap() -> None:
+    assert lsu._compute_parallel_worker_count(1, cpu_count=16, ram_mb_probe=lambda: 16384.0) == 1
+    assert lsu._compute_parallel_worker_count(4, cpu_count=16, ram_mb_probe=lambda: 16384.0) == 4
+    assert lsu._compute_parallel_worker_count(12, cpu_count=16, ram_mb_probe=lambda: 16384.0) == 12
+    assert lsu._compute_parallel_worker_count(24, cpu_count=16, ram_mb_probe=lambda: 16384.0) == 16
+
+    assert lsu._compute_parallel_worker_count(8, cpu_count=16, ram_mb_probe=lambda: 256.0) == 2
+
+    assert lsu._compute_parallel_worker_count(8, cpu_count=16, ram_mb_probe=lambda: None) == 8
 
 
 def test_install_wheel_across_interpreters_runs_in_parallel_and_preserves_order(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    wheel_file = tmp_path / "fractalpus-0.0.1-py3-none-any.whl"
-    wheel_file.write_bytes(b"fake-wheel-bytes")
-
-    monkeypatch.setattr(lsu, "_extract_wheel_verification_digests", lambda _w: {})
-    monkeypatch.setattr(os, "cpu_count", lambda: 8)
-    monkeypatch.setattr(lsu, "_available_ram_mb", lambda: 8192.0)
+    wheel_file = _write_minimal_wheel(tmp_path / "fractalpus-0.0.1-py3-none-any.whl")
 
     interpreters = [f"py_{idx}" for idx in range(3)]
     barrier = threading.Barrier(len(interpreters), timeout=3.0)
@@ -51,9 +48,13 @@ def test_install_wheel_across_interpreters_runs_in_parallel_and_preserves_order(
         barrier.wait()
         return {"interpreter": exe, "ok": True, "skipped": False, "reason": ""}
 
-    monkeypatch.setattr(lsu, "_install_single_wheel_and_verify", _fake_install)
-
-    results = lsu.install_wheel_across_interpreters(wheel_file, interpreters)
+    results = lsu.install_wheel_across_interpreters(
+        wheel_file,
+        interpreters,
+        installer=_fake_install,
+        cpu_count=8,
+        ram_mb_probe=lambda: 8192.0,
+    )
     assert [r["interpreter"] for r in results] == interpreters
     assert all(r["ok"] is True for r in results)
     assert len(set(thread_ids)) == len(interpreters)
@@ -63,8 +64,10 @@ def test_wheel_sha256_skip_avoids_pip_install_when_matching_and_reinstalls_on_mi
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    wheel_file = tmp_path / "fractalpus-5.21.77-py3-none-any.whl"
-    wheel_file.write_bytes(b"matching-wheel-content")
+    wheel_file = _write_minimal_wheel(
+        tmp_path / "fractalpus-5.21.77-py3-none-any.whl",
+        payload=b"__version__ = '5.21.77'\n",
+    )
     wheel_sha = lsu._sha256_file(wheel_file)
 
     pip_calls: list[list[str]] = []
@@ -82,7 +85,6 @@ def test_wheel_sha256_skip_avoids_pip_install_when_matching_and_reinstalls_on_mi
         pip_calls.append(cmd)
         raise AssertionError("pip install should have been skipped when wheel SHA-256 matches")
 
-    monkeypatch.setattr(lsu, "_probe_installed_wheel_meta", _fake_probe)
     monkeypatch.setattr(lsu.subprocess, "run", _fake_run)
 
     skipped_row = lsu._install_single_wheel_and_verify(
@@ -95,6 +97,7 @@ def test_wheel_sha256_skip_avoids_pip_install_when_matching_and_reinstalls_on_mi
         expected_commit_sha="abc123",
         expected_wheel_sha256=wheel_sha,
         expected_digests={},
+        meta_probe=_fake_probe,
     )
     assert skipped_row["ok"] is True
     assert skipped_row["skipped"] is True
@@ -124,6 +127,7 @@ def test_wheel_sha256_skip_avoids_pip_install_when_matching_and_reinstalls_on_mi
         expected_commit_sha="abc123",
         expected_wheel_sha256="0" * 64,
         expected_digests={},
+        meta_probe=_fake_probe,
     )
     assert reinstall_row["skipped"] is False
     assert len(pip_calls) == 1

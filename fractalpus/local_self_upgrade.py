@@ -438,13 +438,18 @@ def _available_ram_mb() -> float | None:
     return None
 
 
-def _compute_parallel_worker_count(item_count: int) -> int:
+def _compute_parallel_worker_count(
+    item_count: int,
+    *,
+    cpu_count: int | None = None,
+    ram_mb_probe: Callable[[], float | None] | None = None,
+) -> int:
     """Size a thread pool dynamically from real OS CPU/RAM headroom (zero invented caps)."""
     count = int(item_count)
     if count <= 1:
         return max(1, count)
-    cpu_headroom = os.cpu_count() or 1
-    ram_mb = _available_ram_mb()
+    cpu_headroom = (os.cpu_count() if cpu_count is None else cpu_count) or 1
+    ram_mb = _available_ram_mb() if ram_mb_probe is None else ram_mb_probe()
     if ram_mb is not None and ram_mb > 0.0:
         # Budget ~128 MiB per concurrent pip/canary subprocess.
         ram_headroom = max(1, int(ram_mb // 128.0))
@@ -1559,6 +1564,7 @@ def _install_single_wheel_and_verify(
     expected_commit_sha: str | None = None,
     expected_wheel_sha256: str = "",
     expected_digests: dict[str, str] | None = None,
+    meta_probe: Callable[..., dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     digests_to_check = dict(expected_digests or {})
     check_files = sorted(digests_to_check.keys())
@@ -1579,7 +1585,8 @@ def _install_single_wheel_and_verify(
     }
     try:
         if expected_wheel_sha256:
-            existing_info = _probe_installed_wheel_meta(exe, tmp_cwd, clean_env)
+            probe_fn = _probe_installed_wheel_meta if meta_probe is None else meta_probe
+            existing_info = probe_fn(exe, tmp_cwd, clean_env)
             meta = existing_info.get("meta") if isinstance(existing_info, dict) else None
             pkg_dir_existing = str(existing_info.get("pkg_dir") or "") if isinstance(existing_info, dict) else ""
             if isinstance(meta, dict):
@@ -1732,6 +1739,9 @@ def install_wheel_across_interpreters(
     expected_version: str | None = None,
     expected_commit_sha: str | None = None,
     timeout: float | None = None,
+    installer: Callable[..., dict[str, Any]] | None = None,
+    cpu_count: int | None = None,
+    ram_mb_probe: Callable[[], float | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Force-reinstall wheel across all interpreters in parallel and verify import with ``PYTHONPATH=''``."""
     whl = Path(wheel_path).expanduser().resolve()
@@ -1748,10 +1758,11 @@ def install_wheel_across_interpreters(
     clean_env = dict(os.environ)
     clean_env["PYTHONPATH"] = ""
 
+    install_fn = _install_single_wheel_and_verify if installer is None else installer
     with tempfile.TemporaryDirectory(prefix="fractalpus-whl-verify-") as tmp_cwd:
         if len(exe_list) == 1:
             return [
-                _install_single_wheel_and_verify(
+                install_fn(
                     exe_list[0],
                     whl,
                     tmp_cwd,
@@ -1764,11 +1775,15 @@ def install_wheel_across_interpreters(
                 )
             ]
         # Parallelize across interpreters sized dynamically from real OS CPU/RAM headroom.
-        worker_count = _compute_parallel_worker_count(len(exe_list))
+        worker_count = _compute_parallel_worker_count(
+            len(exe_list),
+            cpu_count=cpu_count,
+            ram_mb_probe=ram_mb_probe,
+        )
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             futures = [
                 pool.submit(
-                    _install_single_wheel_and_verify,
+                    install_fn,
                     exe,
                     whl,
                     tmp_cwd,

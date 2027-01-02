@@ -167,62 +167,148 @@ def _read_json_dict_bom_safe(path: pathlib.Path) -> dict[str, Any] | None:
     return data
 
 
+def _safe_dict_local(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _safe_list_local(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _is_nonempty_str_local(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_stale_age_card_local(
+    card: dict[str, Any],
+    *,
+    max_age_hours: float | None = None,
+    now_dt: datetime | None = None,
+) -> bool:
+    if max_age_hours is None or max_age_hours <= 0:
+        return False
+    raw_ts = (
+        card.get("updated_utc")
+        or card.get("launch_utc")
+        or card.get("created_utc")
+        or card.get("completed_utc")
+    )
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return False
+    text = raw_ts.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    ref = now_dt or datetime.now(timezone.utc)
+    return (ref - parsed).total_seconds() > max_age_hours * 3600.0
+
+
+def _resolve_ob_attr(ob: Any, name: str, fallback: Any = None) -> Any:
+    """Return an explicitly defined/patched attribute on ``ob`` without triggering lazy ``__getattr__``."""
+    ob_dict = getattr(ob, "__dict__", None)
+    if isinstance(ob_dict, dict) and name in ob_dict:
+        return ob_dict[name]
+    if fallback is not None:
+        return fallback
+    return getattr(ob, name)
+
+
+def _norm_file_key(path_str: str) -> str:
+    return os.path.normcase(os.path.abspath(path_str))
+
+
+def _is_staleness_name(name: str) -> bool:
+    return name.lower().endswith((".staleness", ".staleness.json"))
+
+
 def _collect_archived_shift_keys(
     search_dirs: list[pathlib.Path],
+    *,
+    include_retired: bool = True,
 ) -> tuple[set[str], set[str], set[str], dict[str, dict[str, Any]], int]:
-    """Collect archived/retired shift keys, cards, and parse error count."""
+    """Collect archived/retired shift keys, cards, and parse error count.
+
+    When ``include_retired`` is False, derives archived CIDs from filenames via
+    ``os.scandir`` without opening/parsing archived JSON files.
+    """
     archived_cids: set[str] = set()
     archived_slots: set[str] = set()
     archived_slot_only: set[str] = set()
     archived_cards: dict[str, dict[str, Any]] = {}
     parse_errors = 0
-    seen_files: set[pathlib.Path] = set()
+    seen_files: set[str] = set()
     for sdir in search_dirs:
         for bucket in ("archive", "retired"):
-            bdir = sdir / bucket
-            if not bdir.is_dir():
+            bdir = os.path.join(str(sdir), bucket)
+            if not os.path.isdir(bdir):
                 continue
-            try:
-                candidates = sorted(bdir.rglob("*.json"))
-            except OSError:
-                continue
-            for cp in candidates:
-                if _is_staleness_sidecar(cp):
-                    continue
+            stack: list[str] = [bdir]
+            while stack:
+                cur_dir = stack.pop()
                 try:
-                    resolved_cp = cp.resolve()
+                    with os.scandir(cur_dir) as it:
+                        entries = list(it)
                 except OSError:
-                    resolved_cp = cp
-                if resolved_cp in seen_files:
                     continue
-                seen_files.add(resolved_cp)
-                card, had_err = _read_json_dict_bom_safe_checked(cp)
-                if had_err or card is None:
-                    parse_errors += 1
-                    continue
-                raw_cid = str(card.get("conversation_id") or "").strip()
-                raw_slot = str(card.get("slot") or "").strip()
-                if not raw_cid and cp.name != "pcp_card.json":
-                    raw_cid = cp.stem.strip()
-                if raw_cid:
-                    archived_cids.add(raw_cid)
-                    enriched = dict(card)
-                    enriched.setdefault("conversation_id", raw_cid)
-                    enriched["retired"] = True
-                    if not enriched.get("status"):
-                        enriched["status"] = "RETIRED"
-                    archived_cards[raw_cid] = enriched
-                if raw_slot:
-                    archived_slots.add(raw_slot)
-                    if not raw_cid:
-                        archived_slot_only.add(raw_slot)
+                subdirs: list[str] = []
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirs.append(entry.path)
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    name = entry.name
+                    if not name.endswith(".json") or _is_staleness_name(name):
+                        continue
+                    key = _norm_file_key(entry.path)
+                    if key in seen_files:
+                        continue
+                    seen_files.add(key)
+                    if not include_retired:
+                        if name != "pcp_card.json":
+                            stem = name[:-5].strip()
+                            if stem:
+                                archived_cids.add(stem)
+                        continue
+                    cp = pathlib.Path(entry.path)
+                    card, had_err = _read_json_dict_bom_safe_checked(cp)
+                    if had_err or card is None:
+                        parse_errors += 1
+                        continue
+                    raw_cid = str(card.get("conversation_id") or "").strip()
+                    raw_slot = str(card.get("slot") or "").strip()
+                    if not raw_cid and name != "pcp_card.json":
+                        raw_cid = cp.stem.strip()
+                    if raw_cid:
+                        archived_cids.add(raw_cid)
+                        enriched = dict(card)
+                        enriched.setdefault("conversation_id", raw_cid)
+                        enriched["retired"] = True
+                        if not enriched.get("status"):
+                            enriched["status"] = "RETIRED"
+                        archived_cards[raw_cid] = enriched
+                    if raw_slot:
+                        archived_slots.add(raw_slot)
+                        if not raw_cid:
+                            archived_slot_only.add(raw_slot)
+                if subdirs:
+                    stack.extend(sorted(subdirs, reverse=True))
     return archived_cids, archived_slots, archived_slot_only, archived_cards, parse_errors
 
 
 def _load_shift_cards_with_errors(
-    shifts_dir: pathlib.Path | None,
+    shifts_dir: pathlib.Path | str | None,
     *,
     repo_root: pathlib.Path | str | None = None,
+    include_retired: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], int]:
     """Read shift cards across shifts_dir, active/, retired/, archive/, and runs/.
 
@@ -230,11 +316,16 @@ def _load_shift_cards_with_errors(
     """
     cards_by_cid: dict[str, dict[str, Any]] = {}
     search_dirs: list[pathlib.Path] = []
-    seen_dirs: set[pathlib.Path] = set()
-    candidates: list[pathlib.Path | None] = [shifts_dir]
+    seen_dirs: set[str] = set()
+    shifts_path = (
+        pathlib.Path(shifts_dir)
+        if shifts_dir is not None and not isinstance(shifts_dir, pathlib.Path)
+        else shifts_dir
+    )
+    candidates: list[pathlib.Path | None] = [shifts_path]
     if repo_root is not None and str(repo_root).strip():
         candidates.append(pathlib.Path(repo_root) / ".ops" / "shifts")
-    if shifts_dir is None and (repo_root is None or not str(repo_root).strip()):
+    if shifts_path is None and (repo_root is None or not str(repo_root).strip()):
         cwd = pathlib.Path.cwd()
         candidates.append(cwd / ".ops" / "shifts")
         common_root = _resolve_git_common_repo_root(cwd)
@@ -243,12 +334,9 @@ def _load_shift_cards_with_errors(
     for cand in candidates:
         if cand is None:
             continue
-        try:
-            resolved_dir = cand.resolve()
-        except OSError:
-            resolved_dir = cand
-        if resolved_dir not in seen_dirs and cand.is_dir():
-            seen_dirs.add(resolved_dir)
+        dir_key = _norm_file_key(str(cand))
+        if dir_key not in seen_dirs and cand.is_dir():
+            seen_dirs.add(dir_key)
             search_dirs.append(cand)
 
     (
@@ -257,44 +345,67 @@ def _load_shift_cards_with_errors(
         archived_slot_only,
         archived_cards,
         parse_errors,
-    ) = _collect_archived_shift_keys(search_dirs)
+    ) = _collect_archived_shift_keys(search_dirs, include_retired=include_retired)
 
     primary_paths: list[pathlib.Path] = []
     pcp_paths: list[pathlib.Path] = []
     for sdir in search_dirs:
+        sdir_str = str(sdir)
         try:
-            primary_paths.extend(sorted(sdir.glob("*.json")))
+            with os.scandir(sdir_str) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            if name.endswith(".json") and not _is_staleness_name(name):
+                                primary_paths.append(pathlib.Path(entry.path))
+                        elif entry.is_dir(follow_symlinks=False):
+                            lower_name = name.lower()
+                            if lower_name == "active":
+                                try:
+                                    with os.scandir(entry.path) as act_it:
+                                        for act_entry in act_it:
+                                            aname = act_entry.name
+                                            if (
+                                                aname.endswith(".json")
+                                                and not _is_staleness_name(aname)
+                                                and act_entry.is_file(follow_symlinks=False)
+                                            ):
+                                                primary_paths.append(pathlib.Path(act_entry.path))
+                                except OSError:
+                                    pass
+                            elif lower_name not in ("archive", "retired"):
+                                cand_pcp = os.path.join(entry.path, "pcp_card.json")
+                                if os.path.isfile(cand_pcp):
+                                    pcp_paths.append(pathlib.Path(cand_pcp))
+                    except OSError:
+                        continue
         except OSError:
             pass
-        try:
-            primary_paths.extend(sorted(sdir.glob("active/*.json")))
-        except OSError:
-            pass
-        try:
-            for cp in sorted(sdir.glob("*/pcp_card.json")):
-                if cp.parent.name.lower() in ("archive", "retired"):
-                    continue
-                pcp_paths.append(cp)
-        except OSError:
-            pass
-        runs_dir = sdir.parent / "runs"
-        if runs_dir.is_dir():
+        runs_dir = os.path.join(str(sdir.parent), "runs")
+        if os.path.isdir(runs_dir):
             try:
-                pcp_paths.extend(sorted(runs_dir.glob("*/pcp_card.json")))
+                with os.scandir(runs_dir) as r_it:
+                    for r_entry in r_it:
+                        try:
+                            if r_entry.is_dir(follow_symlinks=False):
+                                cand_pcp = os.path.join(r_entry.path, "pcp_card.json")
+                                if os.path.isfile(cand_pcp):
+                                    pcp_paths.append(pathlib.Path(cand_pcp))
+                        except OSError:
+                            continue
             except OSError:
                 pass
 
-    seen_files: set[pathlib.Path] = set()
+    primary_paths.sort(key=lambda p: p.name)
+    pcp_paths.sort(key=lambda p: str(p))
+
+    seen_files: set[str] = set()
     for cp in primary_paths:
-        if _is_staleness_sidecar(cp):
+        key = _norm_file_key(str(cp))
+        if key in seen_files:
             continue
-        try:
-            resolved_cp = cp.resolve()
-        except OSError:
-            resolved_cp = cp
-        if resolved_cp in seen_files:
-            continue
-        seen_files.add(resolved_cp)
+        seen_files.add(key)
         card, had_err = _read_json_dict_bom_safe_checked(cp)
         if had_err or card is None:
             parse_errors += 1
@@ -309,15 +420,10 @@ def _load_shift_cards_with_errors(
             cards_by_cid[raw_cid] = card
 
     for cp in pcp_paths:
-        if _is_staleness_sidecar(cp):
+        key = _norm_file_key(str(cp))
+        if key in seen_files:
             continue
-        try:
-            resolved_cp = cp.resolve()
-        except OSError:
-            resolved_cp = cp
-        if resolved_cp in seen_files:
-            continue
-        seen_files.add(resolved_cp)
+        seen_files.add(key)
         card, had_err = _read_json_dict_bom_safe_checked(cp)
         if had_err or card is None:
             parse_errors += 1
@@ -335,20 +441,26 @@ def _load_shift_cards_with_errors(
         if raw_cid and raw_cid not in cards_by_cid:
             cards_by_cid[raw_cid] = card
 
-    for arch_cid, arch_card in archived_cards.items():
-        if arch_cid not in cards_by_cid:
-            cards_by_cid[arch_cid] = arch_card
+    if include_retired:
+        for arch_cid, arch_card in archived_cards.items():
+            if arch_cid not in cards_by_cid:
+                cards_by_cid[arch_cid] = arch_card
 
     return cards_by_cid, parse_errors
 
 
 def _load_shift_cards_map(
-    shifts_dir: pathlib.Path | None,
+    shifts_dir: pathlib.Path | str | None,
     *,
     repo_root: pathlib.Path | str | None = None,
+    include_retired: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Read all valid JSON shift cards across shifts_dir, active/, retired/, and <ops_dir>/runs/."""
-    cards_by_cid, _ = _load_shift_cards_with_errors(shifts_dir, repo_root=repo_root)
+    cards_by_cid, _ = _load_shift_cards_with_errors(
+        shifts_dir,
+        repo_root=repo_root,
+        include_retired=include_retired,
+    )
     return cards_by_cid
 
 
@@ -361,8 +473,13 @@ def _build_status_tree(
 ) -> dict[str, Any]:
     """Build a hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) iteratively from manifest + shift cards."""
     ob = resolve_org_bus()
-    cards_by_cid = _load_shift_cards_map(shifts_dir)
-    manifest_d = ob._safe_dict(manifest)
+    cards_by_cid = _load_shift_cards_map(shifts_dir, include_retired=include_retired)
+    safe_dict_fn = _resolve_ob_attr(ob, "_safe_dict", _safe_dict_local)
+    safe_list_fn = _resolve_ob_attr(ob, "_safe_list", _safe_list_local)
+    is_retired_fn = _resolve_ob_attr(ob, "_is_retired_card", _is_card_retired_local)
+    is_stale_fn = _resolve_ob_attr(ob, "_is_stale_age_card", _is_stale_age_card_local)
+    is_nonempty_str_fn = _resolve_ob_attr(ob, "_is_nonempty_str", _is_nonempty_str_local)
+    manifest_d = safe_dict_fn(manifest)
     now_dt = datetime.now(timezone.utc)
 
     manifest_parent = str(
@@ -382,19 +499,19 @@ def _build_status_tree(
 
     # Pre-collect unique node CIDs requiring live RPC state / step resolution and fetch concurrently.
     rpc_requests: dict[str, tuple[str, dict[str, Any] | None, dict[str, Any] | None, bool]] = {}
-    manifest_entries = [e for e in ob._safe_list(manifest_d.get("conversations")) if isinstance(e, dict)]
+    manifest_entries = [e for e in safe_list_fn(manifest_d.get("conversations")) if isinstance(e, dict)]
     for e in manifest_entries:
         e_cid = str(e.get("conversation_id") or "").strip()
         if not e_cid or e_cid in rpc_requests:
             continue
-        card = ob._safe_dict(cards_by_cid.get(e_cid))
-        is_retired = ob._is_retired_card(e) or ob._is_retired_card(card)
+        card = safe_dict_fn(cards_by_cid.get(e_cid))
+        is_retired = is_retired_fn(e) or is_retired_fn(card)
         if is_retired and not include_retired:
             continue
         if not include_retired and max_age_hours is not None and max_age_hours > 0:
-            has_entry_ts = any(ob._is_nonempty_str(e.get(k)) for k in ("updated_utc", "launch_utc", "created_utc"))
+            has_entry_ts = any(is_nonempty_str_fn(e.get(k)) for k in ("updated_utc", "launch_utc", "created_utc"))
             age_src = e if has_entry_ts else card
-            if ob._is_stale_age_card(age_src, max_age_hours=max_age_hours, now_dt=now_dt):
+            if is_stale_fn(age_src, max_age_hours=max_age_hours, now_dt=now_dt):
                 continue
         need_state = not bool(e.get("status")) and not bool(card.get("status"))
         rpc_requests[e_cid] = (e_cid, card, e, need_state)
@@ -402,10 +519,10 @@ def _build_status_tree(
     for card_cid, card in cards_by_cid.items():
         if not card_cid or card_cid in rpc_requests or not isinstance(card, dict):
             continue
-        is_retired = ob._is_retired_card(card)
+        is_retired = is_retired_fn(card)
         if is_retired and not include_retired:
             continue
-        if not include_retired and ob._is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt):
+        if not include_retired and is_stale_fn(card, max_age_hours=max_age_hours, now_dt=now_dt):
             continue
         need_state = not bool(card.get("status"))
         rpc_requests[card_cid] = (card_cid, card, None, need_state)
@@ -750,8 +867,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         else (shifts_dir.parent if shifts_dir is not None and str(shifts_dir).strip() else None)
     )
     cards_by_cid, parse_errors = _load_shift_cards_with_errors(
-        shifts_dir, repo_root=repo_root_arg or None
+        shifts_dir, repo_root=repo_root_arg or None, include_retired=include_retired
     )
+    safe_dict_fn = _resolve_ob_attr(ob, "_safe_dict", _safe_dict_local)
+    safe_list_fn = _resolve_ob_attr(ob, "_safe_list", _safe_list_local)
+    is_retired_fn = _resolve_ob_attr(ob, "_is_retired_card", _is_card_retired_local)
+    is_stale_fn = _resolve_ob_attr(ob, "_is_stale_age_card", _is_stale_age_card_local)
     if not manifest_paths:
         now_dt = datetime.now(timezone.utc)
         entries = [
@@ -760,8 +881,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                 key=lambda c: (str(c.get("slot") or ""), str(c.get("conversation_id") or "")),
             )
             if include_retired or (
-                not ob._is_retired_card(card)
-                and not ob._is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt)
+                not is_retired_fn(card)
+                and not is_stale_fn(card, max_age_hours=max_age_hours, now_dt=now_dt)
             )
         ]
         manifest["conversations"] = entries
@@ -808,12 +929,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     status_deadline = time.monotonic() + status_budget_s
     rpc_dead = False
     rows = []
-    for e in ob._safe_list(manifest.get("conversations")):
+    infer_level_role_fn = _resolve_ob_attr(ob, "_infer_level_and_role")
+    format_level_fn = _resolve_ob_attr(ob, "_format_level_display")
+    normalize_level_fn = _resolve_ob_attr(ob, "normalize_bus_level")
+    check_done_fn = _resolve_ob_attr(ob, "_check_matching_done_sentinel")
+    resolve_steps_fn = _resolve_ob_attr(ob, "_resolve_live_steps")
+    resolve_model_fn = _resolve_ob_attr(ob, "_resolve_entry_model")
+    watchdog_zone_fn = _resolve_ob_attr(ob, "_compute_watchdog_zone")
+    get_conv_state_fn = _resolve_ob_attr(ob, "get_conv_state")
+    status_cs_timeout_fn = _resolve_ob_attr(ob, "_status_cs_timeout_s")
+    for e in safe_list_fn(manifest.get("conversations")):
         if not isinstance(e, dict):
             continue
         cid = str(e.get("conversation_id") or "").strip()
-        card = ob._safe_dict(cards_by_cid.get(cid)) if cid else {}
-        is_retired = ob._is_retired_card(e) or ob._is_retired_card(card)
+        card = safe_dict_fn(cards_by_cid.get(cid)) if cid else {}
+        is_retired = is_retired_fn(e) or is_retired_fn(card)
         if is_retired and not include_retired:
             continue
         slot = str(e.get("slot") or card.get("slot") or "").strip()
@@ -821,12 +951,12 @@ def cmd_status(args: argparse.Namespace) -> int:
             continue
         if slot.lower().endswith((".staleness", ".staleness.json")):
             continue
-        tags = list(ob._safe_list(e.get("tags")))
+        tags = list(safe_list_fn(e.get("tags")))
         title = str(e.get("title") or card.get("title") or "")
-        inf_lvl, inf_role = ob._infer_level_and_role(slot=slot, tags=tags, title=title)
+        inf_lvl, inf_role = infer_level_role_fn(slot=slot, tags=tags, title=title)
         raw_lvl = str(e.get("pcp_level") or e.get("level") or card.get("level") or inf_lvl).strip()
         try:
-            lvl_disp = ob._format_level_display(ob.normalize_bus_level(raw_lvl))
+            lvl_disp = format_level_fn(normalize_level_fn(raw_lvl))
         except ValueError:
             lvl_disp = raw_lvl
         role = str(
@@ -841,7 +971,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             pathlib.Path(card["done_sentinel"]) if card.get("done_sentinel") else None
         )
         done_ok, done_state = (
-            ob._check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
+            check_done_fn(dp, expected_cid=cid, expected_slot=slot)
             if (dp and cid)
             else (False, "missing")
         )
@@ -860,9 +990,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                 run_state = "UNKNOWN"
             else:
                 try:
-                    run_state = ob.get_conv_state(cid, timeout=min(ob._status_cs_timeout_s(), remaining_s))
+                    run_state = get_conv_state_fn(cid, timeout=min(status_cs_timeout_fn(), remaining_s))
                 except TypeError:
-                    run_state = ob.get_conv_state(cid)
+                    run_state = get_conv_state_fn(cid)
                 if run_state.startswith("ERR("):
                     rpc_dead = True
             status = run_state
@@ -878,19 +1008,19 @@ def cmd_status(args: argparse.Namespace) -> int:
         ).strip()
         if parent_cid == cid:
             parent_cid = ""
-        steps = ob._resolve_live_steps(cid, card=card, entry=e)
+        steps = resolve_steps_fn(cid, card=card, entry=e)
         rows.append({
             "slot": slot,
             "conversation_id": cid,
             "run_state": run_state,
             "has_done": done_ok,
             "done_state": done_state,
-            "model": ob._resolve_entry_model(e, card),
+            "model": resolve_model_fn(e, card),
             "parent_cid": parent_cid,
             "level": lvl_disp,
             "role": role,
             "steps": steps,
-            "watchdog_zone": ob._compute_watchdog_zone(steps),
+            "watchdog_zone": watchdog_zone_fn(steps),
             "status": status,
             "retired": is_retired,
         })

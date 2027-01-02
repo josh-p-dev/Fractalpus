@@ -39,6 +39,9 @@ from fractalpus.budget.ledger import (
     OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
 )
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.smartscripts.crystallizer_shadow_cell import (
+    verify_and_persist_shadow_receipt,
+)
 from fractalpus.smartscripts.graduation_pipeline import mine_and_graduate
 from fractalpus.smartscripts.native_wal_motif_miner import mine_wal_motifs
 
@@ -1021,7 +1024,15 @@ def _process_repo(
     store_dir = repo_root / ".ops" / "smartscripts"
     staged_dir = store_dir / "staged"
     compositions_dir = store_dir / "compositions"
+    shadow_receipts_dir = store_dir / "shadow_receipts"
     depot_packs_dir = _resolve_depot_packs_dir(config)
+    raw_shadow_replay = config.get("shadow_replay")
+    shadow_replay_fn = raw_shadow_replay if callable(raw_shadow_replay) else None
+    expected_shadow_digest = (
+        config.get("expected_shadow_digest")
+        if isinstance(config.get("expected_shadow_digest"), str)
+        else None
+    )
 
     graduated_packs: list[dict[str, Any]] = []
     composed_packs: list[dict[str, Any]] = []
@@ -1030,6 +1041,8 @@ def _process_repo(
     federated_packs: list[str] = []
     federation_blocked: list[dict[str, Any]] = []
     proof_certificates: list[dict[str, Any]] = []
+    shadow_receipts: list[dict[str, Any]] = []
+    shadow_gate_rejected: list[dict[str, Any]] = []
     registry_roots: list[str] = []
     depot_available = _is_depot_available()
 
@@ -1098,6 +1111,25 @@ def _process_repo(
                         "created_at_utc": _utc_iso(),
                     }
                     if not dry_run:
+                        # Gate check runs before writing pack artifacts so rejected motifs leave zero files.
+                        pre_decision = verify_and_persist_shadow_receipt(
+                            list(steps),
+                            motif_id=skill_id,
+                            receipts_dir=shadow_receipts_dir,
+                            shadow_replay=shadow_replay_fn,
+                            expected_shadow_digest=expected_shadow_digest,
+                            dry_run=dry_run,
+                            auto_activate=auto_activate,
+                        )
+                        if not pre_decision.passed:
+                            shadow_gate_rejected.append(
+                                {
+                                    "skill_id": skill_id,
+                                    "motif_id": skill_id,
+                                    "reason": pre_decision.rejection_reason,
+                                }
+                            )
+                            continue
                         skill_dir.mkdir(parents=True, exist_ok=True)
                         script_path.write_text(script_src, encoding="utf-8")
                         _atomic_write_json(manifest_path, manifest_payload)
@@ -1110,6 +1142,8 @@ def _process_repo(
                                 "updated_at_utc": _utc_iso(),
                             },
                         )
+                    else:
+                        pre_decision = None
                     graduated_items.append(
                         {
                             "skill_id": skill_id,
@@ -1118,14 +1152,65 @@ def _process_repo(
                             "manifest_path": str(manifest_path),
                             "script_path": str(script_path),
                             "_manifest_payload": manifest_payload,
+                            "_steps": list(steps),
+                            "_shadow_decision": pre_decision,
                         }
                     )
 
             for item in graduated_items:
+                if time.monotonic() >= deadline:
+                    budget_hit = True
+                    break
                 manifest_payload_cached = item.pop("_manifest_payload", None)
+                candidate_steps = item.pop("_steps", None)
+                pre_decision = item.pop("_shadow_decision", None)
                 skill_id = item["skill_id"]
                 script_sha = item["script_sha256"]
                 manifest_path_str = item["manifest_path"]
+
+                manifest_payload: dict[str, Any] | None = (
+                    dict(manifest_payload_cached)
+                    if isinstance(manifest_payload_cached, Mapping)
+                    else None
+                )
+                if manifest_payload is None and manifest_path_str and Path(manifest_path_str).is_file():
+                    try:
+                        loaded = json.loads(Path(manifest_path_str).read_text(encoding="utf-8"))
+                        if isinstance(loaded, Mapping):
+                            manifest_payload = dict(loaded)
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        manifest_payload = None
+
+                if pre_decision is not None:
+                    decision = pre_decision
+                else:
+                    steps_for_gate = candidate_steps
+                    if steps_for_gate is None and isinstance(manifest_payload, Mapping):
+                        steps_for_gate = manifest_payload.get("steps")
+                    decision = verify_and_persist_shadow_receipt(
+                        steps_for_gate if steps_for_gate is not None else (),
+                        motif_id=skill_id,
+                        receipts_dir=shadow_receipts_dir,
+                        shadow_replay=shadow_replay_fn,
+                        expected_shadow_digest=expected_shadow_digest,
+                        dry_run=dry_run,
+                        auto_activate=auto_activate,
+                    )
+
+                if not decision.passed:
+                    shadow_gate_rejected.append(
+                        {
+                            "skill_id": skill_id,
+                            "motif_id": skill_id,
+                            "reason": decision.rejection_reason,
+                        }
+                    )
+                    continue
+
+                item["shadow_receipt_path"] = decision.receipt_path
+                item["shadow_receipt_digest"] = decision.receipt_digest
+                shadow_receipts.append(decision.to_dict())
+
                 graduated_packs.append(item)
                 if auto_activate:
                     activated_packs.append(skill_id)
@@ -1142,18 +1227,6 @@ def _process_repo(
                                 "timestamp_utc": _utc_iso(),
                             },
                         )
-                manifest_payload: dict[str, Any] | None = (
-                    dict(manifest_payload_cached)
-                    if isinstance(manifest_payload_cached, Mapping)
-                    else None
-                )
-                if manifest_payload is None and manifest_path_str and Path(manifest_path_str).is_file():
-                    try:
-                        loaded = json.loads(Path(manifest_path_str).read_text(encoding="utf-8"))
-                        if isinstance(loaded, Mapping):
-                            manifest_payload = dict(loaded)
-                    except (OSError, json.JSONDecodeError, ValueError):
-                        manifest_payload = None
 
                 if depot_available and manifest_payload is not None:
                     cert_receipt = _verify_manifest_static_receipt(
@@ -1266,6 +1339,8 @@ def _process_repo(
         "federated_packs": federated_packs,
         "federation_blocked": federation_blocked,
         "proof_certificates": proof_certificates,
+        "shadow_receipts": shadow_receipts,
+        "shadow_gate_rejected": shadow_gate_rejected,
         "registry_roots": registry_roots,
     }
 
@@ -1300,6 +1375,8 @@ def run_smartscript_crystallizer_tick(
     federated_packs: list[str] = []
     federation_blocked: list[dict[str, Any]] = []
     proof_certificates: list[dict[str, Any]] = []
+    shadow_receipts: list[dict[str, Any]] = []
+    shadow_gate_rejected: list[dict[str, Any]] = []
     registry_roots: list[str] = []
 
     try:
@@ -1319,6 +1396,8 @@ def run_smartscript_crystallizer_tick(
             federated_packs.extend(res["federated_packs"])
             federation_blocked.extend(res["federation_blocked"])
             proof_certificates.extend(res.get("proof_certificates", []))
+            shadow_receipts.extend(res.get("shadow_receipts", []))
+            shadow_gate_rejected.extend(res.get("shadow_gate_rejected", []))
             for root_str in res.get("registry_roots", []):
                 if root_str not in registry_roots:
                     registry_roots.append(root_str)
@@ -1350,6 +1429,8 @@ def run_smartscript_crystallizer_tick(
             "proof_certificates": proof_certificates,
             "proof_certificate": proof_certificates[-1] if proof_certificates else None,
             "static_proof_verified": static_proof_verified,
+            "shadow_receipts": shadow_receipts,
+            "shadow_gate_rejected": shadow_gate_rejected,
             "registry_roots": registry_roots,
         }
     except Exception as exc:  # noqa: BLE001
@@ -1380,6 +1461,8 @@ def run_smartscript_crystallizer_tick(
             "proof_certificates": proof_certificates,
             "proof_certificate": proof_certificates[-1] if proof_certificates else None,
             "static_proof_verified": static_proof_verified,
+            "shadow_receipts": shadow_receipts,
+            "shadow_gate_rejected": shadow_gate_rejected,
             "registry_roots": registry_roots,
         }
 

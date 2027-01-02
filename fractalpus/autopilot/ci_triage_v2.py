@@ -95,6 +95,14 @@ _FAILING_CHECK_STATES: frozenset[str] = frozenset(
     {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
 )
 _GREEN_CHECK_STATES: frozenset[str] = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+_POLICY_REVIEW_LABEL: str = "policy-change-reviewed"
+_HELD_IMMUTABLE_RAIL_TOKENS: tuple[str, ...] = (
+    "immutable_rail_modified",
+    "immutable-rail",
+    "immutable_rail",
+    "immutable rail",
+    "immutable rails guard",
+)
 _COMMS_ALERT_TARGETS: tuple[str, ...] = ("@cos", "#ci-heal")
 _INFRA_BILLING_ALERT_TARGETS: tuple[str, ...] = ("@l0", "@cos")
 BILLING_QUOTA_ALERT_COOLDOWN_SEC: float = 3600.0
@@ -375,6 +383,51 @@ def _check_status_token(check: Any) -> str:
     if not isinstance(check, Mapping):
         return ""
     return str(check.get("conclusion") or check.get("state") or check.get("status") or "").strip().upper()
+
+
+def _pr_has_policy_review_label(pr: Mapping[str, Any]) -> bool:
+    """Return True if the PR carries the maintainer ``policy-change-reviewed`` label."""
+    labels = pr.get("labels")
+    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes)):
+        return False
+    target = _POLICY_REVIEW_LABEL.lower()
+    for item in labels:
+        if isinstance(item, str) and item.strip().lower() == target:
+            return True
+        if isinstance(item, Mapping):
+            name = str(item.get("name") or "").strip().lower()
+            if name == target:
+                return True
+    return False
+
+
+def _is_held_immutable_rail_check(check: Mapping[str, Any]) -> bool:
+    """Return True when a failing check is a held-rail policy gate check."""
+    parts: list[str] = []
+    for key in ("name", "context", "description", "title", "summary", "message"):
+        val = check.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    output_node = check.get("output")
+    if isinstance(output_node, str) and output_node.strip():
+        parts.append(output_node)
+    elif isinstance(output_node, Mapping):
+        for key in ("title", "summary", "text"):
+            val = output_node.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val)
+    annotations = check.get("annotations")
+    if isinstance(annotations, list):
+        for ann in annotations:
+            if isinstance(ann, str) and ann.strip():
+                parts.append(ann)
+            elif isinstance(ann, Mapping):
+                for key in ("message", "title", "raw_details"):
+                    val = ann.get(key)
+                    if isinstance(val, str) and val.strip():
+                        parts.append(val)
+    haystack = "\n".join(parts).lower()
+    return any(tok in haystack for tok in _HELD_IMMUTABLE_RAIL_TOKENS)
 
 
 def extract_run_and_job_ids(details_url: str) -> tuple[str | None, str | None]:
@@ -1030,7 +1083,7 @@ class CITriageSniperV2:
                 "--state",
                 "open",
                 "--json",
-                "number,headRefName,headRefOid,statusCheckRollup,url,title,files,isDraft",
+                "number,headRefName,headRefOid,statusCheckRollup,url,title,files,isDraft,labels",
             ],
             timeout=timeout,
         )
@@ -1296,7 +1349,36 @@ class CITriageSniperV2:
             if not failing_checks:
                 continue
 
-            first_fail = failing_checks[0]
+            if not _pr_has_policy_review_label(pr):
+                non_held_failures = [
+                    c for c in failing_checks if not _is_held_immutable_rail_check(c)
+                ]
+                if not non_held_failures:
+                    held_names = [
+                        str(c.get("name") or c.get("context") or "immutable_rail_modified")
+                        for c in failing_checks
+                    ]
+                    skip_event = {
+                        "action": "skip_held_immutable_rail",
+                        "reason": "immutable_rail_modified_awaiting_policy_review",
+                        "required_label": _POLICY_REVIEW_LABEL,
+                        "spawn_sniper": False,
+                        "sniper_skipped": True,
+                        "launch_accepted": False,
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "branch": branch,
+                        "check_name": held_names[0],
+                        "held_checks": held_names,
+                        "dry_run": self.dry_run,
+                    }
+                    self._emit(skip_event)
+                    actions.append(skip_event)
+                    processed_prs.append(pr_number)
+                    continue
+                first_fail = non_held_failures[0]
+            else:
+                first_fail = failing_checks[0]
             dedupe_key = f"{pr_number}:{head_sha}"
             already_dispatched = (
                 dedupe_key in dispatched

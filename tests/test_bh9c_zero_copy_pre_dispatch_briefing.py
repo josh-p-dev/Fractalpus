@@ -11,6 +11,8 @@ import pytest
 from fractalpus.bus_cells import conversation_create_cell as ccc
 from fractalpus.bus_cells import manifest_launch_cell as mlc
 
+_SYNTHETIC_L0_MODEL = "synthetic-model-a"
+
 
 def _write_json(path: pathlib.Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,7 +49,9 @@ def _make_fake_ob(
         return None
 
     def _call_cs(_method: str, _payload: dict[str, Any]) -> dict[str, Any]:
-        return create_resp or {"conversation": {"id": "11111111-1111-1111-1111-111111111111", "model": "gemini-4-neon-high"}}
+        return create_resp or {
+            "conversation": {"id": "11111111-1111-1111-1111-111111111111", "model": _SYNTHETIC_L0_MODEL}
+        }
 
     def _verify_returned_model(
         conv: dict[str, Any],
@@ -104,7 +108,7 @@ def test_per_batch_mission_and_prompt_memoization_and_parity(
     def _counting_load_config(cwd: pathlib.Path | str | None = None) -> dict[str, Any]:
         nonlocal cfg_calls
         cfg_calls += 1
-        return {"models": {"l0": "gemini-4-neon-high"}}
+        return {"models": {"l0": _SYNTHETIC_L0_MODEL}}
 
     read_calls = 0
     orig_read_text = pathlib.Path.read_text
@@ -173,12 +177,12 @@ def test_single_create_full_conversation_deduplicates_config_reads(
         nonlocal cfg_calls
         cfg_calls += 1
         return {
-            "models": {"l0": "gemini-4-neon-high"},
+            "models": {"l0": _SYNTHETIC_L0_MODEL, "allowed_l0_models": [_SYNTHETIC_L0_MODEL]},
             "topology": {"auto_pin_levels": ["L0"]},
         }
 
     fake_ob = _make_fake_ob(
-        create_resp={"conversation": {"id": "22222222-2222-2222-2222-222222222222", "model": "gemini-4-neon-high"}},
+        create_resp={"conversation": {"id": "22222222-2222-2222-2222-222222222222", "model": _SYNTHETIC_L0_MODEL}},
     )
     monkeypatch.setattr(ccc, "get_org_bus", lambda: fake_ob)
     monkeypatch.setattr(ccc.config_loader, "load_config", _counting_load_config)
@@ -186,7 +190,7 @@ def test_single_create_full_conversation_deduplicates_config_reads(
     conv, wire_model = ccc.create_full_conversation(
         project_id="proj-1",
         title="[L0] Test Shift",
-        model="gemini-4-neon-high",
+        model=_SYNTHETIC_L0_MODEL,
         tags=["level:l0"],
         prompt_text="Run shift.",
         allow_l0=True,
@@ -194,7 +198,7 @@ def test_single_create_full_conversation_deduplicates_config_reads(
         level="L0",
     )
     assert conv["id"] == "22222222-2222-2222-2222-222222222222"
-    assert wire_model == "gemini-4-neon-high"
+    assert wire_model == _SYNTHETIC_L0_MODEL
     # Even with default snapshot=None, cfg is loaded once and reused internally.
     assert cfg_calls == 1
 

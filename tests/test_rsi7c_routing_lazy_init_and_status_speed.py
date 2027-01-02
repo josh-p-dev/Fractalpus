@@ -131,7 +131,8 @@ def test_thompson_bandit_cold_import_eliminates_eager_package_tax() -> None:
 
 
 def test_concurrent_8_thread_import_stress_no_deadlock() -> None:
-    barrier = threading.Barrier(8)
+    worker_ids = list(range(8))
+    barrier = threading.Barrier(len(worker_ids))
     errors: list[BaseException] = []
 
     def _worker(idx: int) -> str:
@@ -153,13 +154,13 @@ def test_concurrent_8_thread_import_stress_no_deadlock() -> None:
             raise
 
     t0 = time.perf_counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(_worker, range(8)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(worker_ids)) as pool:
+        results = list(pool.map(_worker, worker_ids))
     elapsed_s = time.perf_counter() - t0
 
     assert not errors, f"Concurrent import errors: {errors}"
-    assert len(results) == 8
-    assert elapsed_s < 2.0, f"Concurrent 8-thread import took {elapsed_s:.3f}s"
+    assert results == [f"ok-{idx}" for idx in worker_ids]
+    assert elapsed_s < 2.0, f"Concurrent import stress took {elapsed_s:.3f}s"
 
 
 def test_all_previously_exported_symbols_importable_and_unknown_raises() -> None:

@@ -11,7 +11,7 @@
 </p>
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 5.21.85" src="https://img.shields.io/badge/version-5.21.85-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 5.21.86" src="https://img.shields.io/badge/version-5.21.86-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
 </p>
@@ -73,7 +73,7 @@ If you prefer installing manually instead of using the 1-click agent prompt abov
 ```bash
 # Install the latest pinned GitHub Release wheel (Python 3.10+, zero dependencies)
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.85/fractalpus-5.21.85-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.86/fractalpus-5.21.86-py3-none-any.whl
 
 # Install plugin rules, hooks, and skills (use --mode copy on Windows)
 fractalpus install --mode copy
@@ -86,7 +86,7 @@ fractalpus doctor
 ```
 
 > [!NOTE]
-> **Windows PowerShell note:** Use a single line for the wheel install command (`pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.85/fractalpus-5.21.85-py3-none-any.whl`). Always download from [`releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) when checking for newer builds.
+> **Windows PowerShell note:** Use a single line for the wheel install command (`pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.86/fractalpus-5.21.86-py3-none-any.whl`). Always download from [`releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) when checking for newer builds.
 
 ### Already Installed? 60-Second Quickstart (Offline, $0)
 
@@ -345,7 +345,7 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.21.85` | `pyproject.toml` |
+| **Version** | `v5.21.86` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `243` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `48` (`16` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |

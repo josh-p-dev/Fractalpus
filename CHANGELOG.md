@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.86] - 2027-01-02
+
+**Crucible B & Live Windows Upgrade/Install Cures (`Epic #10064`), Round-2 Emergent Onboarding Refinements (`Epic #10062`), & Live RSI Cures / Cellular Decomposition (`Epic #10050` `SING-43`, `SING-44B`)** (**42/42 consecutive published green micro-releases!**) shipping **9 merged commits** since `v5.21.85`!
+
+### Fixed & Hardened — Crucible B & Live Windows Upgrade/Install Cures (`Epic #10064`)
+- **Crucible B & Live Windows Upgrade/Install Cures (`Epic #10064`: `CRUCB-1..4`, `#10070`, `#10071`, `#10073`, `#10072`):** Cured Windows `stage=swap` 60s timeout in `upgrade --local-main` with fast robocopy/incremental mirror fallback (`CRUCB-1 #10065`); staged `install --mode copy` with `shutil.copy2` to avoid NTFS fsync storms (`CRUCB-2 #10066`); cured crystallizer starvation and S2 telemetry bug (`CRUCB-3 #10067`); cured Crucible B Loop 4 native routing hit rate with honest memo/cache and recency window (`CRUCB-4 #10068`).
+
+### Added & Refined — Round-2 Emergent Onboarding (`Epic #10062`)
+- **Round-2 Emergent Onboarding Refinements (`Epic #10062` / `#10063` / `#10069`):** Applied 4 post-eval emergent onboarding refinements.
+
+### Fixed & Refactored — Live RSI Cures & Cellular Decomposition (`Epic #10050`)
+- **Live RSI Cures & Cellular Decomposition (`Epic #10050` `SING-43`, `SING-44B`: `#10059`, `#10058`, `#10060`, `#10061`):** Cured `capability_ledger` lock `TimeoutError` with atomic per-PID spooling (`SING-43A`); added transient git ref-lock retry in `merge-closeout` (`SING-43B`); disabled `pytest-xdist` on Windows targeted `pre-pr-verify` runs (`SING-43C`); strangler-fig decomposed `repo_graph` into cohesive `repo_graph_cells` (`SING-44B`).
+
 ## [5.21.85] - 2027-01-02
 
 **Emergent Human-Centered Onboarding (`Epic #9999`), Runtime/Upgrade/Autopilot & Native-Routing Cures (`Epic #10000`), Cold-Wheel Crucible & Release-Parity Cures (`Epic #10014`), Pure-Blood S0 (`SING-16B`) & SmartScripts/Epistemic Wave (`SING-39/40`, Wave-8)** (**41/41 consecutive published green micro-releases!**) shipping **22 merged commits** since `v5.21.84`!

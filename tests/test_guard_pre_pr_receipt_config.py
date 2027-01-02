@@ -99,6 +99,7 @@ def test_require_create_receipt_explicit_true_blocks_without_receipt(
                 "head_sha": head_sha,
                 "timestamp_utc": "2026-12-28T09:00:00Z",
                 "all_passed": True,
+                "executed_checks": 1,
             }
         ),
         encoding="utf-8",

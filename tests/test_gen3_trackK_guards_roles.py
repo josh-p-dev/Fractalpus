@@ -117,6 +117,7 @@ def test_external_repo_pr_create_explicit_opt_in_requires_valid_receipt(tmp_path
         {
             "head_sha": head_sha,
             "all_passed": True,
+            "executed_checks": 1,
             "timestamp_utc": "2026-12-28T00:00:00Z",
         },
     )

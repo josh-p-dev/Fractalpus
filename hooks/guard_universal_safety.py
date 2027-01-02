@@ -2025,9 +2025,10 @@ def _check_pre_pr_receipt_guard(
         if explicit_repo_raw:
             target_repo = _normalize_gh_repo(explicit_repo_raw)
             checkout_repo = _resolve_checkout_gh_repo(resolved_cwd, active_cfg)
+            mismatched_target = not checkout_repo or target_repo != checkout_repo
+            explicit_opt_out = _explicit_require_create_receipt(active_cfg) is False
             if not target_repo or (
-                not explicit_flag_repo_raw
-                and (not checkout_repo or target_repo != checkout_repo)
+                mismatched_target and (not explicit_flag_repo_raw or explicit_opt_out)
             ):
                 require_create_receipt = True
 
@@ -2922,6 +2923,7 @@ def _run_self_test() -> int:
                         "head_sha": head_sha,
                         "timestamp_utc": "2026-12-25T07:00:00Z",
                         "all_passed": True,
+                        "executed_checks": 1,
                     }
                 ),
                 encoding="utf-8",
@@ -2940,7 +2942,14 @@ def _run_self_test() -> int:
                 sha = fixture_git("commit-tree", fixture_git("write-tree"), "-p", "HEAD", "-m", name)
                 fixture_git("update-ref", "HEAD", sha)
                 (receipts_dir / f"{sha}.json").write_text(
-                    json.dumps({"head_sha": sha, "all_passed": True, "timestamp_utc": "2026-12-25T07:00:00Z"}),
+                    json.dumps(
+                        {
+                            "head_sha": sha,
+                            "all_passed": True,
+                            "executed_checks": 1,
+                            "timestamp_utc": "2026-12-25T07:00:00Z",
+                        }
+                    ),
                     encoding="utf-8",
                 )
                 return sha

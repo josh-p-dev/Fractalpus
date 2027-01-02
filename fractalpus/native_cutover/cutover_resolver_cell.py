@@ -1831,3 +1831,89 @@ def check_host_abi_preflight(
         reason="ok" if ok else ",".join(reasons),
         details=details,
     )
+
+
+def resolve_verified_ops_native_binary(
+    repo_root: Path | str | None = None,
+    *,
+    binary_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Resolve and SHA-256 verify ``.ops/native/fractalpus-native(.exe)``.
+
+    Uses stat-keyed SHA256SUMS caching via :func:`verify_binary_sha256` for
+    sub-millisecond warm lookups. Fails closed on missing checksums, SHA-256
+    mismatch, or unreadable files without raising.
+    """
+    exe_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+    if binary_path is not None:
+        bpath = Path(binary_path)
+    elif repo_root is not None:
+        bpath = Path(repo_root) / ".ops" / "native" / exe_name
+    else:
+        bpath = Path.cwd() / ".ops" / "native" / exe_name
+
+    if not bpath.is_file():
+        return {
+            "verified": False,
+            "tampered": False,
+            "binary_path": str(bpath),
+            "actual_sha256": None,
+            "expected_sha256": None,
+            "sums_path": None,
+            "reason": "binary_absent",
+        }
+
+    m = _manifest_mod()
+    primary_sums = bpath.parent / m.MAIN_RELEASE_SHA256SUMS_FILENAME
+    fallback_sums = bpath.parent / m.SHA256SUMS_FILENAME
+    has_primary = primary_sums.is_file()
+    has_fallback = fallback_sums.is_file()
+    if not has_primary and not has_fallback:
+        return {
+            "verified": False,
+            "tampered": False,
+            "binary_path": str(bpath),
+            "actual_sha256": None,
+            "expected_sha256": None,
+            "sums_path": None,
+            "reason": "checksum_missing",
+        }
+
+    chosen_sums = primary_sums if has_primary else fallback_sums
+    try:
+        vr = verify_binary_sha256(
+            bpath,
+            sha256sums_path=primary_sums if has_primary else None,
+            fallback_sha256sums_path=fallback_sums if has_fallback else None,
+            auto_repair_stale_sums=False,
+        )
+    except OSError as exc:
+        return {
+            "verified": False,
+            "tampered": True,
+            "binary_path": str(bpath),
+            "actual_sha256": None,
+            "expected_sha256": None,
+            "sums_path": str(chosen_sums),
+            "reason": f"binary_unreadable:{type(exc).__name__}",
+        }
+    except Exception as exc:  # noqa: BLE001 - fail closed without crashing fastpath
+        return {
+            "verified": False,
+            "tampered": True,
+            "binary_path": str(bpath),
+            "actual_sha256": None,
+            "expected_sha256": None,
+            "sums_path": str(chosen_sums),
+            "reason": f"verification_error:{type(exc).__name__}",
+        }
+
+    return {
+        "verified": bool(vr.verified),
+        "tampered": bool(vr.tampered),
+        "binary_path": str(bpath),
+        "actual_sha256": vr.actual_sha256,
+        "expected_sha256": vr.expected_sha256,
+        "sums_path": str(chosen_sums),
+        "reason": str(vr.reason),
+    }

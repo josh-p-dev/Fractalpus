@@ -24,17 +24,24 @@ from fractalpus.vitals import zero_silent_zero_gate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-OWNED_BUS_MODULES: tuple[str, ...] = (
-    "fractalpus/bus/reap_orphans.py",
-    "fractalpus/bus/close_wave.py",
-    "fractalpus/bus/rebind.py",
-    "fractalpus/bus/status.py",
-    "fractalpus/bus/worktree_pool.py",
-    "fractalpus/bus/retire_cells/common.py",
-    "fractalpus/bus/retire_cells/commands.py",
-    "fractalpus/bus/retire_cells/decision_effect.py",
-    "fractalpus/bus/retire_cells/post_retire_stages.py",
-)
+def _discover_cured_bus_modules() -> tuple[str, ...]:
+    bus_dir = REPO_ROOT / "fractalpus" / "bus"
+    top_stems = {"reap_orphans", "close_wave", "rebind", "status", "worktree_pool"}
+    retire_stems = {"common", "commands", "decision_effect", "post_retire_stages"}
+    discovered = [
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in sorted(bus_dir.glob("*.py"))
+        if p.stem in top_stems
+    ]
+    discovered.extend(
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in sorted((bus_dir / "retire_cells").glob("*.py"))
+        if p.stem in retire_stems
+    )
+    return tuple(discovered)
+
+
+OWNED_BUS_MODULES: tuple[str, ...] = _discover_cured_bus_modules()
 
 
 def test_owned_bus_modules_pass_zero_silent_zero_gate() -> None:

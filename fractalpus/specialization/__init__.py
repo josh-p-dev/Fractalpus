@@ -130,11 +130,23 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
+def _load_selector() -> Any:
+    import fractalpus.specialization.selector as _mod
+
+    return _mod
+
+
+_STATIC_MODULE_LOADERS: dict[str, Any] = {
+    "fractalpus.specialization.selector": _load_selector,
+}
+
+
 def __getattr__(name: str) -> Any:
     target = _LAZY_EXPORTS.get(name)
     if target is not None:
         module_path, attr_name = target
-        module = importlib.import_module(module_path)
+        loader = _STATIC_MODULE_LOADERS.get(module_path)
+        module = loader() if loader is not None else importlib.import_module(module_path)
         value = getattr(module, attr_name)
         globals()[name] = value
         return value

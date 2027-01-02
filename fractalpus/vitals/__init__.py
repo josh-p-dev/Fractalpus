@@ -96,11 +96,93 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
+def _load_checks_hygiene() -> Any:
+    import fractalpus.vitals.checks_hygiene as _mod
+
+    return _mod
+
+
+def _load_checks_topology() -> Any:
+    import fractalpus.vitals.checks_topology as _mod
+
+    return _mod
+
+
+def _load_degraded_organ_reconciler() -> Any:
+    import fractalpus.vitals.degraded_organ_reconciler as _mod
+
+    return _mod
+
+
+def _load_degraded_organs_drilldown() -> Any:
+    import fractalpus.vitals.degraded_organs_drilldown as _mod
+
+    return _mod
+
+
+def _load_foom_receipt_compiler() -> Any:
+    import fractalpus.vitals.foom_receipt_compiler as _mod
+
+    return _mod
+
+
+def _load_friction_radar() -> Any:
+    import fractalpus.vitals.friction_radar as _mod
+
+    return _mod
+
+
+def _load_observer() -> Any:
+    import fractalpus.vitals.observer as _mod
+
+    return _mod
+
+
+def _load_pqc_slo_telemetry_exporter() -> Any:
+    import fractalpus.vitals.pqc_slo_telemetry_exporter as _mod
+
+    return _mod
+
+
+def _load_reporting() -> Any:
+    import fractalpus.vitals.reporting as _mod
+
+    return _mod
+
+
+def _load_runner() -> Any:
+    import fractalpus.vitals.runner as _mod
+
+    return _mod
+
+
+def _load_scoreboard_publisher() -> Any:
+    import fractalpus.vitals.scoreboard_publisher as _mod
+
+    return _mod
+
+
+_STATIC_MODULE_LOADERS: dict[str, Any] = {
+    "fractalpus.vitals.checks_hygiene": _load_checks_hygiene,
+    "fractalpus.vitals.checks_topology": _load_checks_topology,
+    "fractalpus.vitals.degraded_organ_reconciler": _load_degraded_organ_reconciler,
+    "fractalpus.vitals.degraded_organs_drilldown": _load_degraded_organs_drilldown,
+    "fractalpus.vitals.foom_receipt_compiler": _load_foom_receipt_compiler,
+    "fractalpus.vitals.friction_radar": _load_friction_radar,
+    "fractalpus.vitals.observer": _load_observer,
+    "fractalpus.vitals.pqc_slo_telemetry_exporter": _load_pqc_slo_telemetry_exporter,
+    "fractalpus.vitals.reporting": _load_reporting,
+    "fractalpus.vitals.runner": _load_runner,
+    "fractalpus.vitals.scoreboard_publisher": _load_scoreboard_publisher,
+}
+
+
 def __getattr__(name: str) -> Any:
     target = _LAZY_EXPORTS.get(name)
     if target is not None:
         module_path, attr_name = target
-        module = importlib.import_module(module_path)
+        loader = _STATIC_MODULE_LOADERS.get(module_path)
+        module = loader() if loader is not None else importlib.import_module(module_path)
         value = getattr(module, attr_name)
         globals()[name] = value
         return value

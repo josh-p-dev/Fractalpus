@@ -161,6 +161,7 @@ def extract_smartscript_adoption_cockpit(metrics: Mapping[str, Any]) -> dict[str
         return {
             "status": UNMEASURED,
             "adoption_pct": None,
+            "ss_hits": 0,
             "tier_mix": {"S0": 0, "S1": 0, "S2": 0},
             "pareto_token_uplift": None,
             "pareto_usd_uplift": None,
@@ -199,9 +200,17 @@ def extract_smartscript_adoption_cockpit(metrics: Mapping[str, Any]) -> dict[str
     missed = raw.get("missed_smartscript_count")
     missed_count = int(missed) if isinstance(missed, (int, float)) and not isinstance(missed, bool) else 0
 
+    raw_hits = raw.get("ss_hits")
+    ss_hits = (
+        int(raw_hits)
+        if isinstance(raw_hits, (int, float)) and not isinstance(raw_hits, bool)
+        else (tier_mix["S0"] + tier_mix["S1"] + tier_mix["S2"])
+    )
+
     return {
         "status": str(raw.get("status") or UNMEASURED),
         "adoption_pct": float(adoption_pct) if adoption_pct is not None else None,
+        "ss_hits": ss_hits,
         "tier_mix": tier_mix,
         "pareto_token_uplift": float(token_uplift) if token_uplift is not None else None,
         "pareto_usd_uplift": float(usd_uplift) if usd_uplift is not None else None,
@@ -400,6 +409,7 @@ def render_foom_receipt_markdown(payload: Mapping[str, Any]) -> str:
                 "",
                 f"- **Status:** `{cockpit.get('status', UNMEASURED)}`",
                 f"- **Adoption %:** `{adoption_str}`",
+                f"- **SS Hits:** `{cockpit.get('ss_hits', 0)}`",
                 f"- **Tier Mix (S0/S1/S2):** `S0={mix.get('S0', 0)} / S1={mix.get('S1', 0)} / S2={mix.get('S2', 0)}`",
                 f"- **Pareto Token Uplift:** `{tok_str}`",
                 f"- **Pareto USD Uplift:** `{usd_str}`",
@@ -525,6 +535,15 @@ def compile_foom_receipt(
         strict_sealed=strict_sealed,
     )
     metrics = collect_scoreboard_metrics(resolved_ops, head_sha=expected_head_sha)
+    raw_cockpit = metrics.get("smartscript_adoption_cockpit")
+    if not isinstance(raw_cockpit, Mapping) or str(raw_cockpit.get("status") or UNMEASURED) == UNMEASURED:
+        from fractalpus.vitals.live_hud_receipt_generator import (
+            generate_smartscript_adoption_cockpit,
+        )
+
+        cockpit_repo = resolved_ops.parent if resolved_ops.name == ".ops" else resolved_root
+        metrics = dict(metrics)
+        metrics["smartscript_adoption_cockpit"] = generate_smartscript_adoption_cockpit(cockpit_repo)
     payload = evaluate_foom_thresholds(
         metrics,
         thresholds=thresholds,

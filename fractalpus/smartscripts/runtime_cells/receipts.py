@@ -197,19 +197,51 @@ def record_receipt(
     runtime.receipt_log_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_append_jsonl(runtime.receipt_log_path, receipt.to_dict())
     if is_live_effective:
+        from fractalpus.smartscripts.ledger_bridge import (
+            DEFAULT_BASELINE_LATENCY_MS,
+            DEFAULT_USD_PER_1K_TOKENS,
+        )
+
         executed_steps = sum(
             1 for entry in receipt.step_outputs
             if isinstance(entry, dict) and not entry.get("skipped")
+        )
+        baseline_ms = max(
+            DEFAULT_BASELINE_LATENCY_MS,
+            float(max(1, executed_steps)) * 1500.0,
+        )
+        exec_mode_lower = str(receipt.execution_mode or "").lower()
+        if "system2" in exec_mode_lower or "deepseek" in exec_mode_lower:
+            gear = "S2"
+        elif "jev" in exec_mode_lower or "system1_s1" in exec_mode_lower:
+            gear = "S1"
+        else:
+            gear = "S0"
+        pareto_tok = (
+            float(receipt.tokens_saved_est)
+            if receipt.tokens_saved_est > 0
+            else None
+        )
+        pareto_usd = (
+            round((receipt.tokens_saved_est / 1000.0) * DEFAULT_USD_PER_1K_TOKENS, 6)
+            if receipt.tokens_saved_est > 0
+            else None
         )
         detail: dict[str, Any] = {
             "receipt_id": receipt.receipt_id,
             "execution_mode": receipt.execution_mode,
             "version": receipt.version,
+            "gear": gear,
             "effective": 1,
             "executed_steps": executed_steps,
+            "baseline_ms": baseline_ms,
             "tokens_saved_est": receipt.tokens_saved_est,
             "baseline_measured": baseline > 0,
         }
+        if pareto_tok is not None:
+            detail["pareto_token_uplift"] = pareto_tok
+        if pareto_usd is not None:
+            detail["pareto_usd_uplift"] = pareto_usd
         measured_benefit = (
             receipt.outputs.get("measured_benefit")
             if isinstance(receipt.outputs, Mapping)
@@ -222,6 +254,10 @@ def record_receipt(
             "state": "effective",
             "kind": "smartscript",
             "detail": detail,
+            "gear": gear,
+            "baseline_ms": baseline_ms,
+            "pareto_token_uplift": pareto_tok,
+            "pareto_usd_uplift": pareto_usd,
         }
         if receipt.execution_id is not None:
             kwargs["execution_id"] = receipt.execution_id

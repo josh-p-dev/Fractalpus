@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from fractalpus.bridges.ssdepot_client import verify_depot_pack
 from fractalpus.commands import depot_cmd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_HAS_PQC_DEPOT = importlib.util.find_spec("smartscript_depot.verification.pqc_envelope") is not None
 
 
 def _run_cli_verify(args: list[str]) -> tuple[int, dict[str, object]]:
@@ -53,17 +57,20 @@ def test_live_subprocess_tampered_fips205_pack_fails_closed(tmp_path: Path) -> N
     assert payload["ok"] is False
     assert payload["verified"] is False
     assert payload["signature_verified"] is False
-    assert payload["verdict"] in {"DIGEST_MISMATCH", "SIGNATURE_INVALID", "MISSING_PUBLIC_KEY"}
+    expected_verdicts = {"DIGEST_MISMATCH", "SIGNATURE_INVALID", "MISSING_PUBLIC_KEY"}
+    if not _HAS_PQC_DEPOT:
+        expected_verdicts.add("PQC_VERIFIER_UNAVAILABLE")
+    assert payload["verdict"] in expected_verdicts
 
 
 def test_forged_signature_with_valid_digest_fails_closed(tmp_path: Path) -> None:
     """Valid SHA-384 digest + valid public key + forged SLH-DSA signature must fail closed."""
-    from smartscript_depot.verification.pqc_envelope import compute_payload_digest
-    from smartscript_depot.verification.pqc_slh_dsa import generate_keypair
+    pqc_envelope = pytest.importorskip("smartscript_depot.verification.pqc_envelope")
+    pqc_slh_dsa = pytest.importorskip("smartscript_depot.verification.pqc_slh_dsa")
 
-    pk, _sk = generate_keypair("slh-dsa-shake-256f")
+    pk, _sk = pqc_slh_dsa.generate_keypair("slh-dsa-shake-256f")
     pack_payload = {"id": "forged.sig", "command": "echo FORGED"}
-    digest = compute_payload_digest(pack_payload, digest_alg="sha384")
+    digest = pqc_envelope.compute_payload_digest(pack_payload, digest_alg="sha384")
 
     forged_pack = tmp_path / "forged_sig.json"
     forged_pack.write_text(
@@ -95,12 +102,12 @@ def test_forged_signature_with_valid_digest_fails_closed(tmp_path: Path) -> None
 
 def test_wrong_sha384_digest_fails_closed(tmp_path: Path) -> None:
     """Signed PackEnvelopeV2 whose payload is mutated after signing must fail closed with DIGEST_MISMATCH."""
-    from smartscript_depot.verification.pqc_envelope import sign_pack_envelope
-    from smartscript_depot.verification.pqc_slh_dsa import generate_keypair
+    pqc_envelope = pytest.importorskip("smartscript_depot.verification.pqc_envelope")
+    pqc_slh_dsa = pytest.importorskip("smartscript_depot.verification.pqc_slh_dsa")
 
-    pk, sk = generate_keypair("slh-dsa-shake-256f")
+    pk, sk = pqc_slh_dsa.generate_keypair("slh-dsa-shake-256f")
     original_payload = {"id": "demo.pack", "command": "echo SAFE"}
-    envelope = sign_pack_envelope(
+    envelope = pqc_envelope.sign_pack_envelope(
         original_payload,
         secret_key=sk,
         key_id="k1",
@@ -143,7 +150,10 @@ def test_missing_signature_on_pqc_envelope_fails_closed(tmp_path: Path) -> None:
     assert res["ok"] is False
     assert res["verified"] is False
     assert res["signature_verified"] is False
-    assert res["verdict"] == "MISSING_SIGNATURE"
+    if _HAS_PQC_DEPOT:
+        assert res["verdict"] == "MISSING_SIGNATURE"
+    else:
+        assert res["verdict"] in {"MISSING_SIGNATURE", "PQC_VERIFIER_UNAVAILABLE"}
 
 
 def test_unsigned_pack_fails_closed_by_default_and_never_verified_with_allow_unsigned(
@@ -212,10 +222,10 @@ def test_malformed_json_fails_closed(tmp_path: Path) -> None:
 
 def test_valid_slh_dsa_pack_envelope_v2_verifies_cleanly(tmp_path: Path) -> None:
     """Valid SLH-DSA signed PackEnvelopeV2 verifies with EXIT=0, ok=True, verified=True, signature_verified=True."""
-    from smartscript_depot.verification.pqc_envelope import sign_pack_envelope
-    from smartscript_depot.verification.pqc_slh_dsa import generate_keypair
+    pqc_envelope = pytest.importorskip("smartscript_depot.verification.pqc_envelope")
+    pqc_slh_dsa = pytest.importorskip("smartscript_depot.verification.pqc_slh_dsa")
 
-    pk, sk = generate_keypair("slh-dsa-shake-256f")
+    pk, sk = pqc_slh_dsa.generate_keypair("slh-dsa-shake-256f")
     pack_payload = {
         "schema_version": "smartscript.v2",
         "id": "demo.signed.valid",
@@ -223,7 +233,7 @@ def test_valid_slh_dsa_pack_envelope_v2_verifies_cleanly(tmp_path: Path) -> None
         "version": "1.0.0",
         "steps": [{"id": "s1", "kind": "det", "ref": "depot://test/s1", "depends_on": []}],
     }
-    envelope = sign_pack_envelope(
+    envelope = pqc_envelope.sign_pack_envelope(
         pack_payload,
         secret_key=sk,
         key_id="release-key-1",

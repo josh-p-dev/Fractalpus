@@ -31,6 +31,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.scale_ops.branch_and_worktree_gc import (
+    WorktreeLeakCandidate,
+    is_sniper_or_pool_worktree,
+    plan_branch_and_worktree_gc,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _LOG = logging.getLogger(__name__)
@@ -205,6 +210,7 @@ class LeaseAwareSweepReceipt:
     total_worktrees: int = 0
     unlocked_worktrees: list[str] = field(default_factory=list)
     removed_worktrees: list[str] = field(default_factory=list)
+    deleted_branches: list[str] = field(default_factory=list)
     pruned_metadata: bool = False
     planned_actions: list[dict[str, Any]] = field(default_factory=list)
     skipped_worktrees: dict[str, str] = field(default_factory=dict)
@@ -221,6 +227,7 @@ class LeaseAwareSweepReceipt:
             "total_worktrees": self.total_worktrees,
             "unlocked_worktrees": list(self.unlocked_worktrees),
             "removed_worktrees": list(self.removed_worktrees),
+            "deleted_branches": list(self.deleted_branches),
             "pruned_metadata": self.pruned_metadata,
             "planned_actions": list(self.planned_actions),
             "skipped_worktrees": dict(self.skipped_worktrees),
@@ -466,19 +473,7 @@ def _is_target_pool_or_sniper(
     wt: PorcelainWorktree,
     target_prefixes: tuple[str, ...],
 ) -> bool:
-    branch_lower = wt.branch.strip().removeprefix("refs/heads/").lower()
-    if branch_lower and any(branch_lower.startswith(p.lower()) for p in target_prefixes):
-        return True
-    name_lower = Path(wt.path).name.lower() if wt.path else ""
-    tokens = tuple(p.rstrip("/").lower() for p in target_prefixes if p.strip())
-    for tok in tokens:
-        if (
-            name_lower.startswith((f"{tok}-", f"{tok}_"))
-            or f"-{tok}-" in name_lower
-            or f"_{tok}_" in name_lower
-        ):
-            return True
-    return False
+    return is_sniper_or_pool_worktree(wt.path, wt.branch, target_prefixes=target_prefixes)
 
 
 def _run_git(
@@ -509,7 +504,14 @@ def _is_merged(repo_root: Path, head: str, base_ref: str) -> bool:
     if not head:
         return False
     proc = _run_git(repo_root, ["merge-base", "--is-ancestor", head, base_ref])
-    return proc.returncode == 0
+    if proc.returncode == 0:
+        return True
+    cherry = _run_git(repo_root, ["cherry", base_ref, head])
+    if cherry.returncode == 0:
+        lines = [ln.strip() for ln in cherry.stdout.splitlines() if ln.strip()]
+        if lines and all(ln.startswith("-") for ln in lines):
+            return True
+    return False
 
 
 def _classify_wt_dirty(repo_root: Path, wt_path: Path) -> str:
@@ -530,6 +532,7 @@ def sweep_stale_and_locked_worktrees(
     target_prefixes: tuple[str, ...] = _DEFAULT_TARGET_PREFIXES,
     protected_branches: Iterable[str] = _DEFAULT_PROTECTED_BRANCHES,
     unlock_unleased_locked: bool = False,
+    prune_merged_branches: bool = True,
     now_ts: float | None = None,
     receipt_path: str | Path | None = None,
 ) -> LeaseAwareSweepReceipt:
@@ -638,6 +641,7 @@ def sweep_stale_and_locked_worktrees(
 
     if not dry_run:
         need_prune = has_prunable
+        removed_branch_candidates: list[WorktreeLeakCandidate] = []
         for cand in candidates:
             if cand.is_locked:
                 unlock_proc = _run_git(root, ["worktree", "unlock", cand.path])
@@ -660,6 +664,18 @@ def sweep_stale_and_locked_worktrees(
                 if rm_proc.returncode == 0:
                     receipt.removed_worktrees.append(cand.path)
                     need_prune = True
+                    if cand.branch and cand.is_merged:
+                        removed_branch_candidates.append(
+                            WorktreeLeakCandidate(
+                                branch=cand.branch,
+                                path=cand.path,
+                                is_merged=True,
+                                is_dirty=False,
+                                is_active=False,
+                                is_detached=False,
+                                is_retired=cand.lease_status == "expired",
+                            )
+                        )
                 else:
                     detail = (
                         rm_proc.stderr or rm_proc.stdout or f"exit {rm_proc.returncode}"
@@ -678,6 +694,22 @@ def sweep_stale_and_locked_worktrees(
                     prune_proc.stderr or prune_proc.stdout or f"exit {prune_proc.returncode}"
                 ).strip()
                 receipt.errors.append(f"prune failed: {detail}")
+
+        if prune_merged_branches and removed_branch_candidates:
+            gc_plan = plan_branch_and_worktree_gc(
+                removed_branch_candidates,
+                protected_branches=protected,
+            )
+            for cmd in gc_plan.delete_branch_commands:
+                branch_name = cmd[-1]
+                br_proc = _run_git(root, cmd[1:])
+                if br_proc.returncode == 0:
+                    receipt.deleted_branches.append(branch_name)
+                else:
+                    detail = (
+                        br_proc.stderr or br_proc.stdout or f"exit {br_proc.returncode}"
+                    ).strip()
+                    receipt.warnings.append(f"branch_delete_skipped:{branch_name}:{detail}")
 
         if receipt_path is not None:
             try:

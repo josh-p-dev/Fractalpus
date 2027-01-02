@@ -7,6 +7,7 @@ Extracted from `fractalpus/causal_replay.py` (SING-18B #9804).
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import re
 import sys
@@ -541,6 +542,11 @@ def build_retire_causal_blame_record(
 def _resolve_ledger_filename() -> str:
     """Honor runtime monkeypatches on ``fractalpus.causal_replay`` or this cell."""
     facade = sys.modules.get("fractalpus.causal_replay")
+    if facade is None:
+        try:
+            facade = importlib.import_module("fractalpus.causal_replay")
+        except ImportError:
+            facade = None
     if facade is not None:
         facade_val = getattr(facade, "CAUSAL_BLAME_LEDGER_FILENAME", None)
         if facade_val is not None and facade_val != _DEFAULT_LEDGER_FILENAME:

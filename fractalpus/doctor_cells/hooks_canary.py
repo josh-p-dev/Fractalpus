@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -25,6 +26,14 @@ _HOOK_HELPER_MARKER_RE = re.compile(
     r"(?:FRACTALPUS_HOOK_HELPER\s*=\s*True|#\s*fractalpus:\s*hook-helper\b)"
 )
 _STRIPPED_PATH_CANARY_TIMEOUT_FLOOR = 20.0
+_BARE_NATIVE_SEG_RE = re.compile(
+    r"^(\s*)(?:fractalpus-nativew?)(?:\.exe)?(?=\s+|$)",
+    re.IGNORECASE,
+)
+_BARE_PYTHON_SEG_RE = re.compile(
+    r"^(\s*)(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?(?=\s+|$)",
+    re.IGNORECASE,
+)
 
 
 def _measure_host_load_factor() -> float:
@@ -267,6 +276,150 @@ def _resolve_reachable_hook_scripts(
                 if ref_path.is_file():
                     queue.append(ref_path)
     return reachable
+
+
+def _resolve_native_executable_for_canary(repo_root: Path, ctx: dict[str, Any]) -> str | None:
+    """Resolve an absolute ``fractalpus-native`` binary path if available."""
+    raw = ctx.get("native_bin")
+    if raw:
+        cand = Path(raw)
+        if cand.is_file():
+            return str(cand.resolve())
+    bin_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+    which_hit = shutil.which(bin_name) or shutil.which("fractalpus-native")
+    if which_hit and Path(which_hit).is_file():
+        return str(Path(which_hit).resolve())
+    repo_cand = repo_root / ".ops" / "native" / bin_name
+    if repo_cand.is_file():
+        return str(repo_cand.resolve())
+    return None
+
+
+def _resolve_command_for_stripped_path(
+    command: str,
+    *,
+    python_exe: str,
+    native_exe: str | None = None,
+) -> tuple[str, bool]:
+    """Rewrite bare ``fractalpus-native``/``python``/``python3`` segments to quoted absolute paths."""
+    if not command or "||" not in command:
+        parts = [command]
+    else:
+        parts = [seg.strip() for seg in command.split("||") if seg.strip()]
+
+    quoted_py = f'"{python_exe}"'
+    quoted_native = f'"{native_exe}"' if native_exe else None
+    rewritten: list[str] = []
+    seen_py: set[str] = set()
+    changed = False
+    has_python_fallback = any(_BARE_PYTHON_SEG_RE.match(seg) for seg in parts)
+
+    for seg in parts:
+        if _BARE_NATIVE_SEG_RE.match(seg):
+            if has_python_fallback:
+                changed = True
+                continue
+            if quoted_native:
+                new_seg = _BARE_NATIVE_SEG_RE.sub(lambda m: f"{m.group(1)}{quoted_native}", seg, count=1)
+                rewritten.append(new_seg)
+                changed = True
+            else:
+                rewritten.append(seg)
+            continue
+        if _BARE_PYTHON_SEG_RE.match(seg):
+            new_seg = _BARE_PYTHON_SEG_RE.sub(lambda m: f"{m.group(1)}{quoted_py}", seg, count=1)
+            changed = True
+            if new_seg not in seen_py:
+                seen_py.add(new_seg)
+                rewritten.append(new_seg)
+            continue
+        rewritten.append(seg)
+
+    if not rewritten:
+        return command, False
+    result = " || ".join(rewritten)
+    return result, (changed and result != command)
+
+
+def _resolve_stripped_path_manifest(
+    manifest_data: dict[str, Any],
+    *,
+    python_exe: str,
+    native_exe: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Return ``(copy_or_orig, changed)`` with bare hook executables resolved for stripped PATH."""
+    changed = False
+    updated = copy.deepcopy(manifest_data)
+    for section in updated.values():
+        if not isinstance(section, dict):
+            continue
+        for items in section.values():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("command"), str):
+                    new_cmd, seg_changed = _resolve_command_for_stripped_path(
+                        item["command"],
+                        python_exe=python_exe,
+                        native_exe=native_exe,
+                    )
+                    if seg_changed:
+                        item["command"] = new_cmd
+                        changed = True
+                nested = item.get("hooks")
+                if isinstance(nested, list):
+                    for sub in nested:
+                        if isinstance(sub, dict) and isinstance(sub.get("command"), str):
+                            new_cmd, seg_changed = _resolve_command_for_stripped_path(
+                                sub["command"],
+                                python_exe=python_exe,
+                                native_exe=native_exe,
+                            )
+                            if seg_changed:
+                                sub["command"] = new_cmd
+                                changed = True
+    return updated, changed
+
+
+def _invoke_canary_with_manifest(
+    installed_plugin: Path,
+    hooks_file: Path,
+    manifest_data: Any,
+    manifest_err: str | None,
+    *,
+    repo_root: Path,
+    ctx: dict[str, Any],
+    target_timeout: float,
+    canary_fn: Any,
+) -> dict[str, Any]:
+    if manifest_err is None and isinstance(manifest_data, dict):
+        bumped, changed_timeout = _apply_timeout_floor(manifest_data, target_timeout)
+        native_exe = _resolve_native_executable_for_canary(repo_root, ctx)
+        resolved, changed_cmds = _resolve_stripped_path_manifest(
+            bumped,
+            python_exe=sys.executable,
+            native_exe=native_exe,
+        )
+        if changed_timeout or changed_cmds:
+            with tempfile.TemporaryDirectory(
+                prefix="fractalpus-canary-manifest-", ignore_cleanup_errors=True
+            ) as tmp_dir:
+                tmp_manifest = Path(tmp_dir) / "hooks.json"
+                tmp_manifest.write_text(json.dumps(resolved, indent=2) + "\n", encoding="utf-8")
+                res = canary_fn(
+                    installed_plugin,
+                    hooks_json_path=tmp_manifest,
+                    timeout=target_timeout,
+                )
+            res["hooks_json"] = str(hooks_file)
+            return res
+    return canary_fn(
+        installed_plugin,
+        hooks_json_path=hooks_file,
+        timeout=target_timeout,
+    )
 
 
 def _apply_timeout_floor(manifest_data: dict[str, Any], floor_seconds: float) -> tuple[dict[str, Any], bool]:
@@ -620,25 +773,15 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
         )
 
     def _invoke_canary(target_timeout: float) -> dict[str, Any]:
-        if manifest_err is None and isinstance(manifest_data, dict):
-            bumped, changed = _apply_timeout_floor(manifest_data, target_timeout)
-            if changed:
-                with tempfile.TemporaryDirectory(
-                    prefix="fractalpus-canary-manifest-", ignore_cleanup_errors=True
-                ) as tmp_dir:
-                    tmp_manifest = Path(tmp_dir) / "hooks.json"
-                    tmp_manifest.write_text(json.dumps(bumped, indent=2) + "\n", encoding="utf-8")
-                    res = run_stripped_path_hook_canary(
-                        installed_plugin,
-                        hooks_json_path=tmp_manifest,
-                        timeout=target_timeout,
-                    )
-                res["hooks_json"] = str(hooks_file)
-                return res
-        return run_stripped_path_hook_canary(
+        return _invoke_canary_with_manifest(
             installed_plugin,
-            hooks_json_path=hooks_file,
-            timeout=target_timeout,
+            hooks_file,
+            manifest_data,
+            manifest_err,
+            repo_root=repo_root,
+            ctx=ctx,
+            target_timeout=target_timeout,
+            canary_fn=run_stripped_path_hook_canary,
         )
 
     t0 = time.monotonic()

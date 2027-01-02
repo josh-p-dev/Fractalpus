@@ -96,6 +96,10 @@ except Exception as _exc:
     _NativeHotPathDispatcher = None  # type: ignore[assignment]
 
 _VALID_WIRE_MESH_GEARS: frozenset[str] = frozenset({"eco", "cruise", "high", "overdrive"})
+_WIRE_MESH_GEAR_ALIASES: dict[str, str] = {
+    "balanced": "cruise",
+    "turbo": "overdrive",
+}
 _TIER_TO_WIRE_MESH: dict[str, str] = {
     "l0": "L0",
     "l1": "L1",
@@ -103,6 +107,13 @@ _TIER_TO_WIRE_MESH: dict[str, str] = {
     "l3": "L3",
     "worker": "L4",
 }
+
+
+def _normalize_wire_mesh_gear(gear: str | None) -> str:
+    """Normalize gear aliases (balanced->cruise, turbo->overdrive) into valid wire-mesh gears."""
+    raw = gear.strip().lower() if isinstance(gear, str) else "cruise"
+    raw = _WIRE_MESH_GEAR_ALIASES.get(raw, raw)
+    return raw if raw in _VALID_WIRE_MESH_GEARS else "cruise"
 
 
 def _clamp_propensity(raw: Any, *, default: float = 1.0) -> float:
@@ -146,9 +157,7 @@ def _dispatch_wire_mesh_route(
     emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Dispatch routing through verified ``fractalpus-native wire-mesh`` with fail-closed Python fallback."""
-    eff_gear = gear.strip().lower() if isinstance(gear, str) else "cruise"
-    if eff_gear not in _VALID_WIRE_MESH_GEARS:
-        eff_gear = "cruise"
+    eff_gear = _normalize_wire_mesh_gear(gear)
     mesh_tier = _TIER_TO_WIRE_MESH.get(norm_lvl, "L2")
     n_files = max(1, len(owned_globs)) if owned_globs else 1
     n_subsystems = _estimate_subsystems_count(owned_globs)
@@ -862,15 +871,19 @@ def route_model_for_role(
         except Exception as exc:
             record_degraded_organ("jev_features", exc, context="extract_routing_feature_vector", emit_stderr=False)
 
-    eff_gear = (
-        str(tx_dict.get("selected_gear") or tx_dict.get("gear") or "")
-        if isinstance(tx_dict, dict)
-        else ""
-    ) or (
-        str(gear_info.get("gear") or "")
-        if isinstance(gear_info, dict)
-        else ""
-    ) or str(requested_gear or "cruise")
+    eff_gear = _normalize_wire_mesh_gear(
+        (
+            str(tx_dict.get("selected_gear") or tx_dict.get("gear") or "")
+            if isinstance(tx_dict, dict)
+            else ""
+        )
+        or (
+            str(gear_info.get("gear") or "")
+            if isinstance(gear_info, dict)
+            else ""
+        )
+        or str(requested_gear or "cruise")
+    )
 
     if not is_explicit_pin:
         mesh_res = _dispatch_wire_mesh_route(
@@ -907,19 +920,23 @@ def route_model_for_role(
                             tier_range_allowed.add(
                                 config_loader.resolve_model_alias(rm_str, cfg).strip().lower()
                             )
+                resolved_mesh_low = resolved_mesh_model.strip().lower()
                 in_tier_range = (not tier_range_allowed) or (
-                    resolved_mesh_model.strip().lower() in tier_range_allowed
+                    resolved_mesh_low in tier_range_allowed
                 )
                 l1_floor_ok = not (
                     norm_lvl == "l1"
-                    and eff_gear.strip().lower() != "eco"
-                    and resolved_mesh_model.lower().endswith("-low")
+                    and eff_gear != "eco"
+                    and resolved_mesh_low.endswith("-low")
                 )
                 if in_tier_range and l1_floor_ok:
                     model = resolved_mesh_model
-                else:
+                elif not l1_floor_ok or norm_lvl == "l1":
                     engine = "python"
                     mesh_fallback_reason = "native_model_below_tier_floor"
+                else:
+                    engine = "python"
+                    mesh_fallback_reason = "native_model_outside_tier_range"
             except Exception:
                 engine = "python"
                 mesh_fallback_reason = "native_model_rejected_post_dispatch"

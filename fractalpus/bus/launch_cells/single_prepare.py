@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
+import copy
+import hashlib
 import json
 import os
 import pathlib
 import re
 import sys
+import threading
 import time
 from typing import Any
 
@@ -18,6 +22,284 @@ _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[a-zA-Z]:(/|$)")
 _BRAIN_SCRATCH_RE = re.compile(r"(?:^|/)brain/[^/]+/scratch(?:/|$)")
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
+
+_GH_BINDING_CACHE_TTL_S = 60.0
+_GH_BINDING_CACHE_LOCK = threading.Lock()
+_ROUTE_BUDGET_DEFAULT_S = 1.5
+_ROUTE_MEMO_TTL_S = 60.0
+_ROUTE_MEMO_LOCK = threading.Lock()
+_ROUTE_MEMO_CACHE: dict[tuple[str, str, str, str], tuple[float, str, dict[str, Any] | None]] = {}
+
+
+def _is_env_truthy(name: str) -> bool:
+    return str(os.environ.get(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_gh_binding_cache_disabled(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "no_cache", False)) or _is_env_truthy("FRACTALPUS_DISABLE_GH_BINDING_CACHE")
+
+
+def _get_gh_binding_cache_ttl_s() -> float:
+    raw = str(os.environ.get("FRACTALPUS_GH_BINDING_CACHE_TTL_S", "") or "").strip()
+    if not raw:
+        return _GH_BINDING_CACHE_TTL_S
+    try:
+        val = float(raw)
+    except ValueError:
+        return _GH_BINDING_CACHE_TTL_S
+    return max(0.0, val)
+
+
+def _get_route_budget_s() -> float:
+    raw = str(os.environ.get("FRACTALPUS_LAUNCH_ROUTE_BUDGET_S", "") or "").strip()
+    if not raw:
+        return _ROUTE_BUDGET_DEFAULT_S
+    try:
+        val = float(raw)
+    except ValueError:
+        return _ROUTE_BUDGET_DEFAULT_S
+    return val if val > 0.0 else _ROUTE_BUDGET_DEFAULT_S
+
+
+def _resolve_gh_binding_cache_path(repo_root: pathlib.Path) -> pathlib.Path:
+    return repo_root / ".ops" / "cache" / "gh_binding_cache.json"
+
+
+def _is_cache_entry_fresh(entry: Any, *, now: float, ttl_s: float) -> bool:
+    if ttl_s <= 0.0 or not isinstance(entry, dict) or entry.get("ok") is not True:
+        return False
+    ts = entry.get("ts")
+    expires_at = entry.get("expires_at")
+    if not isinstance(ts, (int, float)) or not isinstance(expires_at, (int, float)):
+        return False
+    age = now - float(ts)
+    return 0.0 <= age < ttl_s and now < float(expires_at)
+
+
+def _read_gh_binding_cache_entries(cache_path: pathlib.Path) -> dict[str, Any]:
+    try:
+        raw = cache_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    entries = data.get("entries")
+    return entries if isinstance(entries, dict) else {}
+
+
+def _check_gh_binding_cache(cache_path: pathlib.Path, key: str, *, ttl_s: float) -> bool:
+    if ttl_s <= 0.0:
+        return False
+    now = time.time()
+    with _GH_BINDING_CACHE_LOCK:
+        entries = _read_gh_binding_cache_entries(cache_path)
+    return _is_cache_entry_fresh(entries.get(key), now=now, ttl_s=ttl_s)
+
+
+def _write_gh_binding_cache_entry(
+    cache_path: pathlib.Path,
+    key: str,
+    *,
+    ttl_s: float,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    if ttl_s <= 0.0:
+        return
+    now = time.time()
+    tmp_path = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with _GH_BINDING_CACHE_LOCK:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            entries = _read_gh_binding_cache_entries(cache_path)
+            pruned: dict[str, Any] = {}
+            for k, v in entries.items():
+                if (
+                    isinstance(v, dict)
+                    and v.get("ok") is True
+                    and isinstance(v.get("expires_at"), (int, float))
+                    and now < float(v["expires_at"])
+                ):
+                    pruned[k] = v
+            record: dict[str, Any] = {"ok": True, "ts": now, "expires_at": now + ttl_s}
+            if meta:
+                record.update(meta)
+            pruned[key] = record
+            payload = json.dumps({"version": 1, "entries": pruned}, sort_keys=True, separators=(",", ":"))
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+
+def _resolve_gh_cache_context(cwd: pathlib.Path | None) -> tuple[str, str]:
+    """Return ``(cache_repo, peer_swarm_digest)`` from local config without spawning ``gh``."""
+    try:
+        from fractalpus import config_loader
+
+        cfg = config_loader.load_config(cwd)
+        repo = str(config_loader.resolve_github_repo(cfg=cfg) or "").strip()
+        peers = config_loader.resolve_peer_swarms(cfg=cfg)
+        if peers:
+            peer_digest = hashlib.sha256(
+                json.dumps(peers, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:16]
+        else:
+            peer_digest = "none"
+        return (repo or "__local__"), peer_digest
+    except Exception:  # noqa: BLE001
+        return "__local__", "none"
+
+
+def _build_gh_bind_cache_key(
+    *,
+    repo: str,
+    epic: str,
+    issue: str,
+    parent_issue: str,
+    norm_bus_lvl: str,
+    hotfix: bool,
+) -> str:
+    parent_only = norm_bus_lvl == "l3" and bool(parent_issue) and not bool(issue)
+    target = parent_issue if parent_only else issue
+    return json.dumps(
+        ["gh_bind", repo, epic, target, "parent_only" if parent_only else "full", bool(hotfix)],
+        separators=(",", ":"),
+    )
+
+
+def _build_peer_swarm_cache_key(
+    *,
+    repo: str,
+    peer_digest: str,
+    ticket_issue: str,
+    allow_peer_takeover: bool,
+) -> str:
+    return json.dumps(
+        ["peer_swarm", repo, peer_digest, ticket_issue, bool(allow_peer_takeover)],
+        separators=(",", ":"),
+    )
+
+
+def _resolve_local_fallback_model(
+    norm_bus_lvl: str,
+    cwd: pathlib.Path | None,
+    *,
+    reason: str,
+    budget_s: float,
+) -> tuple[str, dict[str, Any]]:
+    from fractalpus.config_loader import load_config, resolve_model
+
+    cfg = load_config(cwd)
+    tier_key = norm_bus_lvl if norm_bus_lvl in ("l0", "l1", "l2", "l3") else "worker"
+    local_model = str(resolve_model(tier_key, cfg=cfg) or "").strip()
+    return local_model, {
+        "routing_engine": "local_config_fallback",
+        "fallback_reason": reason,
+        "budget_s": budget_s,
+        "tier": tier_key,
+    }
+
+
+def _resolve_route_gear_key(cwd: pathlib.Path | None) -> str:
+    env_gear = str(os.environ.get("FRACTALPUS_GEAR", "") or "").strip().lower()
+    if env_gear:
+        return env_gear
+    try:
+        from fractalpus.config_loader import load_config
+
+        cfg = load_config(cwd)
+        gs = cfg.get("gear_shifting") if isinstance(cfg, dict) else None
+        if isinstance(gs, dict):
+            val = str(gs.get("active_gear") or gs.get("default_gear") or "").strip().lower()
+            if val:
+                return val
+    except Exception:  # noqa: BLE001
+        return "default"
+    return "default"
+
+
+def _run_route_model_bounded(
+    lf: Any,
+    ob: Any,
+    *,
+    pcp_level: str,
+    norm_bus_lvl: str,
+    pcp_role: str,
+    explicit: str,
+    tags: list[str],
+    cwd: pathlib.Path | None,
+    title: str,
+    brief_text: str,
+    owned_globs: list[str],
+    slot: str,
+    epic: str,
+    disable_cache: bool,
+) -> tuple[str, dict[str, Any] | None]:
+    """Run ``lf._route_launch_model`` under a hard wall-clock budget with TTL memoization."""
+    use_memo = (not disable_cache) and (not explicit or explicit.lower() == "auto")
+    cwd_norm = os.path.normcase(os.path.abspath(str(cwd))) if cwd is not None else ""
+    memo_key: tuple[str, str, str, str] | None = None
+    if use_memo:
+        gear_key = _resolve_route_gear_key(cwd)
+        memo_key = (cwd_norm, norm_bus_lvl, pcp_role, gear_key)
+        now = time.time()
+        with _ROUTE_MEMO_LOCK:
+            hit = _ROUTE_MEMO_CACHE.get(memo_key)
+        if hit is not None:
+            ts, cached_model, cached_policy = hit
+            if 0.0 <= (now - ts) < _ROUTE_MEMO_TTL_S and cached_model:
+                return cached_model, (copy.deepcopy(cached_policy) if isinstance(cached_policy, dict) else cached_policy)
+
+    budget_s = _get_route_budget_s()
+    done_evt = threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            outcome["result"] = lf._route_launch_model(
+                ob,
+                pcp_level,
+                pcp_role,
+                explicit=explicit,
+                tags=tags,
+                cwd=cwd,
+                title=title,
+                brief_text=brief_text,
+                owned_globs=owned_globs,
+                slot=slot,
+                epic=epic,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            outcome["exc"] = exc
+        finally:
+            done_evt.set()
+
+    worker = threading.Thread(
+        target=_target,
+        name="bus-route-model",
+        daemon=True,
+    )
+    worker.start()
+    if not done_evt.wait(timeout=budget_s):
+        return _resolve_local_fallback_model(
+            norm_bus_lvl,
+            cwd,
+            reason="route_budget_exceeded",
+            budget_s=budget_s,
+        )
+    if "exc" in outcome:
+        raise outcome["exc"]
+    model, policy = outcome["result"]
+    if use_memo and memo_key is not None and str(model or "").strip():
+        with _ROUTE_MEMO_LOCK:
+            _ROUTE_MEMO_CACHE[memo_key] = (
+                time.time(),
+                model,
+                copy.deepcopy(policy) if isinstance(policy, dict) else policy,
+            )
+    return model, policy
 
 
 def _has_direct_attr(obj: Any, name: str) -> bool:
@@ -402,8 +684,36 @@ def prepare_launch_one_context(
 
     # In dry_run mode, avoid GIL thrashing and remote Jev calls by resolving
     # lightweight checks directly on the main thread and using local config routing.
-    if is_dry_run:
-        t0_gh = time.perf_counter()
+    gh_cache_disabled = _is_gh_binding_cache_disabled(args)
+    gh_cache_ttl_s = 0.0 if (gh_cache_disabled or is_no_gh) else _get_gh_binding_cache_ttl_s()
+    gh_cache_path = _resolve_gh_binding_cache_path(rsi_root)
+    if gh_cache_ttl_s > 0.0:
+        gh_cache_repo, peer_swarm_digest = _resolve_gh_cache_context(resolved_cwd)
+        gh_bind_cache_key = _build_gh_bind_cache_key(
+            repo=gh_cache_repo,
+            epic=epic_val,
+            issue=raw_issue,
+            parent_issue=parent_issue_val,
+            norm_bus_lvl=norm_bus_lvl,
+            hotfix=is_hotfix,
+        )
+        peer_swarm_cache_key = _build_peer_swarm_cache_key(
+            repo=gh_cache_repo,
+            peer_digest=peer_swarm_digest,
+            ticket_issue=raw_issue,
+            allow_peer_takeover=bool(args.allow_peer_takeover),
+        )
+    else:
+        gh_cache_repo = ""
+        peer_swarm_digest = "none"
+        gh_bind_cache_key = ""
+        peer_swarm_cache_key = ""
+
+    def _run_gh_issue_binding() -> str:
+        if not is_no_gh and gh_cache_ttl_s > 0.0 and _check_gh_binding_cache(
+            gh_cache_path, gh_bind_cache_key, ttl_s=gh_cache_ttl_s
+        ):
+            return "hit"
         ob._enforce_gh_issue_binding(
             slot=args.slot,
             level=pcp_level,
@@ -414,6 +724,20 @@ def prepare_launch_one_context(
             hotfix=is_hotfix,
             cwd=resolved_cwd,
         )
+        if not is_no_gh and gh_cache_ttl_s > 0.0:
+            _write_gh_binding_cache_entry(
+                gh_cache_path,
+                gh_bind_cache_key,
+                ttl_s=gh_cache_ttl_s,
+                meta={"repo": gh_cache_repo, "epic": epic_val, "issue": raw_issue or parent_issue_val},
+            )
+        return "miss"
+
+    def _run_peer_swarm_fairness() -> str:
+        if not is_no_gh and gh_cache_ttl_s > 0.0 and _check_gh_binding_cache(
+            gh_cache_path, peer_swarm_cache_key, ttl_s=gh_cache_ttl_s
+        ):
+            return "hit"
         ob._enforce_peer_swarm_fairness(
             slot=args.slot,
             level=pcp_level,
@@ -422,6 +746,19 @@ def prepare_launch_one_context(
             allow_peer_takeover=bool(args.allow_peer_takeover),
             cwd=resolved_cwd,
         )
+        if not is_no_gh and gh_cache_ttl_s > 0.0:
+            _write_gh_binding_cache_entry(
+                gh_cache_path,
+                peer_swarm_cache_key,
+                ttl_s=gh_cache_ttl_s,
+                meta={"repo": gh_cache_repo, "peer_swarm": peer_swarm_digest},
+            )
+        return "miss"
+
+    if is_dry_run:
+        t0_gh = time.perf_counter()
+        _run_gh_issue_binding()
+        _run_peer_swarm_fairness()
         phase_timings_ms["gh_binding_ms"] = round((time.perf_counter() - t0_gh) * 1000.0, 2)
 
         dg_ok, _ = _timed_call("disk_guard_ms", _run_disk_guard)
@@ -463,6 +800,9 @@ def prepare_launch_one_context(
     else:
         prep_exec = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="bus-prepare")
         try:
+            t0_gh = time.perf_counter()
+            gh_bind_future = prep_exec.submit(_timed_call, "gh_bind_check_ms", _run_gh_issue_binding)
+            peer_fairness_future = prep_exec.submit(_timed_call, "peer_fairness_ms", _run_peer_swarm_fairness)
             disk_guard_future = prep_exec.submit(_timed_call, "disk_guard_ms", _run_disk_guard)
             cap_header_future = prep_exec.submit(
                 _timed_call,
@@ -486,10 +826,12 @@ def prepare_launch_one_context(
             route_future = prep_exec.submit(
                 _timed_call,
                 "route_model_ms",
-                lambda: lf._route_launch_model(
+                lambda: _run_route_model_bounded(
+                    lf,
                     ob,
-                    pcp_level,
-                    pcp_role,
+                    pcp_level=pcp_level,
+                    norm_bus_lvl=norm_bus_lvl,
+                    pcp_role=pcp_role,
                     explicit=explicit_one_model,
                     tags=tags,
                     cwd=resolved_cwd,
@@ -498,34 +840,20 @@ def prepare_launch_one_context(
                     owned_globs=list(getattr(args, "owned_glob", None) or []),
                     slot=args.slot,
                     epic=epic_val,
+                    disable_cache=gh_cache_disabled,
                 ),
             )
 
-            # Check GH binding & peer swarm fairness on the main thread while pool runs.
-            t0_gh = time.perf_counter()
-            ob._enforce_gh_issue_binding(
-                slot=args.slot,
-                level=pcp_level,
-                epic_issue=epic_val,
-                ticket_issue=raw_issue,
-                parent_issue=parent_issue_val,
-                no_gh_issue=is_no_gh,
-                hotfix=is_hotfix,
-                cwd=resolved_cwd,
-            )
-            ob._enforce_peer_swarm_fairness(
-                slot=args.slot,
-                level=pcp_level,
-                ticket_issue=raw_issue,
-                no_gh_issue=is_no_gh,
-                allow_peer_takeover=bool(args.allow_peer_takeover),
-                cwd=resolved_cwd,
-            )
-            phase_timings_ms["gh_binding_ms"] = round((time.perf_counter() - t0_gh) * 1000.0, 2)
-
             dg_ok, _ = disk_guard_future.result()
             if not dg_ok:
-                for fut in (cap_header_future, capsule_future, sniper_future, route_future):
+                for fut in (
+                    gh_bind_future,
+                    peer_fairness_future,
+                    cap_header_future,
+                    capsule_future,
+                    sniper_future,
+                    route_future,
+                ):
                     if fut is not None:
                         fut.cancel()
                 lf._emit_bus_decision_effect(
@@ -541,6 +869,10 @@ def prepare_launch_one_context(
                 )
                 phase_timings_ms["prepare_total_ms"] = round((time.perf_counter() - t_prepare_start) * 1000.0, 2)
                 return {"exit_code": 2, "phase_timings_ms": phase_timings_ms}
+
+            gh_bind_future.result()
+            peer_fairness_future.result()
+            phase_timings_ms["gh_binding_ms"] = round((time.perf_counter() - t0_gh) * 1000.0, 2)
 
             if isinstance(lane_pool_plan, dict) and lane_pool_plan.get("spilled_over") is True:
                 lf._emit_worktree_pool_spillover_notice(

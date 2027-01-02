@@ -39,14 +39,14 @@ ALLOWED_ACTION_KINDS: frozenset[str] = (
 
 CYCLES_BANNED_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "blender_background",
+        "dcc_3d_background",
         re.compile(
             r"\bblender\b[^\n]*(?:--background|-b)\b|\bdcc_3d\b[^\n]*(?:--background|-b)\b|(?:^|\s)(?:--background|-b)\s+\S+\.(?:blend|scene)\b",
             re.IGNORECASE,
         ),
     ),
     (
-        "blender_python_flag",
+        "dcc_3d_python_flag",
         re.compile(
             r"\bblender\b[^\n]*(?:--python(?:-expr)?|-P)\b|--python(?:-expr)?\b|(?:^|\s)-P\s+\S+\.py\b",
             re.IGNORECASE,
@@ -62,7 +62,7 @@ CYCLES_BANNED_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("wm_settext_bypass", re.compile(r"\bWM_SETTEXT\b", re.IGNORECASE)),
     ("cdp_runtime_evaluate", re.compile(r"\bRuntime\.evaluate\b", re.IGNORECASE)),
     (
-        "reaper_renderproject",
+        "daw_audio_renderproject",
         re.compile(
             r"\breaper\b[^\n]*-renderproject\b|\bdaw_audio\b[^\n]*-renderproject\b|-renderproject\b",
             re.IGNORECASE,

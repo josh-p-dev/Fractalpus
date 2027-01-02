@@ -94,18 +94,18 @@ def test_valid_plan_emits_deterministic_sha384_receipt(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("bad_text", "expected_pattern"),
     [
-        ("blender --background scene.blend", "blender_background"),
-        ("blender -b scene.blend", "blender_background"),
-        ("blender -b -P script.py", "blender_background"),
-        ("blender --python run_scene.py", "blender_python_flag"),
-        ("blender --python-expr 'print(1)'", "blender_python_flag"),
+        ("blender --background scene.blend", "dcc_3d_background"),
+        ("blender -b scene.blend", "dcc_3d_background"),
+        ("blender -b -P script.py", "dcc_3d_background"),
+        ("blender --python run_scene.py", "dcc_3d_python_flag"),
+        ("blender --python-expr 'print(1)'", "dcc_3d_python_flag"),
         ("import bpy", "bpy_module_usage"),
         ("from bpy.ops import render", "bpy_module_usage"),
         ("bpy.ops.render.render()", "bpy_module_usage"),
         ("bpy.data.scenes", "bpy_module_usage"),
         ("WM_SETTEXT hwnd title", "wm_settext_bypass"),
         ("CDP Runtime.evaluate('1+1')", "cdp_runtime_evaluate"),
-        ("reaper -renderproject track.rpp", "reaper_renderproject"),
+        ("reaper -renderproject track.rpp", "daw_audio_renderproject"),
         ("fluidsynth soundfont.sf2", "fluidsynth_cli"),
         ("private osc bypass inject", "private_osc_rpc_bypass"),
         ("raw_rpc_call(scene)", "private_osc_rpc_bypass"),
@@ -125,7 +125,7 @@ def test_detect_cycles_bypass_violations_scans_nested_structures() -> None:
     nested = {"stage": {"args": ["ok", {"cmd": "blender -b arena.blend"}]}}
     violations = detect_cycles_bypass_violations(nested, location="root")
     assert len(violations) == 1
-    assert violations[0].pattern == "blender_background"
+    assert violations[0].pattern == "dcc_3d_background"
     assert "root.stage.args[1].cmd" == violations[0].location
 
 

@@ -1,3 +1,4 @@
+# wiring-exempt: reason=statically_imported_by_scripts_ci_router_loaded_dynamically_by_ci_local expiry=2027-06-30
 """Pure, zero-circular-import helpers extracted from scripts/ci_router.py.
 
 Part of HYP-7C (#9611 / Epic #9607) god-file strangler-fig decomposition.
@@ -6,6 +7,7 @@ Uses only Python 3.10+ stdlib at module load time to preserve cold-start latency
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from typing import Any
@@ -320,8 +322,8 @@ def classify_ci_failure(
                 if cand in CI_FAILURE_CATEGORIES:
                     category = cand
                     confidence = max(confidence, float(resp.get("confidence", 0.8)))
-        except Exception:
-            pass
+        except (ImportError, AttributeError, OSError, ValueError, TypeError, RuntimeError) as exc:
+            logging.getLogger(__name__).debug("jev_adapter live classify skipped: %s", exc)
 
     pinpoint = _extract_pinpoint(log_text)
     remediation = _build_remediation(category, pinpoint, is_transient_dep=is_transient_dep)

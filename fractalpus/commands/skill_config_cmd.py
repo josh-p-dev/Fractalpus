@@ -14,6 +14,10 @@ from fractalpus.cli_json_arg import (
     load_json_arg,
 )
 from fractalpus.commands import CommandSpec
+from fractalpus.commands.registry_index_cache import (
+    default_cache_path,
+    get_or_build_skills_index,
+)
 
 
 def _coerce_cli_value(raw: str) -> Any:
@@ -251,11 +255,37 @@ def _cmd_onboard_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _warm_skills_registry_index(repo_root: Path, *, cache_path: Path | None = None) -> list[dict[str, Any]]:
+    """Warm or validate the repo-local skills registry index cache (fail-open)."""
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return []
+
+    def _build_skill_entries() -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
+            try:
+                rel_path = skill_md.relative_to(repo_root).as_posix()
+            except ValueError:
+                rel_path = skill_md.name
+            entries.append({"name": skill_md.parent.name, "path": rel_path})
+        return entries
+
+    resolved_cache = cache_path if cache_path is not None else default_cache_path(repo_root)
+    return get_or_build_skills_index(
+        skills_dir,
+        _build_skill_entries,
+        cache_path=resolved_cache,
+        context_key="skill-config.graph.v1",
+    )
+
+
 def _cmd_graph(args: argparse.Namespace) -> int:
     from fractalpus.skills_mesh import build_skill_graph, validate_skill_graph
 
     raw_repo = getattr(args, "repo", None) or getattr(args, "repo_root", None)
     repo_root = _resolve_repo_root(raw_repo)
+    _warm_skills_registry_index(repo_root)
     graph = build_skill_graph(repo_root)
     report = validate_skill_graph(repo_root)
     payload = {

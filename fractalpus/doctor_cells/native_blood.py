@@ -30,6 +30,45 @@ from ._common import (
 _DEFAULT_MIN_UNIFIED_MCP_TOOLS = 20
 _NATIVE_SUMS_FILENAMES: tuple[str, ...] = ("fractalpus-native-SHA256SUMS.txt", "SHA256SUMS.txt")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})(?:\s+\*|\s+)(.+)$")
+_NATIVE_SHA256_CACHE_NAME = "native_sha256_v1"
+_PYTHON_VERSIONS_CACHE_NAME = "python_versions_v1"
+
+
+def _file_stat_sig(path: Path) -> list[int] | None:
+    """Return ``[st_mtime_ns, st_size]`` for a regular file, or ``None``."""
+    try:
+        st = path.stat()
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
+def _sha256_file_cached(
+    path: Path,
+    *,
+    use_disk_cache: bool = False,
+    repo_root: Path | None = None,
+) -> str:
+    """Compute SHA-256 of ``path``, reusing disk cache when ``(path, mtime_ns, size)`` matches."""
+    if not use_disk_cache:
+        return _sha256_file(path).lower()
+    sig = _file_stat_sig(path)
+    if sig is None:
+        return _sha256_file(path).lower()
+    key = os.path.normcase(os.path.abspath(str(path)))
+    cache = _load_disk_cache(_NATIVE_SHA256_CACHE_NAME, repo_root=repo_root)
+    entry = cache.get(key)
+    if (
+        isinstance(entry, dict)
+        and entry.get("sig") == sig
+        and isinstance(entry.get("sha256"), str)
+        and len(entry["sha256"]) == 64
+    ):
+        return entry["sha256"].lower()
+    digest = _sha256_file(path).lower()
+    cache[key] = {"sig": sig, "sha256": digest}
+    _save_disk_cache(_NATIVE_SHA256_CACHE_NAME, cache, repo_root=repo_root)
+    return digest
 
 
 def _lazy_detect_repo_version(root: Path) -> tuple[str | None, str | None]:
@@ -147,15 +186,37 @@ def _lookup_native_sums_entry(binary_path: Path) -> tuple[str | None, str | None
     return None, None, None
 
 
-def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
+def _primary_pkg_sig() -> list[int] | None:
+    """Return ``[st_mtime_ns, st_size]`` for the loaded ``fractalpus`` package init file."""
+    pkg = sys.modules.get("fractalpus")
+    if pkg is None:
+        import importlib
+
+        try:
+            pkg = importlib.import_module("fractalpus")
+        except ImportError:
+            pkg = None
+    pkg_file = getattr(pkg, "__file__", None) if pkg is not None else None
+    if isinstance(pkg_file, str) and pkg_file:
+        return _file_stat_sig(Path(pkg_file))
+    return None
+
+
+def _probe_python_fractalpus_versions(
+    *,
+    fast_mode: bool = False,
+    use_disk_cache: bool | None = None,
+) -> list[dict[str, Any]]:
     """Discover local Python interpreters on PATH (deduplicated, no WindowsApps stubs) and read fractalpus version."""
     import threading
     import time
 
-    use_disk_cache = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    if use_disk_cache is None:
+        use_disk_cache = bool(fast_mode)
     now_s = time.time()
-    py_cache = _load_disk_cache("python_versions_v1") if use_disk_cache else {}
+    py_cache = _load_disk_cache(_PYTHON_VERSIONS_CACHE_NAME) if use_disk_cache else {}
     py_cache_dirty = False
+    primary_pkg_sig = _primary_pkg_sig() if use_disk_cache else None
 
     candidates: list[str] = [sys.executable]
     # Discover interpreters live. Never launch an executable named by a disk cache.
@@ -225,29 +286,57 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
         entry: dict[str, Any] = {"interpreter": abs_path, "version": None, "ok": False}
         idx = len(entries)
         entries.append(entry)
+        exe_sig = _file_stat_sig(Path(abs_path)) if use_disk_cache else None
         if canon == self_canon:
-            # Always probe the primary interpreter isolated (-I -B) from tempdir
+            # In fast_mode, reuse cached primary version when (exe_sig, pkg_sig) match
+            # and the entry is within TTL; otherwise probe isolated (-I -B) from tempdir
             # so running doctor from a repo CWD never masks stale site-packages.
-            entry.update(_probe_isolated(abs_path))
+            cached_self = py_cache.get(canon) if use_disk_cache else None
+            if (
+                use_disk_cache
+                and isinstance(cached_self, dict)
+                and exe_sig is not None
+                and cached_self.get("sig") == exe_sig
+                and cached_self.get("pkg_sig") == primary_pkg_sig
+                and isinstance(cached_self.get("ts"), (int, float))
+                and (now_s - float(cached_self["ts"])) < 60.0
+                and isinstance(cached_self.get("ok"), bool)
+            ):
+                if cached_self["ok"] is True:
+                    entry["version"] = cached_self.get("version")
+                    entry["ok"] = True
+                elif isinstance(cached_self.get("error"), str):
+                    entry["error"] = cached_self["error"]
+                entry["cache_hit"] = True
+            else:
+                outcome = _probe_isolated(abs_path)
+                entry.update(outcome)
+                if use_disk_cache and exe_sig is not None:
+                    py_cache[canon] = {
+                        "ok": outcome.get("ok") is True,
+                        "version": outcome.get("version"),
+                        "error": outcome.get("error"),
+                        "sig": exe_sig,
+                        "pkg_sig": primary_pkg_sig,
+                        "ts": now_s,
+                    }
+                    py_cache_dirty = True
         else:
             cached_sec = py_cache.get(canon) if use_disk_cache else None
-            exe_sig: list[int] | None = None
-            if use_disk_cache:
-                try:
-                    st = Path(abs_path).stat()
-                    exe_sig = [st.st_mtime_ns, st.st_size]
-                except OSError:
-                    exe_sig = None
             if (
                 isinstance(cached_sec, dict)
                 and exe_sig is not None
                 and cached_sec.get("sig") == exe_sig
                 and isinstance(cached_sec.get("ts"), (int, float))
                 and (now_s - float(cached_sec["ts"])) < 60.0
-                and cached_sec.get("ok") is True
+                and isinstance(cached_sec.get("ok"), bool)
             ):
-                entry["version"] = cached_sec.get("version")
-                entry["ok"] = True
+                if cached_sec["ok"] is True:
+                    entry["version"] = cached_sec.get("version")
+                    entry["ok"] = True
+                elif isinstance(cached_sec.get("error"), str):
+                    entry["error"] = cached_sec["error"]
+                entry["cache_hit"] = True
             else:
                 t = threading.Thread(target=_probe_secondary, args=(idx, abs_path), daemon=True)
                 t.start()
@@ -261,25 +350,24 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
             outcome = secondary_results.get(idx)
             if outcome is not None:
                 entries[idx].update(outcome)
-                if use_disk_cache and outcome.get("ok") is True:
-                    interp_abs = entries[idx]["interpreter"]
-                    try:
-                        canon_k = os.path.normcase(os.path.abspath(interp_abs))
-                        st = Path(interp_abs).stat()
-                        py_cache[canon_k] = {
-                            "ok": True,
-                            "version": outcome.get("version"),
-                            "sig": [st.st_mtime_ns, st.st_size],
-                            "ts": now_s,
-                        }
-                        py_cache_dirty = True
-                    except OSError:
-                        pass
             else:
                 entries[idx]["error"] = "TimeoutExpired"
+            if use_disk_cache:
+                interp_abs = entries[idx]["interpreter"]
+                canon_k = os.path.normcase(os.path.abspath(interp_abs))
+                sec_sig = _file_stat_sig(Path(interp_abs))
+                if sec_sig is not None:
+                    py_cache[canon_k] = {
+                        "ok": bool(outcome is not None and outcome.get("ok") is True),
+                        "version": outcome.get("version") if outcome is not None else None,
+                        "error": entries[idx].get("error"),
+                        "sig": sec_sig,
+                        "ts": now_s,
+                    }
+                    py_cache_dirty = True
 
     if use_disk_cache and py_cache_dirty:
-        _save_disk_cache("python_versions_v1", py_cache)
+        _save_disk_cache(_PYTHON_VERSIONS_CACHE_NAME, py_cache)
 
     return entries
 
@@ -340,7 +428,12 @@ def audit_split_brain_parity(
     expected_ver = _norm_semver(repo_ver)
 
     probe_fn = _resolve_attr("_probe_python_fractalpus_versions", _probe_python_fractalpus_versions)
-    py_rows = python_versions if python_versions is not None else probe_fn()
+    if python_versions is not None:
+        py_rows = python_versions
+    elif probe_fn is _probe_python_fractalpus_versions:
+        py_rows = probe_fn(fast_mode=fast_mode)
+    else:
+        py_rows = probe_fn()
     py_vers = sorted({_norm_semver(r.get("version")) for r in py_rows if r.get("version")})
 
     resolved_plugin_ver = _norm_semver(plugin_version) if plugin_version is not None else ""
@@ -369,7 +462,10 @@ def audit_split_brain_parity(
         sha256_fn = _resolve_attr("_sha256_file", _sha256_file)
         lookup_fn = _resolve_attr("_lookup_native_sums_entry", _lookup_native_sums_entry)
         try:
-            actual_sha = sha256_fn(native_path).lower()
+            if sha256_fn is _sha256_file:
+                actual_sha = _sha256_file_cached(native_path, use_disk_cache=fast_mode)
+            else:
+                actual_sha = sha256_fn(native_path).lower()
         except OSError as exc:
             native_info["error"] = f"read_error:{type(exc).__name__}"
         else:
@@ -407,8 +503,8 @@ def audit_split_brain_parity(
                 tools = [{"name": name} for name in _mcp_tools._TOOL_REGISTRY]
                 stage = _mcp_tools.get_active_do_stage(root)
                 mcp_info["local_registry_tool_count"] = len(_mcp_tools.filter_tools_for_stage(tools, stage))
-            except Exception:
-                pass
+            except (ImportError, OSError, AttributeError, TypeError, ValueError):
+                mcp_info["local_registry_error"] = True
 
     ss_info = _lazy_inspect_smartscripts_summary(root)
     ops_dir_fn = _resolve_attr("_resolve_ops_dir", _resolve_ops_dir)
@@ -520,8 +616,10 @@ def _check_parity_split_brain(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
         "native_binary": ctx.get("native_bin"),
         "mcp_status": ctx.get("mcp_status"),
     }
+    is_single = bool(ctx.get("single_check"))
+    is_fast = bool(ctx.get("fast_default_run")) and not is_single
     if audit_fn is audit_split_brain_parity:
-        audit_kwargs["fast_mode"] = bool(ctx.get("fast_default_run"))
+        audit_kwargs["fast_mode"] = is_fast
     receipt = audit_fn(repo_root, **audit_kwargs)
     if receipt["ok"] and not receipt.get("warnings"):
         return _make_check(

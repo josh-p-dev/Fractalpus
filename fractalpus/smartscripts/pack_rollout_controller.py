@@ -10,8 +10,10 @@ Pure Python 3.10+ stdlib only; zero import-time side effects; zero invented caps
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +37,7 @@ __all__ = [
     "PackRolloutError",
     "PackRolloutRecord",
     "RolloutReceipt",
+    "compute_rollback_cooldown_s",
     "evaluate_canary_receipts",
     "evaluate_pack_canary_receipt_gate",
     "evaluate_pack_canary_rollout",
@@ -59,6 +62,65 @@ def _is_valid_sha256(value: Any) -> bool:
         return False
     cleaned = value.strip()
     return len(cleaned) == 64 and all(ch in _HEX_CHARS for ch in cleaned)
+
+
+def _normalize_diagnosis(diagnosis: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if diagnosis is None:
+        return None
+    if not isinstance(diagnosis, Mapping):
+        raise PackRolloutError("diagnosis must be a mapping when provided")
+    raw_artifacts = diagnosis.get("artifacts", ())
+    artifacts = sorted(str(item) for item in raw_artifacts) if isinstance(raw_artifacts, (list, tuple)) else []
+    normalized: dict[str, Any] = {
+        "skill_id": str(diagnosis.get("skill_id") or ""),
+        "cause_class": str(diagnosis.get("cause_class") or ""),
+        "deopt_code": str(diagnosis.get("deopt_code") or ""),
+        "reason": str(diagnosis.get("reason") or ""),
+        "artifacts": artifacts,
+        "safe_to_repair": bool(diagnosis.get("safe_to_repair", False)),
+    }
+    evidence = diagnosis.get("evidence")
+    if isinstance(evidence, Mapping):
+        normalized["evidence"] = dict(evidence)
+    return normalized
+
+
+def _compute_diagnosis_hash(diagnosis: Mapping[str, Any] | None) -> str:
+    if diagnosis is None:
+        return ""
+    payload = {
+        "skill_id": str(diagnosis.get("skill_id") or ""),
+        "cause_class": str(diagnosis.get("cause_class") or ""),
+        "deopt_code": str(diagnosis.get("deopt_code") or ""),
+        "artifacts": sorted(str(a) for a in (diagnosis.get("artifacts") or ())),
+        "reason": str(diagnosis.get("reason") or ""),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_rollback_cooldown_s(
+    consecutive_rollbacks: int,
+    *,
+    base_cooldown_s: float = 60.0,
+) -> float:
+    """Compute deterministic exponential backoff cooldown after canary rollbacks."""
+    if (
+        isinstance(consecutive_rollbacks, bool)
+        or not isinstance(consecutive_rollbacks, int)
+        or consecutive_rollbacks < 1
+    ):
+        return 0.0
+    if (
+        isinstance(base_cooldown_s, bool)
+        or not isinstance(base_cooldown_s, (int, float))
+        or not math.isfinite(float(base_cooldown_s))
+        or float(base_cooldown_s) < 0.0
+    ):
+        raise PackRolloutError(
+            f"base_cooldown_s must be a non-negative finite number, got {base_cooldown_s!r}"
+        )
+    return float(base_cooldown_s) * (2.0 ** (consecutive_rollbacks - 1))
 
 
 def _safe_pack_filename(pack_id: str) -> str:
@@ -138,6 +200,11 @@ class RolloutReceipt:
     failure_rate: float
     reason: str
     timestamp_utc: str
+    diagnosis: dict[str, Any] | None = None
+    diagnosis_hash: str = ""
+    consecutive_rollbacks: int = 0
+    cooldown_until_ts: float = 0.0
+    quarantined: bool = False
     schema_version: str = "1.0"
 
     def to_dict(self) -> dict[str, Any]:
@@ -154,6 +221,11 @@ class RolloutReceipt:
             "failure_rate": self.failure_rate,
             "reason": self.reason,
             "timestamp_utc": self.timestamp_utc,
+            "diagnosis": copy.deepcopy(self.diagnosis) if self.diagnosis is not None else None,
+            "diagnosis_hash": self.diagnosis_hash,
+            "consecutive_rollbacks": self.consecutive_rollbacks,
+            "cooldown_until_ts": self.cooldown_until_ts,
+            "quarantined": self.quarantined,
         }
 
 
@@ -170,6 +242,11 @@ class PackRolloutRecord:
     samples: list[dict[str, Any]] = field(default_factory=list)
     receipt_path: str | None = None
     updated_utc: str = ""
+    diagnosis: dict[str, Any] | None = None
+    diagnosis_hash: str = ""
+    consecutive_rollbacks: int = 0
+    cooldown_until_ts: float = 0.0
+    quarantined: bool = False
     schema_version: str = "1.0"
 
     def to_dict(self) -> dict[str, Any]:
@@ -184,6 +261,11 @@ class PackRolloutRecord:
             "samples": copy.deepcopy(self.samples),
             "receipt_path": self.receipt_path,
             "updated_utc": self.updated_utc,
+            "diagnosis": copy.deepcopy(self.diagnosis) if self.diagnosis is not None else None,
+            "diagnosis_hash": self.diagnosis_hash,
+            "consecutive_rollbacks": self.consecutive_rollbacks,
+            "cooldown_until_ts": self.cooldown_until_ts,
+            "quarantined": self.quarantined,
         }
 
     @classmethod
@@ -216,6 +298,24 @@ class PackRolloutRecord:
         raw_samples = data.get("samples", [])
         if not isinstance(raw_samples, list):
             raise PackRolloutError("corrupt rollout record: samples must be a list")
+        raw_diag = data.get("diagnosis")
+        diagnosis = _normalize_diagnosis(raw_diag) if isinstance(raw_diag, Mapping) else None
+        diagnosis_hash = str(data.get("diagnosis_hash") or _compute_diagnosis_hash(diagnosis))
+        raw_rb = data.get("consecutive_rollbacks", 0)
+        if isinstance(raw_rb, bool) or not isinstance(raw_rb, int) or raw_rb < 0:
+            raise PackRolloutError(
+                f"corrupt rollout record: invalid consecutive_rollbacks {raw_rb!r}"
+            )
+        raw_cd = data.get("cooldown_until_ts", 0.0)
+        if (
+            isinstance(raw_cd, bool)
+            or not isinstance(raw_cd, (int, float))
+            or not math.isfinite(float(raw_cd))
+            or float(raw_cd) < 0.0
+        ):
+            raise PackRolloutError(
+                f"corrupt rollout record: invalid cooldown_until_ts {raw_cd!r}"
+            )
         receipt_path = data.get("receipt_path")
         return cls(
             pack_id=pack_id,
@@ -227,6 +327,11 @@ class PackRolloutRecord:
             samples=[dict(s) for s in raw_samples if isinstance(s, Mapping)],
             receipt_path=str(receipt_path) if receipt_path else None,
             updated_utc=str(data.get("updated_utc") or ""),
+            diagnosis=diagnosis,
+            diagnosis_hash=diagnosis_hash,
+            consecutive_rollbacks=raw_rb,
+            cooldown_until_ts=float(raw_cd),
+            quarantined=bool(data.get("quarantined", False)),
             schema_version=str(data.get("schema_version") or "1.0"),
         )
 
@@ -287,6 +392,11 @@ class PackRolloutController:
             failure_rate=round(rate, 6),
             reason=reason,
             timestamp_utc=_utc_now_iso(),
+            diagnosis=copy.deepcopy(record.diagnosis) if record.diagnosis is not None else None,
+            diagnosis_hash=record.diagnosis_hash,
+            consecutive_rollbacks=record.consecutive_rollbacks,
+            cooldown_until_ts=record.cooldown_until_ts,
+            quarantined=record.quarantined,
         )
         rpath = self._receipt_path(record.pack_id, action)
         atomic_write_json(rpath, receipt.to_dict())
@@ -299,6 +409,7 @@ class PackRolloutController:
         candidate_sha256: str,
         min_samples: int = 5,
         failure_rate_threshold: float = 0.5,
+        diagnosis: Mapping[str, Any] | None = None,
     ) -> PackRolloutRecord:
         """Stage a candidate pack digest into ``depot.lock.json`` in ``CANARY`` state."""
         if not _is_valid_sha256(candidate_sha256):
@@ -315,11 +426,29 @@ class PackRolloutController:
         ):
             raise PackRolloutError("failure_rate_threshold must be in (0.0, 1.0]")
 
+        norm_diagnosis = _normalize_diagnosis(diagnosis)
+        diag_hash = _compute_diagnosis_hash(norm_diagnosis)
         candidate_norm = candidate_sha256.strip().lower()
         with atomic_file_lock(self._lock_path()):
             lock_data = _read_json_mapping(self.lockfile_path, label="depot.lock.json")
             previous_sha256 = _extract_pack_digest(lock_data, pack_id)
             updated_lock = _set_pack_digest(lock_data, pack_id, candidate_norm)
+
+            prev_rollbacks = 0
+            prev_cooldown = 0.0
+            prev_quarantined = False
+            state_path = self._state_path(pack_id)
+            if state_path.is_file():
+                try:
+                    existing = PackRolloutRecord.from_dict(
+                        _read_json_mapping(state_path, label="rollout state")
+                    )
+                    if existing.state == STATE_ROLLED_BACK:
+                        prev_rollbacks = existing.consecutive_rollbacks
+                        prev_cooldown = existing.cooldown_until_ts
+                        prev_quarantined = existing.quarantined
+                except PackRolloutError:
+                    pass
 
             record = PackRolloutRecord(
                 pack_id=pack_id,
@@ -331,9 +460,14 @@ class PackRolloutController:
                 samples=[],
                 receipt_path=None,
                 updated_utc=_utc_now_iso(),
+                diagnosis=norm_diagnosis,
+                diagnosis_hash=diag_hash,
+                consecutive_rollbacks=prev_rollbacks,
+                cooldown_until_ts=prev_cooldown,
+                quarantined=prev_quarantined,
             )
             atomic_write_json(self.lockfile_path, updated_lock)
-            atomic_write_json(self._state_path(pack_id), record.to_dict())
+            atomic_write_json(state_path, record.to_dict())
             return record
 
     def _apply_rollback_locked(
@@ -341,6 +475,9 @@ class PackRolloutController:
         record: PackRolloutRecord,
         *,
         reason: str,
+        base_cooldown_s: float = 60.0,
+        quarantine_after_rollbacks: int = 3,
+        now_ts: float | None = None,
     ) -> PackRolloutRecord:
         if record.state == STATE_ROLLED_BACK:
             return record
@@ -348,11 +485,28 @@ class PackRolloutController:
             raise PackRolloutError(
                 f"cannot roll back pack '{record.pack_id}': corrupt or missing previous_sha256"
             )
+        if (
+            isinstance(quarantine_after_rollbacks, bool)
+            or not isinstance(quarantine_after_rollbacks, int)
+            or quarantine_after_rollbacks < 1
+        ):
+            raise PackRolloutError("quarantine_after_rollbacks must be a positive int")
+        now = float(time.time() if now_ts is None else now_ts)
+        if not math.isfinite(now):
+            raise PackRolloutError(f"now_ts must be finite, got {now_ts!r}")
+
         lock_data = _read_json_mapping(self.lockfile_path, label="depot.lock.json")
         restored_lock = _set_pack_digest(lock_data, record.pack_id, record.previous_sha256)
         atomic_write_json(self.lockfile_path, restored_lock)
 
         record.state = STATE_ROLLED_BACK
+        record.consecutive_rollbacks += 1
+        cooldown_s = compute_rollback_cooldown_s(
+            record.consecutive_rollbacks,
+            base_cooldown_s=base_cooldown_s,
+        )
+        record.cooldown_until_ts = now + cooldown_s if cooldown_s > 0.0 else 0.0
+        record.quarantined = record.consecutive_rollbacks >= quarantine_after_rollbacks
         record.updated_utc = _utc_now_iso()
         receipt_path = self._emit_receipt(
             record,
@@ -373,6 +527,9 @@ class PackRolloutController:
         if record.state == STATE_PROMOTED:
             return record
         record.state = STATE_PROMOTED
+        record.consecutive_rollbacks = 0
+        record.cooldown_until_ts = 0.0
+        record.quarantined = False
         record.updated_utc = _utc_now_iso()
         receipt_path = self._emit_receipt(
             record,
@@ -390,6 +547,9 @@ class PackRolloutController:
         *,
         passed: bool,
         detail: str = "",
+        base_cooldown_s: float = 60.0,
+        quarantine_after_rollbacks: int = 3,
+        now_ts: float | None = None,
     ) -> PackRolloutRecord:
         """Record one canary execution outcome and transition if threshold is reached."""
         with atomic_file_lock(self._lock_path()):
@@ -410,6 +570,9 @@ class PackRolloutController:
                     return self._apply_rollback_locked(
                         record,
                         reason=f"canary_failure_rate_spike({failed}/{total}={rate:.3f})",
+                        base_cooldown_s=base_cooldown_s,
+                        quarantine_after_rollbacks=quarantine_after_rollbacks,
+                        now_ts=now_ts,
                     )
                 return self._apply_promote_locked(
                     record,
@@ -422,8 +585,23 @@ class PackRolloutController:
         self,
         pack_id: str,
         outcomes: Sequence[bool] | None = None,
+        *,
+        diagnosis: Mapping[str, Any] | None = None,
+        base_cooldown_s: float = 60.0,
+        quarantine_after_rollbacks: int = 3,
+        now_ts: float | None = None,
     ) -> PackRolloutRecord:
         """Optionally append a sequence of canary outcomes and evaluate state."""
+        if diagnosis is not None:
+            norm_diagnosis = _normalize_diagnosis(diagnosis)
+            diag_hash = _compute_diagnosis_hash(norm_diagnosis)
+            with atomic_file_lock(self._lock_path()):
+                rec = self.load_rollout(pack_id)
+                if rec.state not in _TERMINAL_STATES:
+                    rec.diagnosis = norm_diagnosis
+                    rec.diagnosis_hash = diag_hash
+                    atomic_write_json(self._state_path(pack_id), rec.to_dict())
+
         if outcomes is None:
             with atomic_file_lock(self._lock_path()):
                 record = self.load_rollout(pack_id)
@@ -435,6 +613,9 @@ class PackRolloutController:
                         return self._apply_rollback_locked(
                             record,
                             reason=f"canary_failure_rate_spike({failed}/{total}={rate:.3f})",
+                            base_cooldown_s=base_cooldown_s,
+                            quarantine_after_rollbacks=quarantine_after_rollbacks,
+                            now_ts=now_ts,
                         )
                     return self._apply_promote_locked(
                         record,
@@ -444,7 +625,13 @@ class PackRolloutController:
 
         record = self.load_rollout(pack_id)
         for passed in outcomes:
-            record = self.record_outcome(pack_id, passed=bool(passed))
+            record = self.record_outcome(
+                pack_id,
+                passed=bool(passed),
+                base_cooldown_s=base_cooldown_s,
+                quarantine_after_rollbacks=quarantine_after_rollbacks,
+                now_ts=now_ts,
+            )
             if record.state in _TERMINAL_STATES:
                 break
         return record
@@ -520,10 +707,21 @@ def evaluate_pack_canary_rollout(
     outcomes: Sequence[bool],
     *,
     state_dir: Path | str | None = None,
+    diagnosis: Mapping[str, Any] | None = None,
+    base_cooldown_s: float = 60.0,
+    quarantine_after_rollbacks: int = 3,
+    now_ts: float | None = None,
 ) -> PackRolloutRecord:
     """Convenience helper wired from ``fractalpus.smartscripts.canary``."""
     controller = PackRolloutController(lockfile_path=lockfile_path, state_dir=state_dir)
-    return controller.evaluate_rollout(pack_id, outcomes)
+    return controller.evaluate_rollout(
+        pack_id,
+        outcomes,
+        diagnosis=diagnosis,
+        base_cooldown_s=base_cooldown_s,
+        quarantine_after_rollbacks=quarantine_after_rollbacks,
+        now_ts=now_ts,
+    )
 
 
 def evaluate_pack_canary_receipt_gate(

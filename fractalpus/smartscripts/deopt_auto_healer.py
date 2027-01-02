@@ -18,7 +18,7 @@ import math
 import re
 import subprocess
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,12 +42,14 @@ __all__ = [
     "SAFE_REPAIR_CAUSES",
     "AutoHealOutcome",
     "DeoptDiagnosis",
+    "HealRolloutOutcome",
     "RepairPlan",
     "apply_repair_plan",
     "auto_heal_degraded_smartscripts",
     "auto_heal_smartscript",
     "detect_degraded_smartscripts",
     "diagnose_deopt",
+    "heal_and_evaluate_canary_rollout",
     "promote_smartscript_active",
     "record_shadow_failure_and_maybe_quarantine",
     "shadow_verify_preconditions",
@@ -1115,3 +1117,307 @@ def auto_heal_degraded_smartscripts(
         )
         for sid in targets
     ]
+
+
+@dataclass(frozen=True)
+class HealRolloutOutcome:
+    """Closed-loop outcome linking deopt auto-healing with staged pack canary rollout."""
+
+    skill_id: str
+    pack_id: str
+    status: str
+    heal_outcome: AutoHealOutcome
+    rollout_record: dict[str, Any] | None = None
+    rollout_receipt: dict[str, Any] | None = None
+    receipt_path: str | None = None
+    diagnosis_hash: str = ""
+    consecutive_rollbacks: int = 0
+    cooldown_until_ts: float = 0.0
+    quarantined: bool = False
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skill_id": self.skill_id,
+            "pack_id": self.pack_id,
+            "status": self.status,
+            "heal_outcome": self.heal_outcome.to_dict(),
+            "rollout_record": dict(self.rollout_record) if self.rollout_record is not None else None,
+            "rollout_receipt": dict(self.rollout_receipt) if self.rollout_receipt is not None else None,
+            "receipt_path": self.receipt_path,
+            "diagnosis_hash": self.diagnosis_hash,
+            "consecutive_rollbacks": self.consecutive_rollbacks,
+            "cooldown_until_ts": self.cooldown_until_ts,
+            "quarantined": self.quarantined,
+            "error": self.error,
+        }
+
+
+def _quarantine_skill_after_rollbacks(
+    store_dir: Path,
+    skill_id: str,
+    *,
+    pack_id: str,
+    consecutive_rollbacks: int,
+    diagnosis_hash: str,
+    receipt_path: str | None,
+) -> None:
+    """Persist fail-closed quarantine state after repeated canary rollbacks."""
+    skill_dir = store_dir / skill_id
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    now = _utc_now_iso()
+    reason = f"canary_rollback_quarantine(pack={pack_id},count={consecutive_rollbacks})"
+    with _health_lock(skill_dir):
+        health = _read_state_file(skill_dir / "health.json")
+        sync_health_record_fields(health, "quarantined", skill_id=skill_id)
+        health.update(
+            {
+                "quarantine_reason": reason,
+                "quarantined_utc": now,
+                "last_diagnosis_hash": diagnosis_hash,
+                "consecutive_rollbacks": consecutive_rollbacks,
+            }
+        )
+        _atomic_write_json(skill_dir / "health.json", health)
+
+        active_path = skill_dir / "active.json"
+        active = _read_state_file(active_path)
+        sync_health_record_fields(active, "quarantined", skill_id=skill_id)
+        active.update(
+            {
+                "quarantine_reason": reason,
+                "quarantined_utc": now,
+            }
+        )
+        _atomic_write_json(active_path, active)
+
+        atomic_append_jsonl(
+            skill_dir / "exec_receipts.jsonl",
+            {
+                "schema_version": "1.0",
+                "event": "smartscript.quarantined_fail_closed",
+                "skill_id": skill_id,
+                "pack_id": pack_id,
+                "ts_utc": now,
+                "consecutive_rollbacks": consecutive_rollbacks,
+                "diagnosis_hash": diagnosis_hash,
+                "rollout_receipt_path": receipt_path,
+                "quarantined": True,
+                "reason": reason,
+            },
+        )
+
+
+def heal_and_evaluate_canary_rollout(
+    skill_id: str,
+    *,
+    store_dir: Path,
+    lockfile_path: Path | str,
+    pack_id: str,
+    candidate_sha256: str,
+    canary_outcomes: Sequence[bool],
+    state_dir: Path | str | None = None,
+    worktree: Path | None = None,
+    repo_root: Path | None = None,
+    shadow_checker: ShadowChecker | None = None,
+    min_samples: int = 5,
+    failure_rate_threshold: float = 0.5,
+    cooldown_s: float = 300.0,
+    base_rollback_cooldown_s: float = 60.0,
+    quarantine_after_rollbacks: int = 3,
+    now_ts: float | None = None,
+) -> HealRolloutOutcome:
+    """Closed-loop handoff: diagnose/repair/shadow-verify -> stage canary -> promote or roll back.
+
+    On clean canary verification, promotes the repaired pack and emits a
+    ``RolloutReceipt`` linked to the root-cause ``DeoptDiagnosis``. On repeated
+    canary failures, atomically restores ``depot.lock.json``, records
+    deterministic exponential backoff cooldown, and quarantines fail-closed
+    once ``quarantine_after_rollbacks`` is reached.
+    """
+    from fractalpus.smartscripts.pack_rollout_controller import (
+        STATE_PROMOTED,
+        STATE_ROLLED_BACK,
+        PackRolloutController,
+        PackRolloutError,
+        evaluate_pack_canary_rollout,
+    )
+
+    if not _is_finite_number(cooldown_s) or float(cooldown_s) < 0.0:
+        raise ValueError(f"cooldown_s must be a non-negative finite number, got {cooldown_s!r}")
+    if not _is_finite_number(base_rollback_cooldown_s) or float(base_rollback_cooldown_s) < 0.0:
+        raise ValueError(
+            "base_rollback_cooldown_s must be a non-negative finite number, "
+            f"got {base_rollback_cooldown_s!r}"
+        )
+    if (
+        isinstance(quarantine_after_rollbacks, bool)
+        or not isinstance(quarantine_after_rollbacks, int)
+        or quarantine_after_rollbacks < 1
+    ):
+        raise ValueError("quarantine_after_rollbacks must be a positive int")
+    if now_ts is not None and not _is_finite_number(now_ts):
+        raise ValueError(f"now_ts must be a finite number, got {now_ts!r}")
+
+    now = float(time.time() if now_ts is None else now_ts)
+    controller = PackRolloutController(lockfile_path=lockfile_path, state_dir=state_dir)
+
+    existing_record = None
+    try:
+        existing_record = controller.load_rollout(pack_id)
+    except PackRolloutError:
+        existing_record = None
+
+    if existing_record is not None and (
+        existing_record.quarantined or now < existing_record.cooldown_until_ts
+    ):
+        diag = diagnose_deopt(
+            skill_id,
+            store_dir=store_dir,
+            worktree=worktree,
+            repo_root=repo_root,
+        )
+        diag_hash = existing_record.diagnosis_hash or _compute_heal_content_hash(diag)
+        blocked_status = "quarantined" if existing_record.quarantined else "cooldown_skipped"
+        reason = (
+            f"pack_quarantined: refusing heal-rollout loop after "
+            f"{existing_record.consecutive_rollbacks} consecutive rollbacks"
+            if existing_record.quarantined
+            else f"rollback_cooldown_active: skipping heal-rollout until {existing_record.cooldown_until_ts:.1f}"
+        )
+        heal_outcome = AutoHealOutcome(
+            skill_id=skill_id,
+            healed=False,
+            promoted=False,
+            status=blocked_status,
+            health_state="quarantined" if existing_record.quarantined else "degraded",
+            diagnosis=diag,
+            error=reason,
+        )
+        return HealRolloutOutcome(
+            skill_id=skill_id,
+            pack_id=pack_id,
+            status=blocked_status,
+            heal_outcome=heal_outcome,
+            rollout_record=existing_record.to_dict(),
+            receipt_path=existing_record.receipt_path,
+            diagnosis_hash=diag_hash,
+            consecutive_rollbacks=existing_record.consecutive_rollbacks,
+            cooldown_until_ts=existing_record.cooldown_until_ts,
+            quarantined=existing_record.quarantined,
+            error=reason,
+        )
+
+    heal_outcome = auto_heal_smartscript(
+        skill_id,
+        store_dir=store_dir,
+        worktree=worktree,
+        repo_root=repo_root,
+        shadow_checker=shadow_checker,
+        cooldown_s=cooldown_s,
+        now_ts=now,
+    )
+    diag_dict = heal_outcome.diagnosis.to_dict()
+    diag_hash = _compute_heal_content_hash(heal_outcome.diagnosis)
+
+    if not heal_outcome.healed:
+        return HealRolloutOutcome(
+            skill_id=skill_id,
+            pack_id=pack_id,
+            status=heal_outcome.status,
+            heal_outcome=heal_outcome,
+            diagnosis_hash=diag_hash,
+            error=heal_outcome.error,
+        )
+
+    controller.stage_rollout(
+        pack_id,
+        candidate_sha256=candidate_sha256,
+        min_samples=min_samples,
+        failure_rate_threshold=failure_rate_threshold,
+        diagnosis=diag_dict,
+    )
+    record = evaluate_pack_canary_rollout(
+        lockfile_path,
+        pack_id,
+        canary_outcomes,
+        state_dir=state_dir,
+        diagnosis=diag_dict,
+        base_cooldown_s=base_rollback_cooldown_s,
+        quarantine_after_rollbacks=quarantine_after_rollbacks,
+        now_ts=now,
+    )
+
+    receipt_dict: dict[str, Any] | None = None
+    if record.receipt_path:
+        rpath = Path(record.receipt_path)
+        if rpath.is_file():
+            try:
+                loaded = json.loads(rpath.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    receipt_dict = loaded
+            except (OSError, ValueError):
+                receipt_dict = None
+
+    if record.state == STATE_ROLLED_BACK:
+        backoff_s = max(0.0, record.cooldown_until_ts - now)
+        _record_heal_failure_cooldown(
+            store_dir,
+            skill_id,
+            content_hash=diag_hash,
+            error=f"canary_rolled_back(pack={pack_id},count={record.consecutive_rollbacks})",
+            cooldown_s=backoff_s,
+            now_ts=now,
+        )
+        if record.quarantined:
+            _quarantine_skill_after_rollbacks(
+                store_dir,
+                skill_id,
+                pack_id=pack_id,
+                consecutive_rollbacks=record.consecutive_rollbacks,
+                diagnosis_hash=record.diagnosis_hash or diag_hash,
+                receipt_path=record.receipt_path,
+            )
+        return HealRolloutOutcome(
+            skill_id=skill_id,
+            pack_id=pack_id,
+            status="rolled_back",
+            heal_outcome=heal_outcome,
+            rollout_record=record.to_dict(),
+            rollout_receipt=receipt_dict,
+            receipt_path=record.receipt_path,
+            diagnosis_hash=record.diagnosis_hash or diag_hash,
+            consecutive_rollbacks=record.consecutive_rollbacks,
+            cooldown_until_ts=record.cooldown_until_ts,
+            quarantined=record.quarantined,
+            error=f"canary_rolled_back(count={record.consecutive_rollbacks})",
+        )
+
+    if record.state == STATE_PROMOTED:
+        return HealRolloutOutcome(
+            skill_id=skill_id,
+            pack_id=pack_id,
+            status="promoted",
+            heal_outcome=heal_outcome,
+            rollout_record=record.to_dict(),
+            rollout_receipt=receipt_dict,
+            receipt_path=record.receipt_path,
+            diagnosis_hash=record.diagnosis_hash or diag_hash,
+            consecutive_rollbacks=0,
+            cooldown_until_ts=0.0,
+            quarantined=False,
+        )
+
+    return HealRolloutOutcome(
+        skill_id=skill_id,
+        pack_id=pack_id,
+        status="canary",
+        heal_outcome=heal_outcome,
+        rollout_record=record.to_dict(),
+        rollout_receipt=receipt_dict,
+        receipt_path=record.receipt_path,
+        diagnosis_hash=record.diagnosis_hash or diag_hash,
+        consecutive_rollbacks=record.consecutive_rollbacks,
+        cooldown_until_ts=record.cooldown_until_ts,
+        quarantined=record.quarantined,
+    )

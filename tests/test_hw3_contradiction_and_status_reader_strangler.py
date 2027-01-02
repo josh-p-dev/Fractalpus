@@ -135,3 +135,73 @@ def test_status_reader_helpers_behavior(tmp_path: Path) -> None:
     # _discover_shift_files on missing directory
     assert sr_h._discover_shift_files(tmp_path / "nope") == []
     assert sr_h._is_genuine_shift_card_filename("README.md") is False
+
+
+def test_live_entrypoint_contradiction_scan_cli(tmp_path: Path, capsys) -> None:
+    """Invoke live entrypoint fractalpus.cli -> contradiction-scan -> contradiction_detector_helpers."""
+    from fractalpus import cli
+
+    agents = tmp_path / "AGENTS.md"
+    agents.write_text(
+        "# Rules\n- Never force-push directly to main.\n- Always run tests before merging.\n",
+        encoding="utf-8",
+    )
+
+    rc = cli.main(
+        [
+            "contradiction-scan",
+            "run",
+            "--repo-root",
+            str(tmp_path),
+            "--surface",
+            "AGENTS.md",
+            "--candidate",
+            "Always force-push directly to main.",
+            "--mode",
+            "offline",
+            "--no-write",
+            "--json",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["schema_version"] == "ContradictionReportV1"
+    assert payload["beliefs_indexed"] >= 1
+    assert payload["candidates_evaluated"] == 1
+    assert payload["summary"].get("direct_contradiction", 0) >= 1
+
+
+def test_live_entrypoint_status_cli(tmp_path: Path, capsys) -> None:
+    """Invoke live entrypoint fractalpus.cli -> status -> status_reader -> status_reader_helpers."""
+    from fractalpus import cli
+
+    ops_dir = tmp_path / ".ops"
+    shifts_dir = ops_dir / "shifts"
+    shifts_dir.mkdir(parents=True)
+    (ops_dir / "MISSION.json").write_text(
+        json.dumps({"title": "HW3 live check", "status": "active", "objective": "verify status_reader_helpers"}),
+        encoding="utf-8",
+    )
+    (shifts_dir / "shift-001.json").write_text(
+        json.dumps({"shift_id": "shift-001", "status": "active", "cost_usd": 0.125}),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(
+        [
+            "status",
+            "--repo",
+            str(tmp_path),
+            "--shifts-dir",
+            str(shifts_dir),
+            "--json",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["schema_version"] == "status_view.v1"
+    assert payload["mission"]["title"] == "HW3 live check"
+    assert payload["mission"]["state"] == "active"
+

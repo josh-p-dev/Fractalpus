@@ -540,11 +540,24 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         else f"send:{to}"
     )
     delivery_receipt = receipt.get("delivery_receipt") if isinstance(receipt, dict) else None
+    delivery_mode = ""
+    if isinstance(receipt, dict):
+        delivery_mode = str(receipt.get("delivery_mode") or "").strip()
+    if not delivery_mode and isinstance(delivery_receipt, dict):
+        delivery_mode = str(delivery_receipt.get("delivery_mode") or "").strip()
+        if not delivery_mode:
+            transport = str(delivery_receipt.get("transport") or "").strip()
+            if transport == "rpc:SendMessage":
+                delivery_mode = "rpc_live"
+            elif transport == "durable_inbox":
+                delivery_mode = "durable_inbox_fallback"
     effect_detail: dict[str, Any] = {
         "to": to,
         "kind": kind,
         "delivery_state": delivery_state,
     }
+    if delivery_mode:
+        effect_detail["delivery_mode"] = delivery_mode
     if isinstance(delivery_receipt, dict):
         effect_detail["delivery_status"] = delivery_receipt.get("status")
         effect_detail["fallback_ancestor"] = delivery_receipt.get("fallback_ancestor")
@@ -565,18 +578,21 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         ops_dir=ops_dir,
         detail=effect_detail,
     )
+    state_payload: dict[str, Any] = {
+        "mode": "comms_v2",
+        "to": to,
+        "kind": kind,
+        "delivery_state": delivery_state,
+        "receipt_id": receipt_id,
+        "ok": isinstance(receipt, dict) and receipt.get("ok") is True,
+    }
+    if delivery_mode:
+        state_payload["delivery_mode"] = delivery_mode
     event_id = _record_bus_state_event_safe(
         "send",
         conversation_id=str(getattr(args, "from_cid", "") or "").strip() or to,
         slot=str(getattr(args, "from_slot", "") or "").strip(),
-        payload={
-            "mode": "comms_v2",
-            "to": to,
-            "kind": kind,
-            "delivery_state": delivery_state,
-            "receipt_id": receipt_id,
-            "ok": isinstance(receipt, dict) and receipt.get("ok") is True,
-        },
+        payload=state_payload,
         ops_dir=ops_dir,
     )
     if not isinstance(receipt, dict):
@@ -596,6 +612,8 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
             bad_out["dlq_enqueued"] = bool(dlq_receipt.get("enqueued"))
         _emit_json(bad_out)
         return 2
+    if delivery_mode and not receipt.get("delivery_mode"):
+        receipt = {**receipt, "delivery_mode": delivery_mode}
     if event_id is not None:
         receipt = {**receipt, "state_store_event_id": event_id}
     if receipt.get("ok") is not True:

@@ -37,7 +37,7 @@ def _unify_org_bus_module_aliases() -> None:
     sys.modules.setdefault("org_bus", current_mod)
     scripts_pkg = sys.modules.get("scripts")
     if scripts_pkg is not None and not hasattr(scripts_pkg, "org_bus"):
-        setattr(scripts_pkg, "org_bus", current_mod)
+        scripts_pkg.org_bus = current_mod
 
 
 _unify_org_bus_module_aliases()
@@ -134,10 +134,17 @@ def _bootstrap_org_bus_cells() -> tuple[Any, Any]:
     return bus_mod, cells_mod
 
 
-_BUS_MOD, _BUS_CELLS_MOD = _bootstrap_org_bus_cells()
+_BUS_MOD: Any | None = None
+_BUS_CELLS_MOD: Any | None = None
 
-# Re-export core shared helpers and constants (without triggering _deps lazily).
-from fractalpus.bus_cells._shared import *  # noqa: E402,F401,F403
+
+def _ensure_bootstrapped() -> tuple[Any, Any]:
+    """Lazily bootstrap ``fractalpus.bus`` and ``fractalpus.bus_cells`` on first use."""
+    global _BUS_MOD, _BUS_CELLS_MOD
+    if _BUS_MOD is None or _BUS_CELLS_MOD is None:
+        _BUS_MOD, _BUS_CELLS_MOD = _bootstrap_org_bus_cells()
+    return _BUS_MOD, _BUS_CELLS_MOD
+
 
 # Optional dependency handles resolved lazily via PEP 562 __getattr__.
 _LAZY_SHARED_DEPS: frozenset[str] = frozenset({
@@ -260,7 +267,8 @@ def _ensure_launch_context_hook(launch_mod: Any) -> None:
 
 
 def __getattr__(name: str) -> Any:
-    """PEP 562 lazy dispatch for optional deps, sibling helpers, bus commands, and ``bus_cells``."""
+    """PEP 562 lazy dispatch for shared helpers, optional deps, sibling helpers, bus commands, and ``bus_cells``."""
+    _bus_mod, bus_cells_mod = _ensure_bootstrapped()
     if name in _LAZY_SHARED_DEPS:
         return importlib.import_module("fractalpus.bus_cells._shared").__getattr__(name)
     if name in _LAZY_GRAVEYARD_EXPORTS:
@@ -275,16 +283,22 @@ def __getattr__(name: str) -> Any:
         if mod_name == "fractalpus.bus.launch":
             _ensure_launch_context_hook(mod)
         return mod if attr_name is None else getattr(mod, attr_name)
-    return _BUS_CELLS_MOD.resolve_symbol(name)
+    shared_mod = importlib.import_module("fractalpus.bus_cells._shared")
+    if name in shared_mod.__dict__:
+        return shared_mod.__dict__[name]
+    return bus_cells_mod.resolve_symbol(name)
 
 
 def __dir__() -> list[str]:
+    _bus_mod, bus_cells_mod = _ensure_bootstrapped()
+    shared_mod = importlib.import_module("fractalpus.bus_cells._shared")
     names = set(globals().keys())
+    names.update(shared_mod.__dict__.keys())
     names.update(_LAZY_SHARED_DEPS)
     names.update(_LAZY_GRAVEYARD_EXPORTS)
     names.update(_LAZY_SUPERVISOR_EXPORTS)
     names.update(_LAZY_BUS_EXPORTS.keys())
-    names.update(_BUS_CELLS_MOD.list_exported_symbols())
+    names.update(bus_cells_mod.list_exported_symbols())
     return sorted(names)
 
 
@@ -315,13 +329,14 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
 
+    bus_mod, bus_cells_mod = _ensure_bootstrapped()
     self_mod = sys.modules.get(__name__)
-    prev_bus_mod = _BUS_MOD.set_org_bus_module(self_mod)
-    prev_cells_mod = _BUS_CELLS_MOD.get_org_bus()
-    _BUS_CELLS_MOD.set_org_bus_module(self_mod)
+    prev_bus_mod = bus_mod.set_org_bus_module(self_mod)
+    prev_cells_mod = bus_cells_mod.get_org_bus()
+    bus_cells_mod.set_org_bus_module(self_mod)
 
-    _BUS_MOD.register_all_bus_commands(sub, org_bus_mod=self_mod)
-    _BUS_CELLS_MOD.register_all_bus_cell_commands(sub, org_bus_mod=self_mod)
+    bus_mod.register_all_bus_commands(sub, org_bus_mod=self_mod)
+    bus_cells_mod.register_all_bus_cell_commands(sub, org_bus_mod=self_mod)
 
     args = ap.parse_args()
     if getattr(args, "cmd", None) == "watch" or (

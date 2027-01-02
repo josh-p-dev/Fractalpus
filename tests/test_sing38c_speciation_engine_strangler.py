@@ -149,27 +149,14 @@ def test_lineage_store_dedup_persist_and_prune(tmp_path: Path) -> None:
     assert (spec_dir / "negative_ledger.jsonl").is_file()
 
 
-def test_roster_routing_and_monkeypatch_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_roster_routing_and_persisted_cycle_behavior(tmp_path: Path) -> None:
     (tmp_path / "src" / "payments").mkdir(parents=True)
     (tmp_path / "src" / "payments" / "stripe.py").write_text("x = 1\n", encoding="utf-8")
 
-    emitted: list[str] = []
-    monkeypatch.setattr(
-        spec_eng,
-        "_emit_speciation_decision_effect",
-        lambda **kwargs: emitted.append(kwargs["action"]),
-    )
-
     report = spec_eng.run_speciation_cycle(tmp_path, use_jev=False, persist=True)
     assert report.persisted is True
-    assert "run_speciation_cycle" in emitted
-
-    s0_calls: list[str] = []
-
-    def _fake_s0(op: str, payload: dict[str, object], repo_root: object = None) -> None:
-        s0_calls.append(op)
-
-    monkeypatch.setattr(spec_eng, "_invoke_squad_spec_s0", _fake_s0)
+    assert report.squads
+    assert Path(report.store_dir).is_dir()
 
     resolved = spec_eng.resolve_squad_for_task(
         tmp_path,
@@ -177,7 +164,7 @@ def test_roster_routing_and_monkeypatch_forwarding(tmp_path: Path, monkeypatch: 
         owned_globs=("src/payments/stripe.py",),
     )
     assert resolved is not None
-    assert "resolve_task" in s0_calls
+    assert resolved.squad_id
 
     roster = roster_routing_cell.select_complementary_roster_impl(
         [

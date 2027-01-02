@@ -29,6 +29,8 @@ from fractalpus.smartscripts.v2_telemetry_verifier import (
 __all__ = [
     "DEFAULT_BASELINE_LATENCY_MS",
     "DEFAULT_USD_PER_1K_TOKENS",
+    "EPISTEMIC_STATES",
+    "PROVENANCE_UNKNOWN",
     "SAVINGS_PRICING_BASIS",
     "record_execution_outcome",
     "record_seed_lifecycle_events",
@@ -40,7 +42,37 @@ DEFAULT_USD_PER_1K_TOKENS: float = 0.003
 SAVINGS_PRICING_BASIS: str = (
     "system2_llm_ref_usd_per_1k_tokens=0.003;smartscript_local_tier_usd=0.0"
 )
-DEFAULT_BASELINE_LATENCY_MS: float = 4500.0
+DEFAULT_BASELINE_LATENCY_MS: float = 0.0
+PROVENANCE_UNKNOWN: str = "unknown"
+
+EPISTEMIC_STATES: tuple[str, ...] = (
+    "available",
+    "invoked",
+    "executed",
+    "operational_ok",
+    "observed",
+    "verified_outcome",
+    "experiential_eval",
+    "measured_benefit",
+)
+
+_FAILED_VERIFICATION_STATUSES: frozenset[str] = frozenset(
+    {"failed", "error", "rejected"}
+)
+_PASSED_VERIFICATION_STATUSES: frozenset[str] = frozenset(
+    {"passed", "verified", "ok", "aligned"}
+)
+_VERIFICATION_BOOL_KEYS: tuple[str, ...] = (
+    "verified",
+    "post_condition_passed",
+    "post_conditions_passed",
+    "verification_passed",
+    "shadow_verified",
+    "outcome_verified",
+)
+_DIAGNOSTIC_OUTCOMES: frozenset[str] = frozenset(
+    {"failure_discovered", "diagnostic_finding"}
+)
 
 _CANONICAL_STATES: tuple[str, ...] = (
     "available",
@@ -143,14 +175,72 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
 
 
 def _normalize_provenance(value: Any) -> str:
+    """Fail-close provenance normalization: missing/unknown never becomes live."""
     text = str(value or "").strip()
     if not text:
-        return PROVENANCE_LIVE
+        return PROVENANCE_UNKNOWN
     if text in VALID_PROVENANCES:
         return text
-    if text.lower() == "synthetic" or text.lower().startswith("synthetic"):
+    low = text.lower()
+    if low == "synthetic" or low.startswith("synthetic"):
         return PROVENANCE_SYNTHETIC
-    return PROVENANCE_LIVE
+    return PROVENANCE_UNKNOWN
+
+
+def _has_failed_postcondition(
+    rec: Mapping[str, Any],
+    detail: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if any verification/postcondition signal reports failure."""
+    containers = (rec, detail) if isinstance(detail, Mapping) else (rec,)
+    for container in containers:
+        if any(container.get(key) is False for key in _VERIFICATION_BOOL_KEYS):
+            return True
+        status = str(container.get("verification_status") or "").strip().lower()
+        if status in _FAILED_VERIFICATION_STATUSES:
+            return True
+    return False
+
+
+def _has_explicit_verification_evidence(
+    rec: Mapping[str, Any],
+    detail: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only on explicit, uncontradicted independent verification evidence."""
+    if _has_failed_postcondition(rec, detail):
+        return False
+    containers = (rec, detail) if isinstance(detail, Mapping) else (rec,)
+    for container in containers:
+        status = str(container.get("verification_status") or "").strip().lower()
+        if status == "unverified":
+            return False
+    for container in containers:
+        if any(container.get(key) is True for key in _VERIFICATION_BOOL_KEYS):
+            return True
+        status = str(container.get("verification_status") or "").strip().lower()
+        if status in _PASSED_VERIFICATION_STATUSES:
+            return True
+    return False
+
+
+def _is_diagnostic_discovery(
+    rec: Mapping[str, Any],
+    detail: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when a receipt represents a diagnostic discovering a real issue."""
+    containers = (rec, detail) if isinstance(detail, Mapping) else (rec,)
+    for container in containers:
+        if container.get("diagnostic") is True:
+            return True
+        if container.get("discovered_failure") is True:
+            return True
+        if container.get("failure_discovered") is True:
+            return True
+        if str(container.get("kind") or "").strip().lower() == "diagnostic":
+            return True
+        if str(container.get("outcome") or "").strip().lower() in _DIAGNOSTIC_OUTCOMES:
+            return True
+    return False
 
 
 def _read_jsonl_records(
@@ -235,7 +325,8 @@ def _compute_savings(
     is_real_effective = (
         bool(success) is True
         and execution_mode != "dry_run"
-        and provenance != PROVENANCE_SYNTHETIC
+        and provenance == PROVENANCE_LIVE
+        and not _has_failed_postcondition(rec)
     )
     if not is_real_effective:
         return {
@@ -243,29 +334,50 @@ def _compute_savings(
             "baseline_ms": 0.0,
             "ms_saved": 0.0,
             "usd_saved": 0.0,
+            "savings_basis": "unmeasured",
             "pricing_basis": SAVINGS_PRICING_BASIS,
         }
 
-    # Preserve positive (>= 1) token estimates when explicit net savings are absent.
-    net = rec.get("tokens_saved")
-    if net is None:
-        net = rec.get("baseline_tokens_saved")
-    if net is None:
+    measured_baseline_tokens = rec.get("measured_baseline_tokens")
+    explicit_tokens_saved = rec.get("tokens_saved")
+    if explicit_tokens_saved is None:
+        explicit_tokens_saved = rec.get("baseline_tokens_saved")
+    has_measured_token_basis = False
+    if measured_baseline_tokens is not None:
+        tokens_used = max(0, _safe_int(rec.get("tokens_used"), 0))
+        tokens_saved = max(0, _safe_int(measured_baseline_tokens, 0) - tokens_used)
+        has_measured_token_basis = tokens_saved > 0
+    elif explicit_tokens_saved is not None:
+        tokens_saved = max(0, _safe_int(explicit_tokens_saved))
+    else:
         estimate = _safe_int(rec.get("tokens_saved_est"))
-        net = estimate if estimate >= 1 else 0
-    tokens_saved = max(0, _safe_int(net))
+        tokens_saved = estimate if estimate >= 1 else 0
 
-    baseline_ms = _safe_float(rec.get("baseline_latency_ms"), 0.0)
-    if baseline_ms <= 0.0:
-        baseline_ms = DEFAULT_BASELINE_LATENCY_MS
-    actual_latency_ms = max(0.0, _safe_float(rec.get("latency_ms"), 0.0))
-    ms_saved = round(max(0.0, baseline_ms - actual_latency_ms), 2)
+    raw_baseline_ms = _safe_float(rec.get("baseline_latency_ms"), 0.0)
+    if raw_baseline_ms > 0.0:
+        baseline_ms = raw_baseline_ms
+        actual_latency_ms = max(0.0, _safe_float(rec.get("latency_ms"), 0.0))
+        ms_saved = round(max(0.0, baseline_ms - actual_latency_ms), 2)
+        has_measured_latency_basis = True
+    else:
+        baseline_ms = 0.0
+        ms_saved = 0.0
+        has_measured_latency_basis = False
+
+    if has_measured_latency_basis or has_measured_token_basis:
+        savings_basis = "measured_baseline"
+    elif tokens_saved > 0:
+        savings_basis = "estimated"
+    else:
+        savings_basis = "unmeasured"
+
     usd_saved = round((tokens_saved / 1000.0) * DEFAULT_USD_PER_1K_TOKENS, 6)
     return {
         "tokens_saved": tokens_saved,
         "baseline_ms": round(baseline_ms, 2),
         "ms_saved": ms_saved,
         "usd_saved": usd_saved,
+        "savings_basis": savings_basis,
         "pricing_basis": SAVINGS_PRICING_BASIS,
     }
 
@@ -408,62 +520,21 @@ def _is_receipt_verified(
     provenance: str,
     is_effective: bool,
 ) -> bool:
-    """Return True only when a real, effective receipt has verification evidence."""
+    """Return True only when a real live receipt has explicit independent verification."""
     if (
         not is_effective
         or execution_mode == "dry_run"
-        or provenance == PROVENANCE_SYNTHETIC
+        or provenance != PROVENANCE_LIVE
     ):
         return False
-
-    bool_keys = (
-        "verified",
-        "post_condition_passed",
-        "post_conditions_passed",
-        "verification_passed",
-        "shadow_verified",
-    )
-    status = str(rec.get("verification_status") or "").strip().lower()
-    if any(rec.get(key) is False for key in bool_keys) or status in {
-        "failed",
-        "error",
-        "rejected",
-        "unverified",
-    }:
-        return False
-
-    if any(rec.get(key) is True for key in bool_keys) or status in {
-        "passed",
-        "verified",
-        "ok",
-        "aligned",
-    }:
-        return True
-
-    steps = rec.get("step_outputs")
-    if isinstance(steps, list) and steps and all(isinstance(s, Mapping) for s in steps):
-        has_zero_exit = False
-        for step in steps:
-            if step.get("skipped"):
-                continue
-            exit_code = step.get("exit_code")
-            if exit_code is None:
-                continue
-            if exit_code == 0:
-                has_zero_exit = True
-            else:
-                return False
-        if has_zero_exit:
-            return True
-
-    return False
+    return _has_explicit_verification_evidence(rec)
 
 
 def _receipt_states(rec: Mapping[str, Any]) -> list[str]:
-    """Distinguish a rejected invocation from a failed execution."""
+    """Map a receipt to canonical ledger states without conflating exit 0 with verified."""
     states = ["invoked"]
     provenance = _normalize_provenance(rec.get("provenance"))
-    if provenance == PROVENANCE_SYNTHETIC:
+    if provenance != PROVENANCE_LIVE:
         return states
     execution_mode = str(rec.get("execution_mode") or "live").strip().lower()
     if execution_mode == "dry_run":
@@ -478,16 +549,55 @@ def _receipt_states(rec: Mapping[str, Any]) -> list[str]:
     success = rec.get("success") is True
     if ran_step or (success and "step_outputs" not in rec):
         states.append("executed")
-        if success:
-            states.append("effective")
-            if _is_receipt_verified(
+        if (
+            success
+            and not _has_failed_postcondition(rec)
+            and _is_receipt_verified(
                 rec,
                 execution_mode=execution_mode,
                 provenance=provenance,
                 is_effective=True,
-            ):
-                states.append("verified")
+            )
+        ):
+            states.append("effective")
+            states.append("verified")
     return states
+
+
+def _compute_epistemic_flags(
+    rec: Mapping[str, Any],
+    *,
+    provenance: str,
+    execution_mode: str,
+    states: Sequence[str],
+    savings: Mapping[str, Any] | None = None,
+) -> dict[str, bool]:
+    """Compute distinct epistemic outcome flags for a receipt."""
+    is_live = provenance == PROVENANCE_LIVE and execution_mode != "dry_run"
+    executed = is_live and "executed" in states
+    success = rec.get("success") is True
+    diag = _is_diagnostic_discovery(rec)
+    verified_outcome = is_live and "verified" in states
+    operational_ok = executed and (success or diag)
+    observed = executed and (diag or rec.get("observed") is True)
+    experiential_eval = bool(rec.get("experiential_eval") is True)
+    measured_benefit = bool(
+        verified_outcome
+        and isinstance(savings, Mapping)
+        and savings.get("savings_basis") == "measured_baseline"
+        and (
+            _safe_int(savings.get("tokens_saved")) > 0
+            or _safe_float(savings.get("ms_saved")) > 0.0
+        )
+    )
+    return {
+        "operational_ok": operational_ok,
+        "observed": observed,
+        "verified_outcome": verified_outcome,
+        "experiential_eval": experiential_eval,
+        "measured_benefit": measured_benefit,
+        "diagnostic_discovery": diag,
+    }
 
 
 def record_execution_outcome(
@@ -543,11 +653,47 @@ def record_execution_outcome(
             ),
         }
 
+    if provenance == PROVENANCE_UNKNOWN:
+        unknown_savings = {
+            "tokens_saved": 0,
+            "baseline_ms": 0.0,
+            "ms_saved": 0.0,
+            "usd_saved": 0.0,
+            "savings_basis": "unmeasured",
+            "pricing_basis": SAVINGS_PRICING_BASIS,
+        }
+        return {
+            "emitted_states": [],
+            "skipped_states": ["unknown_provenance"],
+            "savings": unknown_savings,
+            "provenance": provenance,
+            "epistemic_flags": _compute_epistemic_flags(
+                rec,
+                provenance=provenance,
+                execution_mode=execution_mode,
+                states=[],
+                savings=unknown_savings,
+            ),
+            "ledger_path": str(target_ledger),
+            "execution_id": execution_id,
+            "receipt_id": receipt_id,
+            "telemetry_verification": verify_telemetry_record(
+                {**rec, **unknown_savings, "execution_mode": execution_mode, "provenance": provenance},
+            ),
+        }
+
     savings = _compute_savings(
         rec,
         success=success,
         execution_mode=execution_mode,
         provenance=provenance,
+    )
+    epistemic_flags = _compute_epistemic_flags(
+        rec,
+        provenance=provenance,
+        execution_mode=execution_mode,
+        states=states,
+        savings=savings,
     )
     existing_by_exec: dict[tuple[str, str], str] = {}
     existing_by_receipt: dict[tuple[str, str], str] = {}
@@ -579,8 +725,20 @@ def record_execution_outcome(
         "tokens_saved": savings["tokens_saved"],
         "ms_saved": savings["ms_saved"],
         "usd_saved": savings["usd_saved"],
+        "savings_basis": savings["savings_basis"],
         "pricing_basis": SAVINGS_PRICING_BASIS,
+        "operational_ok": epistemic_flags["operational_ok"],
+        "observed": epistemic_flags["observed"],
+        "verified_outcome": epistemic_flags["verified_outcome"],
+        "experiential_eval": epistemic_flags["experiential_eval"],
+        "measured_benefit": epistemic_flags["measured_benefit"],
+        "diagnostic_discovery": epistemic_flags["diagnostic_discovery"],
     }
+    for _vk in _VERIFICATION_BOOL_KEYS:
+        if _vk in rec and isinstance(rec[_vk], bool):
+            detail[_vk] = rec[_vk]
+    if rec.get("verification_status") is not None:
+        detail["verification_status"] = str(rec.get("verification_status")).strip().lower()
     if pareto_tok is not None:
         detail["pareto_token_uplift"] = pareto_tok
     if pareto_usd is not None:
@@ -642,6 +800,8 @@ def record_execution_outcome(
         "emitted_states": emitted_states,
         "skipped_states": skipped_states,
         "savings": savings,
+        "provenance": provenance,
+        "epistemic_flags": epistemic_flags,
         "ledger_path": str(target_ledger),
         "execution_id": execution_id,
         "receipt_id": receipt_id,
@@ -897,27 +1057,49 @@ def _normalize_smartscripts_input(
 
 def _new_per_skill_bucket() -> dict[str, Any]:
     bucket: dict[str, Any] = {state: 0 for state in _CANONICAL_STATES}
+    for ep_state in EPISTEMIC_STATES:
+        bucket.setdefault(ep_state, 0)
     bucket["tokens_saved"] = 0
     bucket["ms_saved"] = 0.0
     bucket["usd_saved"] = 0.0
+    bucket["measured_runs"] = 0
+    bucket["unmeasured_runs"] = 0
+    bucket["quarantined"] = 0
+    bucket["savings_basis"] = "unmeasured"
     return bucket
 
 
 def _extract_effective_savings_from_ledger(
     detail: Mapping[str, Any],
     matched_receipt: Mapping[str, Any] | None,
+    *,
+    entry_provenance: str = PROVENANCE_UNKNOWN,
 ) -> dict[str, Any]:
     record = dict(matched_receipt or {})
     record.update({key: value for key, value in detail.items() if value is not None})
+    if record.get("baseline_latency_ms") is None and detail.get("baseline_ms") is not None:
+        record["baseline_latency_ms"] = detail["baseline_ms"]
+    # Preserve the authoritative provenance fail-closed check.
+    eff_prov = entry_provenance if entry_provenance != PROVENANCE_LIVE else _normalize_provenance(
+        record.get("provenance") if record.get("provenance") is not None else entry_provenance
+    )
     savings = _compute_savings(
         record,
         success=True,
         execution_mode=str(record.get("execution_mode") or "live").strip().lower(),
-        provenance=_normalize_provenance(record.get("provenance")),
+        provenance=eff_prov,
     )
-    for field, precision in (("ms_saved", 2), ("usd_saved", 6)):
-        if detail.get(field) is not None:
-            savings[field] = round(max(0.0, _safe_float(detail[field])), precision)
+    # Only carry through stored ms_saved when there was an explicit baseline.
+    has_baseline = _safe_float(record.get("baseline_latency_ms"), 0.0) > 0.0 or (
+        _safe_float(detail.get("baseline_ms"), 0.0) > 0.0
+    )
+    if has_baseline and detail.get("ms_saved") is not None:
+        savings["ms_saved"] = round(max(0.0, _safe_float(detail["ms_saved"])), 2)
+    elif not has_baseline:
+        savings["ms_saved"] = 0.0
+        savings["baseline_ms"] = 0.0
+    if detail.get("usd_saved") is not None and savings["tokens_saved"] > 0:
+        savings["usd_saved"] = round(max(0.0, _safe_float(detail["usd_saved"])), 6)
     return savings
 
 
@@ -953,6 +1135,7 @@ def summarize_capability_ledger(
             return copy.deepcopy(cached)
 
     counts: dict[str, int] = {state: 0 for state in _CANONICAL_STATES}
+    epistemic_counts: dict[str, int] = {state: 0 for state in EPISTEMIC_STATES}
     per_skill: dict[str, dict[str, Any]] = {}
 
     def _ensure_skill(skill_id: str) -> dict[str, Any]:
@@ -1016,6 +1199,10 @@ def summarize_capability_ledger(
     total_token_cost_usd = 0.0
     cost_samples = 0
     effective_runs = 0
+    measured_runs = 0
+    unmeasured_runs = 0
+    quarantined_entries = 0
+    quarantined_reasons: dict[str, int] = {}
     s2_executed_count = 0
     total_s2_ms = 0.0
     seen_s2_exec_keys: set[tuple[str, str]] = set()
@@ -1023,6 +1210,13 @@ def summarize_capability_ledger(
     noop_rows_suppressed = 0
     plumbing_rows_coalesced = 0
     _seen_envelope_redact_states: set[str] = set()
+
+    def _quarantine(reason: str, skill_id: str = "") -> None:
+        nonlocal quarantined_entries
+        quarantined_entries += 1
+        quarantined_reasons[reason] = quarantined_reasons.get(reason, 0) + 1
+        if skill_id:
+            _ensure_skill(skill_id)["quarantined"] += 1
 
     for entry in ledger_entries:
         state = str(entry.get("state") or "").strip()
@@ -1074,15 +1268,27 @@ def summarize_capability_ledger(
             continue
 
         # state in {"invoked", "executed", "effective", "verified"}
-        if state in {"executed", "effective", "verified"} and provenance == PROVENANCE_SYNTHETIC:
+        if state in {"executed", "effective", "verified"} and provenance != PROVENANCE_LIVE:
+            _quarantine("unknown_or_synthetic_provenance", cap_id)
             continue
         if (
             state in {"effective", "verified"}
             and "success" in detail
             and detail.get("success") is False
         ):
+            _quarantine("failed_execution", cap_id)
+            continue
+        if state in {"effective", "verified"} and _has_failed_postcondition(entry, detail):
+            _quarantine("failed_postcondition", cap_id)
+            if cap_id and _is_diagnostic_discovery(entry, detail):
+                bucket_diag = _ensure_skill(cap_id)
+                epistemic_counts["operational_ok"] += 1
+                epistemic_counts["observed"] += 1
+                bucket_diag["operational_ok"] += 1
+                bucket_diag["observed"] += 1
             continue
         if state == "verified" and detail.get("verified") is False:
+            _quarantine("unverified_claim", cap_id)
             continue
 
         if not cap_id:
@@ -1099,11 +1305,24 @@ def summarize_capability_ledger(
 
         if matched_receipt is not None:
             if state not in _receipt_states(matched_receipt):
+                if state in {"effective", "verified"}:
+                    _quarantine("receipt_does_not_support_state", cap_id)
                 continue
             if not rc_id:
                 rc_id = str(matched_receipt.get("receipt_id") or "").strip()
             if not ex_id:
                 ex_id = str(matched_receipt.get("execution_id") or "").strip()
+        elif state in {"effective", "verified"}:
+            has_ev = _has_explicit_verification_evidence(entry, detail)
+            if not has_ev:
+                _quarantine("unverified_effective" if state == "effective" else "unverified_claim", cap_id)
+                if state == "effective":
+                    epistemic_counts["operational_ok"] += 1
+                    _ensure_skill(cap_id)["operational_ok"] += 1
+                    if _is_diagnostic_discovery(entry, detail):
+                        epistemic_counts["observed"] += 1
+                        _ensure_skill(cap_id)["observed"] += 1
+                continue
 
         ex_key = (cap_id, ex_id) if ex_id else None
         rc_key = (cap_id, rc_id) if rc_id else None
@@ -1120,8 +1339,29 @@ def summarize_capability_ledger(
         bucket = _ensure_skill(cap_id)
         counts[state] += 1
         bucket[state] += 1
+        if state in {"invoked", "executed"}:
+            epistemic_counts[state] += 1
+            bucket[state] = bucket.get(state, 0)
+        if state == "executed":
+            if detail.get("operational_ok") is True or (
+                matched_receipt is not None
+                and (matched_receipt.get("success") is True or _is_diagnostic_discovery(matched_receipt))
+            ):
+                epistemic_counts["operational_ok"] += 1
+                bucket["operational_ok"] += 1
+            if detail.get("observed") is True or _is_diagnostic_discovery(entry, detail) or (
+                matched_receipt is not None and _is_diagnostic_discovery(matched_receipt)
+            ):
+                epistemic_counts["observed"] += 1
+                bucket["observed"] += 1
+        if state == "verified":
+            epistemic_counts["verified_outcome"] += 1
+            bucket["verified_outcome"] += 1
+        if detail.get("experiential_eval") is True:
+            epistemic_counts["experiential_eval"] += 1
+            bucket["experiential_eval"] += 1
 
-        if state in {"executed", "effective"} and provenance != PROVENANCE_SYNTHETIC:
+        if state in {"executed", "effective"} and provenance == PROVENANCE_LIVE:
             entry_gear = _infer_smartscript_gear(
                 {**entry, "detail": detail}
             )
@@ -1157,9 +1397,18 @@ def summarize_capability_ledger(
 
         if state == "effective":
             eff_savings = _extract_effective_savings_from_ledger(
-                detail, matched_receipt
+                detail, matched_receipt, entry_provenance=provenance
             )
             effective_runs += 1
+            if eff_savings.get("savings_basis") == "measured_baseline":
+                measured_runs += 1
+                bucket["measured_runs"] += 1
+                if eff_savings["tokens_saved"] > 0 or eff_savings["ms_saved"] > 0.0:
+                    epistemic_counts["measured_benefit"] += 1
+                    bucket["measured_benefit"] += 1
+            else:
+                unmeasured_runs += 1
+                bucket["unmeasured_runs"] += 1
             total_tokens_saved += eff_savings["tokens_saved"]
             total_ms_saved += eff_savings["ms_saved"]
             total_usd_saved += eff_savings["usd_saved"]
@@ -1247,8 +1496,23 @@ def summarize_capability_ledger(
             bucket = _ensure_skill(skill_id)
             counts[state] += 1
             bucket[state] += 1
+            if state in {"invoked", "executed"}:
+                epistemic_counts[state] += 1
+            if state == "executed":
+                if success or _is_diagnostic_discovery(rec):
+                    epistemic_counts["operational_ok"] += 1
+                    bucket["operational_ok"] += 1
+                if _is_diagnostic_discovery(rec) or rec.get("observed") is True:
+                    epistemic_counts["observed"] += 1
+                    bucket["observed"] += 1
+            if state == "verified":
+                epistemic_counts["verified_outcome"] += 1
+                bucket["verified_outcome"] += 1
+            if rec.get("experiential_eval") is True:
+                epistemic_counts["experiential_eval"] += 1
+                bucket["experiential_eval"] += 1
 
-            if state in {"executed", "effective"} and provenance != PROVENANCE_SYNTHETIC:
+            if state in {"executed", "effective"} and provenance == PROVENANCE_LIVE:
                 rec_gear = _infer_smartscript_gear(rec)
                 rec_s2_ms = max(0.0, _safe_float(rec.get("s2_ms"), 0.0))
                 rec_s2_flag = (
@@ -1273,6 +1537,15 @@ def summarize_capability_ledger(
                     provenance=provenance,
                 )
                 effective_runs += 1
+                if eff_savings.get("savings_basis") == "measured_baseline":
+                    measured_runs += 1
+                    bucket["measured_runs"] += 1
+                    if eff_savings["tokens_saved"] > 0 or eff_savings["ms_saved"] > 0.0:
+                        epistemic_counts["measured_benefit"] += 1
+                        bucket["measured_benefit"] += 1
+                else:
+                    unmeasured_runs += 1
+                    bucket["unmeasured_runs"] += 1
                 total_tokens_saved += eff_savings["tokens_saved"]
                 total_ms_saved += eff_savings["ms_saved"]
                 total_usd_saved += eff_savings["usd_saved"]
@@ -1302,6 +1575,7 @@ def summarize_capability_ledger(
 
     counts["available"] = len(available_ids) + anon_available
     counts["enabled"] = len(enabled_ids) + anon_enabled
+    epistemic_counts["available"] = counts["available"]
 
     for sid in available_ids:
         _ensure_skill(sid)["available"] = 1
@@ -1311,6 +1585,23 @@ def summarize_capability_ledger(
     for bucket in per_skill.values():
         bucket["ms_saved"] = round(float(bucket["ms_saved"]), 2)
         bucket["usd_saved"] = round(float(bucket["usd_saved"]), 6)
+        if bucket["measured_runs"] > 0 and bucket["unmeasured_runs"] == 0:
+            bucket["savings_basis"] = "measured_baseline"
+        elif bucket["measured_runs"] > 0:
+            bucket["savings_basis"] = "mixed"
+        elif bucket["tokens_saved"] > 0:
+            bucket["savings_basis"] = "estimated"
+        else:
+            bucket["savings_basis"] = "unmeasured"
+
+    if measured_runs > 0 and unmeasured_runs == 0:
+        aggregate_savings_basis = "measured_baseline"
+    elif measured_runs > 0:
+        aggregate_savings_basis = "mixed"
+    elif total_tokens_saved > 0:
+        aggregate_savings_basis = "estimated"
+    else:
+        aggregate_savings_basis = "unmeasured"
 
     invoked_count = counts.get("invoked", 0)
     effective_count = counts.get("effective", 0)
@@ -1326,11 +1617,15 @@ def summarize_capability_ledger(
 
     result: dict[str, Any] = {
         "counts": counts,
+        "epistemic_counts": epistemic_counts,
         "savings": {
             "tokens_saved": total_tokens_saved,
             "ms_saved": round(total_ms_saved, 2),
             "usd_saved": round(total_usd_saved, 6),
             "effective_runs": effective_runs,
+            "measured_runs": measured_runs,
+            "unmeasured_runs": unmeasured_runs,
+            "savings_basis": aggregate_savings_basis,
             "pricing_basis": SAVINGS_PRICING_BASIS,
         },
         "telemetry": {
@@ -1345,6 +1640,8 @@ def summarize_capability_ledger(
             "s2_ms": round(total_s2_ms, 3),
         },
         "per_skill": per_skill,
+        "quarantined_entries": quarantined_entries,
+        "quarantined_reasons": quarantined_reasons,
         "legacy_stub_rows_skipped": legacy_stub_rows_skipped,
         "noop_rows_suppressed": noop_rows_suppressed,
         "plumbing_rows_coalesced": plumbing_rows_coalesced,

@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from fractalpus.smartscripts.receipt_attribution_gate import (
-    DEFAULT_TOKENS_SAVED_PER_STEP,
     UNKNOWN_SKILL_ID_MARKERS,
     ReceiptAttributionError,
     audit_receipt_log,
@@ -86,7 +85,7 @@ def test_live_receipt_with_measured_baseline_preserves_exact_savings() -> None:
     assert receipt["latency_saved_ms"] == 1800.0
 
 
-def test_live_receipt_without_baseline_gets_step_context_estimate() -> None:
+def test_live_receipt_without_baseline_gets_unmeasured_savings() -> None:
     receipt = {
         "skill_id": "merge-closeout",
         "success": True,
@@ -97,13 +96,13 @@ def test_live_receipt_without_baseline_gets_step_context_estimate() -> None:
     }
     verdict = enforce_receipt_attribution(receipt, allow_estimate=True, strict=True)
     assert verdict.passed is True
-    assert verdict.savings_basis == "step_context_estimate"
+    assert verdict.savings_basis == "unmeasured"
     assert verdict.executed_steps == 2
-    assert verdict.tokens_saved_est == 2 * DEFAULT_TOKENS_SAVED_PER_STEP
-    assert verdict.latency_saved_ms > 0.0
+    assert verdict.tokens_saved_est == 0
+    assert verdict.latency_saved_ms == 0.0
 
 
-def test_live_receipt_zero_savings_rejected_when_estimate_disabled() -> None:
+def test_live_receipt_zero_savings_accepted_as_unmeasured() -> None:
     receipt = {
         "skill_id": "merge-closeout",
         "success": True,
@@ -115,8 +114,10 @@ def test_live_receipt_zero_savings_rejected_when_estimate_disabled() -> None:
         "latency_saved_ms": 0.0,
     }
     verdict = evaluate_receipt_attribution(receipt, allow_estimate=False)
-    assert verdict.passed is False
-    assert verdict.reason == "zero_savings_on_live_execution"
+    assert verdict.passed is True
+    assert verdict.savings_basis == "unmeasured"
+    assert verdict.tokens_saved_est == 0
+    assert verdict.latency_saved_ms == 0.0
 
 
 def test_dry_run_receipt_allows_zero_savings() -> None:
@@ -151,8 +152,8 @@ def test_runtime_record_receipt_blocks_unresolvable_and_resolves_recoverable(
     )
     recorded = runtime._record_receipt(recoverable)
     assert recorded.skill_id == "release-verify-upgrade"
-    assert recorded.baseline_tokens_saved > 0
-    assert getattr(recorded, "tokens_saved_est", 0) > 0
+    assert recorded.baseline_tokens_saved == 0
+    assert getattr(recorded, "tokens_saved_est", 0) == 0
     assert runtime._last_attribution_verdict is not None
     assert runtime._last_attribution_verdict["passed"] is True
     assert runtime._last_attribution_verdict["skill_id"] == "release-verify-upgrade"
@@ -188,10 +189,10 @@ def test_audit_receipt_log_and_runtime_helper_flag_bad_rows(tmp_path: Path) -> N
 
     report = audit_receipt_log(log_path, allow_estimate=False)
     assert report["total_receipts"] == 3
-    assert report["passed_count"] == 1
-    assert report["rejected_count"] == 2
+    assert report["passed_count"] == 2
+    assert report["rejected_count"] == 1
     assert report["unknown_skill_id_count"] == 1
-    assert report["zero_savings_live_count"] == 1
+    assert report["zero_savings_live_count"] == 0
     assert report["all_passed"] is False
     assert report["total_tokens_saved"] == 240
 

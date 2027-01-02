@@ -335,9 +335,14 @@ def compute_savings_attribution(
     receipt: Any,
     *,
     context: Mapping[str, Any] | None = None,
-    allow_estimate: bool = True,
+    allow_estimate: bool = False,
 ) -> tuple[int, float, str, int]:
-    """Compute `(tokens_saved_est, latency_saved_ms, savings_basis, executed_steps)`."""
+    """Compute `(tokens_saved_est, latency_saved_ms, savings_basis, executed_steps)`.
+
+    Never fabricates ``step_context_estimate`` savings. Missing baselines
+    honestly return ``(0, 0.0, "unmeasured", executed_steps)``.
+    """
+    _ = allow_estimate  # Retained for caller compatibility; fabrication is removed.
     executed_steps, zero_non_skipped = _count_executed_steps(receipt)
     if not _is_live_effective_receipt(receipt, zero_non_skipped):
         return 0, 0.0, "non_live_or_unsuccessful", executed_steps
@@ -351,7 +356,7 @@ def compute_savings_attribution(
     context_baseline_tokens = context.get("baseline_tokens_est") if context is not None else None
 
     tokens_saved = 0
-    savings_basis = "none"
+    savings_basis = "unmeasured"
     if measured_baseline_tokens is not None:
         delta = _to_int(measured_baseline_tokens, 0) - tokens_used
         if delta > 0:
@@ -367,9 +372,6 @@ def compute_savings_attribution(
         if delta > 0:
             tokens_saved = delta
             savings_basis = "context_baseline"
-    if tokens_saved <= 0 and allow_estimate:
-        tokens_saved = max(1, executed_steps) * DEFAULT_TOKENS_SAVED_PER_STEP
-        savings_basis = "step_context_estimate"
 
     measured_baseline_latency = _get_field(receipt, "measured_baseline_latency")
     existing_latency_saved = _to_float(_get_field(receipt, "latency_saved_ms", 0.0), 0.0)
@@ -380,18 +382,18 @@ def compute_savings_attribution(
         lat_delta = _to_float(measured_baseline_latency, 0.0) - latency_ms
         if lat_delta > 0.0:
             latency_saved = lat_delta
+            if savings_basis == "unmeasured":
+                savings_basis = "measured_baseline"
     if latency_saved <= 0.0 and existing_latency_saved > 0.0:
         latency_saved = existing_latency_saved
+        if savings_basis == "unmeasured":
+            savings_basis = "existing_receipt"
     if latency_saved <= 0.0 and context_baseline_latency is not None:
         lat_delta = _to_float(context_baseline_latency, 0.0) - latency_ms
         if lat_delta > 0.0:
             latency_saved = lat_delta
-    if latency_saved <= 0.0 and allow_estimate:
-        estimated_baseline = max(
-            latency_ms + MIN_NON_ZERO_LATENCY_SAVED_MS,
-            max(1, executed_steps) * DEFAULT_BASELINE_LATENCY_MS_PER_STEP,
-        )
-        latency_saved = max(MIN_NON_ZERO_LATENCY_SAVED_MS, estimated_baseline - latency_ms)
+            if savings_basis == "unmeasured":
+                savings_basis = "context_baseline"
 
     return tokens_saved, float(latency_saved), savings_basis, executed_steps
 
@@ -440,23 +442,6 @@ def evaluate_receipt_attribution(
             verdict="rejected",
             reason="missing_or_unknown_skill_id",
             skill_id=None,
-            skill_id_source=skill_id_source,
-            is_live_effective=is_live_effective,
-            tokens_saved_est=tokens_saved,
-            baseline_tokens_saved=tokens_saved,
-            latency_saved_ms=latency_saved,
-            savings_basis=savings_basis,
-            executed_steps=executed_steps,
-            workflow_class=workflow_class,
-            provenance=provenance,
-        )
-
-    if is_live_effective and (tokens_saved <= 0 or latency_saved <= 0.0):
-        return ReceiptAttributionVerdict(
-            passed=False,
-            verdict="rejected",
-            reason="zero_savings_on_live_execution",
-            skill_id=resolved_skill_id,
             skill_id_source=skill_id_source,
             is_live_effective=is_live_effective,
             tokens_saved_est=tokens_saved,

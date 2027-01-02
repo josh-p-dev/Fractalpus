@@ -686,6 +686,49 @@ def _new_stats_bucket() -> dict[str, Any]:
     }
 
 
+def _event_has_failed_postcondition(event: dict[str, Any]) -> bool:
+    detail = event.get("detail") if isinstance(event.get("detail"), dict) else {}
+    for container in (event, detail):
+        for key in (
+            "verified",
+            "post_condition_passed",
+            "post_conditions_passed",
+            "verification_passed",
+            "outcome_verified",
+        ):
+            if container.get(key) is False:
+                return True
+        status = str(container.get("verification_status") or "").strip().lower()
+        if status in {"failed", "error", "rejected"}:
+            return True
+    return False
+
+
+def _event_has_explicit_verification_evidence(event: dict[str, Any]) -> bool:
+    if _event_has_failed_postcondition(event):
+        return False
+    detail = event.get("detail") if isinstance(event.get("detail"), dict) else {}
+    for container in (event, detail):
+        status = str(container.get("verification_status") or "").strip().lower()
+        if status == "unverified":
+            return False
+    for container in (event, detail):
+        for key in (
+            "verified",
+            "post_condition_passed",
+            "post_conditions_passed",
+            "verification_passed",
+            "shadow_verified",
+            "outcome_verified",
+        ):
+            if container.get(key) is True:
+                return True
+        status = str(container.get("verification_status") or "").strip().lower()
+        if status in {"passed", "verified", "ok", "aligned"}:
+            return True
+    return False
+
+
 def _record_event_into_bucket(
     bucket: dict[str, Any],
     event: dict[str, Any],
@@ -707,13 +750,27 @@ def _record_event_into_bucket(
         bucket["invoked"] += 1
         bucket["executed"] += 1
     elif state in ("effective", "outcome_verified"):
-        if plumbing:
+        d_map = event.get("detail") if isinstance(event.get("detail"), dict) else {}
+        if (
+            plumbing
+            or _event_has_failed_postcondition(event)
+            or d_map.get("unverified_effective")
+            or d_map.get("downgraded_from")
+            or (
+                state == "effective"
+                and not _event_has_explicit_verification_evidence(event)
+                and not has_positive_operational_credit(
+                    d_map.get("operational_credit")
+                    if "operational_credit" in d_map
+                    else event.get("operational_credit")
+                )
+            )
+        ):
             bucket["invoked"] += 1
             bucket["executed"] += 1
         else:
             bucket["effective"] += 1
             bucket["outcome_verified"] += 1
-            d_map = event.get("detail") if isinstance(event.get("detail"), dict) else {}
             op_credit = (
                 d_map.get("operational_credit")
                 if "operational_credit" in d_map
@@ -732,8 +789,6 @@ def _record_event_into_bucket(
             if (
                 event.get("provenance") == "live_execution"
                 and exec_mode == "live"
-                and not d_map.get("unverified_effective")
-                and not d_map.get("downgraded_from")
                 and has_positive_operational_credit(op_credit)
             ):
                 bucket["verified_effective"] += 1
@@ -903,6 +958,7 @@ def run_organ_census(
     ledger_total_events = 0
     ledger_effective_events = 0
     ledger_invoked_events = 0
+    ledger_quarantined_events = 0
     ledger_tokens_saved = 0
     ledger_cost_saved = 0.0
 
@@ -948,8 +1004,10 @@ def run_organ_census(
         if (
             _has_non_live_flag
             or _has_non_live_mode
-            or (_has_explicit_prov and not is_live_event(event))
+            or not _has_explicit_prov
+            or not is_live_event(event)
         ):
+            ledger_quarantined_events += 1
             continue
         raw_id = event.get("organ_id") or event.get("capability_id")
         if not isinstance(raw_id, str) or not raw_id.strip():
@@ -969,8 +1027,28 @@ def run_organ_census(
             continue
 
         _plumbing = is_plumbing_receipt(event)
+        _failed_postcond = _event_has_failed_postcondition(event)
+        _op_credit = (
+            detail_dict.get("operational_credit")
+            if "operational_credit" in detail_dict
+            else event.get("operational_credit")
+        )
+        _unverified_eff = bool(
+            detail_dict.get("unverified_effective")
+            or detail_dict.get("downgraded_from")
+            or (
+                state == "effective"
+                and not _event_has_explicit_verification_evidence(event)
+                and not has_positive_operational_credit(_op_credit)
+            )
+        )
         ledger_total_events += 1
-        if state in ("effective", "outcome_verified") and not _plumbing:
+        if state in ("effective", "outcome_verified") and (
+            _failed_postcond or _unverified_eff
+        ):
+            ledger_quarantined_events += 1
+            ledger_invoked_events += 1
+        elif state in ("effective", "outcome_verified") and not _plumbing:
             ledger_effective_events += 1
         elif state in ("invoked", "executed") or (
             state in ("effective", "outcome_verified") and _plumbing
@@ -1129,6 +1207,7 @@ def run_organ_census(
         "total_events": ledger_total_events,
         "effective_events": ledger_effective_events,
         "invoked_events": ledger_invoked_events,
+        "quarantined_events": ledger_quarantined_events,
         "tokens_saved_est": ledger_tokens_saved,
         "cost_usd_saved": round(ledger_cost_saved, 6),
     }

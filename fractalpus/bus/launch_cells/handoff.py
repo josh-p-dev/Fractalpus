@@ -14,6 +14,104 @@ from typing import Any
 from fractalpus.bus.launch_cells import launch_facade as _lf
 
 
+def _build_deterministic_s0_fallback(
+    cid: str,
+    target_dir: pathlib.Path,
+    md_path: pathlib.Path,
+    json_path: pathlib.Path,
+    *,
+    repo_root: pathlib.Path | None = None,
+    transcript_dir: pathlib.Path | str | None = None,
+    reason: str,
+    timed_out: bool = False,
+    timeout_s: float | None = None,
+    error_text: str = "",
+) -> dict[str, Any]:
+    """Build a rich deterministic S0 lossless handoff instead of a hollow minimal stub."""
+    fallback_mode = "deterministic_s0_lossless"
+    s0: dict[str, Any] = {}
+    markdown = ""
+    s2: dict[str, Any] = {}
+    verbatim_preserved = 0
+    verbatim_total = 0
+
+    try:
+        organ = importlib.import_module("fractalpus.consolidation.full_session_handoff_organ")
+        extra_ctx: dict[str, Any] = {}
+        if repo_root is not None:
+            current_md = organ._collect_current_md_snapshot(repo_root)
+            if current_md:
+                extra_ctx["current_md"] = current_md
+        s0 = organ.harvest_session_s0(
+            cid,
+            transcript_dir=transcript_dir,
+            extra_context=extra_ctx or None,
+        )
+        s2 = organ._deterministic_s2_fallback(s0, reason, force_deterministic_mode=True)
+        markdown = organ._render_handoff_markdown(s0, s2)
+        verbatim_preserved, verbatim_total = organ._count_verbatim_preserved(s0, markdown)
+    except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        current_md_text = ""
+        if repo_root is not None:
+            cur_path = pathlib.Path(repo_root) / ".ops" / "CURRENT.md"
+            if cur_path.is_file():
+                try:
+                    current_md_text = cur_path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    current_md_text = ""
+        md_lines = [
+            f"# Deterministic S0 Lossless Shift Handoff — `{cid}`",
+            "",
+            f"- **Fallback Mode:** `{fallback_mode}`",
+            f"- **Fallback Reason:** `{reason}`",
+        ]
+        if current_md_text:
+            md_lines.extend(["", "## Operational Snapshot (`.ops/CURRENT.md`)", "", current_md_text])
+        markdown = "\n".join(md_lines) + "\n"
+
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "outgoing_cid": cid,
+        "source": "deterministic_s0_lossless_fallback",
+        "fallback_mode": fallback_mode,
+        "fallback_reason": reason,
+        "degraded": True,
+        "timed_out": timed_out,
+        "reason": reason,
+        "verbatim_user_turns_preserved": int(verbatim_preserved),
+        "verbatim_user_turns_total": int(verbatim_total),
+        "s0": s0,
+        "s2": s2,
+    }
+    if timeout_s is not None:
+        payload["timeout_s"] = timeout_s
+    if error_text:
+        payload["error"] = error_text
+    try:
+        md_path.write_text(markdown, encoding="utf-8")
+        json_path.write_text(json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    out: dict[str, Any] = {
+        "ok": False,
+        "degraded": True,
+        "source": "deterministic_s0_lossless_fallback",
+        "fallback_mode": fallback_mode,
+        "fallback_reason": reason,
+        "markdown": markdown,
+        "handoff_md_path": str(md_path) if md_path.is_file() else "",
+        "handoff_json_path": str(json_path) if json_path.is_file() else "",
+        "reason": reason,
+        "verbatim_user_turns_preserved": int(verbatim_preserved),
+        "verbatim_user_turns_total": int(verbatim_total),
+    }
+    if timed_out:
+        out["timed_out"] = True
+    if timeout_s is not None:
+        out["timeout_s"] = timeout_s
+    return out
+
+
 def _synthesize_handoff_from_cid_inner(
     cid: str,
     target_dir: pathlib.Path,
@@ -50,8 +148,8 @@ def _synthesize_handoff_from_cid_inner(
                 call_kwargs["transcript_dir"] = transcript_dir
             if live_s2 is not None and ("live_s2" in params or accepts_var_kw):
                 call_kwargs["live_s2"] = live_s2
-            if live_s1 is not None and ("live_s1" in params or accepts_var_kw):
-                call_kwargs["live_s1"] = live_s1
+            if "live_s1" in params or accepts_var_kw:
+                call_kwargs["live_s1"] = bool(live_s1) if live_s1 is not None else False
         except (TypeError, ValueError):
             call_kwargs = {"outgoing_cid": cid}
 
@@ -104,9 +202,14 @@ def _synthesize_handoff_from_cid_inner(
             eff_md = md_path
             eff_json = json_path
 
+        receipt = res.get("receipt") if isinstance(res, dict) and isinstance(res.get("receipt"), dict) else {}
         return {
             "ok": bool(markdown),
             "source": "full_session_handoff_organ",
+            "fallback_mode": receipt.get("fallback_mode"),
+            "fallback_reason": receipt.get("fallback_reason", ""),
+            "verbatim_user_turns_preserved": receipt.get("verbatim_user_turns_preserved"),
+            "verbatim_user_turns_total": receipt.get("verbatim_user_turns_total"),
             "markdown": markdown,
             "handoff_md_path": str(eff_md) if eff_md.is_file() else "",
             "handoff_json_path": str(eff_json) if eff_json.is_file() else "",
@@ -180,7 +283,7 @@ def _synthesize_handoff_from_cid_inner(
             compressor_meta = {k: v for k, v in comp_res.items() if k not in ("markdown", "compressed", "text")}
         else:
             compressed_md = str(comp_res or "")
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
         compressor_meta["compressor_error"] = f"{type(exc).__name__}: {exc}"
 
     if not compressed_md or len(compressed_md.splitlines()) < 6:
@@ -273,7 +376,7 @@ def synthesize_and_attach_handoff_from_cid(
                 live_s2=live_s2,
                 live_s1=live_s1,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             result_box["error"] = exc
 
     worker = threading.Thread(
@@ -287,77 +390,39 @@ def synthesize_and_attach_handoff_from_cid(
     if worker.is_alive():
         print(
             f"[handoff] warn: synthesis for {cid} timed out after {eff_timeout_s:.1f}s; "
-            "using minimal local fallback summary",
+            "returning deterministic_s0_lossless fallback",
             file=sys.stderr,
             flush=True,
         )
-        fallback_md = (
-            f"# Minimal Shift Handoff (Timeout Fallback)\n\n"
-            f"- Outgoing CID: `{cid}`\n"
-            f"- Reason: handoff synthesis exceeded {eff_timeout_s:.1f}s timeout\n\n"
-            f"Resume from live workspace state, `.ops/CURRENT.md`, and `.ops/MISSION.json`.\n"
+        return _build_deterministic_s0_fallback(
+            cid,
+            target_dir,
+            md_path,
+            json_path,
+            repo_root=repo_root,
+            transcript_dir=transcript_dir,
+            reason=f"timeout_after_{eff_timeout_s:.1f}s",
+            timed_out=True,
+            timeout_s=eff_timeout_s,
         )
-        fallback_payload = {
-            "schema_version": "1.0",
-            "outgoing_cid": cid,
-            "source": "timeout_fallback",
-            "degraded": True,
-            "timed_out": True,
-            "timeout_s": eff_timeout_s,
-            "reason": f"timeout_after_{eff_timeout_s:.1f}s",
-        }
-        try:
-            md_path.write_text(fallback_md, encoding="utf-8")
-            json_path.write_text(json.dumps(fallback_payload, indent=2) + "\n", encoding="utf-8")
-        except OSError:
-            pass
-        return {
-            "ok": False,
-            "degraded": True,
-            "source": "timeout_fallback",
-            "markdown": fallback_md,
-            "handoff_md_path": str(md_path) if md_path.is_file() else "",
-            "handoff_json_path": str(json_path) if json_path.is_file() else "",
-            "reason": f"timeout_after_{eff_timeout_s:.1f}s",
-            "timed_out": True,
-            "timeout_s": eff_timeout_s,
-        }
 
     if "error" in result_box:
         err = result_box["error"]
         print(
             f"[handoff] warn: synthesis for {cid} failed ({type(err).__name__}: {err}); "
-            "using minimal local fallback summary",
+            "returning deterministic_s0_lossless fallback",
             file=sys.stderr,
             flush=True,
         )
-        fallback_md = (
-            f"# Minimal Shift Handoff (Error Fallback)\n\n"
-            f"- Outgoing CID: `{cid}`\n"
-            f"- Reason: {type(err).__name__}: {err}\n\n"
-            f"Resume from live workspace state, `.ops/CURRENT.md`, and `.ops/MISSION.json`.\n"
+        return _build_deterministic_s0_fallback(
+            cid,
+            target_dir,
+            md_path,
+            json_path,
+            repo_root=repo_root,
+            transcript_dir=transcript_dir,
+            reason=f"error:{type(err).__name__}",
+            error_text=f"{type(err).__name__}: {err}",
         )
-        fallback_payload = {
-            "schema_version": "1.0",
-            "outgoing_cid": cid,
-            "source": "error_fallback",
-            "degraded": True,
-            "error": f"{type(err).__name__}: {err}",
-            "reason": f"error:{type(err).__name__}",
-        }
-        try:
-            md_path.write_text(fallback_md, encoding="utf-8")
-            json_path.write_text(json.dumps(fallback_payload, indent=2) + "\n", encoding="utf-8")
-        except OSError:
-            pass
-        return {
-            "ok": False,
-            "degraded": True,
-            "source": "error_fallback",
-            "markdown": fallback_md,
-            "handoff_md_path": str(md_path) if md_path.is_file() else "",
-            "handoff_json_path": str(json_path) if json_path.is_file() else "",
-            "reason": f"error:{type(err).__name__}",
-        }
 
     return result_box["result"]

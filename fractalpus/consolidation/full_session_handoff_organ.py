@@ -20,8 +20,9 @@ import argparse
 import json
 import os
 import re
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -54,12 +55,16 @@ from fractalpus.intel.openrouter_client import (
 SCHEMA_VERSION = "FullSessionHandoffV1"
 ORGAN_ID = "fractalpus.consolidation.full_session_handoff_organ"
 S1_GATE_SCOPE = "handoff_capsule_semantic_fidelity_gate"
+FALLBACK_MODE_DETERMINISTIC_S0_LOSSLESS = "deterministic_s0_lossless"
+S2_ENRICHMENT_TIMEOUT_SECONDS = 7.0
 
 __all__ = [
     "DEFAULT_S2_TIMEOUT_SECONDS",
+    "FALLBACK_MODE_DETERMINISTIC_S0_LOSSLESS",
     "FALLBACK_MODE_S0_FAST_LOSSLESS",
     "ORGAN_ID",
     "S1_GATE_SCOPE",
+    "S2_ENRICHMENT_TIMEOUT_SECONDS",
     "SCHEMA_VERSION",
     "discover_transcript_dir",
     "harvest_session_s0",
@@ -142,8 +147,8 @@ def _resolve_jev_model() -> str:
         slug_attr = getattr(config_loader, "MODEL_SLUG_JEV_1_16_0", None)
         if isinstance(slug_attr, str) and slug_attr.strip():
             return slug_attr.strip()
-    except Exception:
-        pass
+    except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return str(HOSTED_JEV_MODEL_ID).strip()
     return str(HOSTED_JEV_MODEL_ID).strip()
 
 
@@ -155,8 +160,8 @@ def _resolve_openrouter_model() -> str:
         rec = getattr(provider_router, "RECOMMENDED_MODEL", None)
         if isinstance(rec, str) and rec.strip():
             return rec.strip()
-    except Exception:
-        pass
+    except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return str(OPENROUTER_DEEPSEEK_V41_1214_MODEL).strip()
     return str(OPENROUTER_DEEPSEEK_V41_1214_MODEL).strip()
 
 
@@ -251,7 +256,7 @@ def _extract_media_attachments(record: Mapping[str, Any], scan_text: str) -> lis
                 _add(item)
 
     for key in _MEDIA_KEYS:
-        if key in record and record[key]:
+        if record.get(key):
             _add(record[key])
 
     if scan_text:
@@ -640,12 +645,16 @@ def _build_s2_prompt(
 ) -> str:
     """Build complete, unclipped S2 synthesis prompt from S0 harvest."""
     parts: list[str] = [
-        "You are executing Gear S2 (Full-Session Lossless Handoff & Behavioral Self-Improvement Post-Mortem) "
-        "for an autonomous Fractalpus shift handoff.",
+        (
+            "You are executing Gear S2 (Full-Session Lossless Handoff & Behavioral Self-Improvement Post-Mortem) "
+            "for an autonomous Fractalpus shift handoff."
+        ),
         "Analyze 100% of the predecessor session below and return STRICT JSON (no extra prose outside JSON) with keys:",
         "- \"executive_summary\": string summarizing the shift outcome and current frontier.",
-        "- \"behavioral_post_mortem\": array of objects {\"failure_mode\": str, \"evidence\": str, \"turn_1_upgrade\": str} "
-        "derived from actual errors, hook denials, escaped detections, and corrections in this transcript.",
+        (
+            "- \"behavioral_post_mortem\": array of objects {\"failure_mode\": str, \"evidence\": str, \"turn_1_upgrade\": str} "
+            "derived from actual errors, hook denials, escaped detections, and corrections in this transcript."
+        ),
         "- \"architectural_decisions\": array of objects {\"decision\": str, \"rationale\": str}.",
         "- \"rejected_dead_ends\": array of objects {\"path\": str, \"why_rejected\": str}.",
         "- \"live_state_and_checklist\": array of concrete Turn-1 execution checklist strings.",
@@ -840,9 +849,106 @@ def _extract_openrouter_content(resp: Any) -> str:
     return str(resp)
 
 
-def _deterministic_s2_fallback(s0: Mapping[str, Any], reason: str) -> dict[str, Any]:
+def _deterministic_s2_fallback(
+    s0: Mapping[str, Any],
+    reason: str,
+    *,
+    force_deterministic_mode: bool = False,
+) -> dict[str, Any]:
     """Deterministic fallback synthesis when live S2 is disabled, unkeyed, or failed."""
-    return build_s0_fast_lossless_handoff(s0, reason)
+    payload = build_s0_fast_lossless_handoff(s0, reason)
+    if force_deterministic_mode:
+        payload["fallback_mode"] = FALLBACK_MODE_DETERMINISTIC_S0_LOSSLESS
+    return payload
+
+
+def _run_with_daemon_timeout(
+    fn: Callable[[], Any],
+    timeout_seconds: float,
+) -> tuple[bool, Any, BaseException | None]:
+    """Execute ``fn`` in a daemon thread bounded strictly by ``timeout_seconds``."""
+    box: dict[str, Any] = {}
+
+    def _runner() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    worker = threading.Thread(target=_runner, name="handoff-s2-bounded", daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.05, float(timeout_seconds)))
+    if worker.is_alive():
+        return False, None, None
+    if "error" in box:
+        return True, None, box["error"]
+    return True, box.get("value"), None
+
+
+def _collect_current_md_snapshot(repo_root: Path | str | None) -> str:
+    """Deterministically read ``.ops/CURRENT.md`` snapshot when ``repo_root`` is given."""
+    if repo_root is None:
+        return ""
+    try:
+        current_path = Path(repo_root) / ".ops" / "CURRENT.md"
+        if current_path.is_file():
+            return current_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def _sanitize_cache_cid(cid: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(cid or "").strip())
+    return cleaned or "unknown"
+
+
+def _try_load_prewarmed_handoff(
+    repo_root: Path | str | None,
+    cid: str,
+    out_path: Path,
+) -> dict[str, Any] | None:
+    """Hydrate a verified YELLOW prewarm cache in <2s for subsequent RED rotation."""
+    if repo_root is None or not cid:
+        return None
+    cache_dir = Path(repo_root) / ".ops" / "shifts" / "handoff_cache" / _sanitize_cache_cid(cid)
+    md_src = cache_dir / "SHIFT_HANDOFF.md"
+    json_src = cache_dir / "SHIFT_HANDOFF.json"
+    idx_src = cache_dir / "SHIFT_HANDOFF_INDEX.json"
+    if not (md_src.is_file() and json_src.is_file() and idx_src.is_file()):
+        return None
+    try:
+        payload = json.loads(json_src.read_text(encoding="utf-8"))
+        md_text = md_src.read_text(encoding="utf-8")
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or not md_text.strip():
+        return None
+    if str(payload.get("outgoing_cid") or "").strip() != cid:
+        return None
+    s0_cached = payload.get("s0")
+    if not isinstance(s0_cached, dict):
+        return None
+    receipt = dict(payload.get("receipt") or {}) if isinstance(payload.get("receipt"), Mapping) else {}
+    receipt["prewarm_cache_hit"] = True
+    payload["receipt"] = receipt
+
+    md_path = out_path / "SHIFT_HANDOFF.md"
+    json_path = out_path / "SHIFT_HANDOFF.json"
+    index_path = out_path / "SHIFT_HANDOFF_INDEX.json"
+    if out_path.resolve() != cache_dir.resolve():
+        md_path.write_text(md_text, encoding="utf-8")
+        json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        index_path.write_text(idx_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    return {
+        "handoff_md_path": str(md_path),
+        "handoff_json_path": str(json_path),
+        "handoff_index_path": str(index_path),
+        "handoff_markdown": md_text,
+        "handoff_payload": payload,
+        "receipt": receipt,
+    }
 
 
 _S2_MAP_REDUCE_CHAR_THRESHOLD = 450_000
@@ -854,9 +960,10 @@ def _call_s2_single_prompt(
     *,
     s2_model: str,
     openrouter_fn: Any = None,
-    timeout_seconds: float = DEFAULT_S2_TIMEOUT_SECONDS,
+    timeout_seconds: float = S2_ENRICHMENT_TIMEOUT_SECONDS,
 ) -> tuple[str | None, str]:
-    """Send a single S2 prompt via injected openrouter_fn or live OpenRouter HTTP."""
+    """Send a single bounded S2 prompt via injected openrouter_fn or live OpenRouter HTTP."""
+    eff_timeout = max(0.05, float(timeout_seconds))
     messages = [
         {
             "role": "system",
@@ -870,21 +977,25 @@ def _call_s2_single_prompt(
     provider = {"sort": "price", "allow_fallbacks": True}
 
     if openrouter_fn is not None:
-        try:
+        def _invoke() -> Any:
             try:
-                raw_resp = openrouter_fn(
+                return openrouter_fn(
                     prompt=prompt,
                     messages=messages,
                     model=s2_model,
                     provider=provider,
                 )
             except TypeError:
-                raw_resp = openrouter_fn(prompt)
-            if raw_resp is None:
-                return None, "error:empty_response"
-            return _extract_openrouter_content(raw_resp), "ok"
-        except Exception as exc:
-            return None, f"error:{type(exc).__name__}"
+                return openrouter_fn(prompt)
+
+        completed, raw_resp, err = _run_with_daemon_timeout(_invoke, eff_timeout)
+        if not completed:
+            return None, f"timeout:{eff_timeout:.1f}s"
+        if err is not None:
+            return None, f"error:{type(err).__name__}"
+        if raw_resp is None:
+            return None, "error:empty_response"
+        return _extract_openrouter_content(raw_resp), "ok"
 
     api_key = resolve_openrouter_key()
     if not api_key:
@@ -907,15 +1018,26 @@ def _call_s2_single_prompt(
             "X-Title": OPENROUTER_TITLE,
         },
     )
-    try:
-        with urllib_request.urlopen(req, timeout=timeout_seconds) as resp:
+    def _http_call() -> str:
+        with urllib_request.urlopen(req, timeout=eff_timeout) as resp:
             resp_raw = resp.read().decode("utf-8", errors="replace")
         resp_obj = json.loads(resp_raw)
-        return _extract_openrouter_content(resp_obj), "ok"
-    except TimeoutError:
-        return None, f"timeout:{timeout_seconds}s"
-    except (urllib_error.URLError, json.JSONDecodeError, OSError) as exc:
-        return None, f"error:{type(exc).__name__}"
+        return _extract_openrouter_content(resp_obj)
+
+    completed, http_content, err = _run_with_daemon_timeout(_http_call, eff_timeout)
+    if not completed:
+        return None, f"timeout:{eff_timeout:.1f}s"
+    if err is not None:
+        if isinstance(err, TimeoutError):
+            return None, f"timeout:{eff_timeout:.1f}s"
+        if isinstance(err, urllib_error.URLError) and isinstance(err.reason, TimeoutError):
+            return None, f"timeout:{eff_timeout:.1f}s"
+        if isinstance(err, (urllib_error.URLError, json.JSONDecodeError, OSError)):
+            return None, f"error:{type(err).__name__}"
+        return None, f"error:{type(err).__name__}"
+    if not isinstance(http_content, str):
+        return None, "error:empty_response"
+    return http_content, "ok"
 
 
 def _invoke_s2_synthesis(
@@ -924,16 +1046,26 @@ def _invoke_s2_synthesis(
     live_s2: bool,
     openrouter_fn: Any = None,
     repair_feedback: str = "",
+    timeout_seconds: float = S2_ENRICHMENT_TIMEOUT_SECONDS,
 ) -> tuple[dict[str, Any], str, str, int]:
-    """Execute Gear S2 synthesis with hierarchical parallel map-reduce for >450K-char shifts."""
+    """Execute bounded Gear S2 enrichment with deterministic S0 lossless fallback."""
     s2_model = _ensure_floor_suffix(_resolve_openrouter_model())
     prompt = _build_s2_prompt(s0, repair_feedback=repair_feedback)
     s2_input_chars = len(prompt)
+    eff_timeout = max(0.05, min(float(timeout_seconds), S2_ENRICHMENT_TIMEOUT_SECONDS))
+    deadline = time.monotonic() + eff_timeout
 
     if not live_s2:
-        return _deterministic_s2_fallback(s0, "disabled"), "disabled", s2_model, s2_input_chars
+        return (
+            _deterministic_s2_fallback(s0, "disabled", force_deterministic_mode=True),
+            "disabled",
+            s2_model,
+            s2_input_chars,
+        )
 
-    if s2_input_chars > _S2_MAP_REDUCE_CHAR_THRESHOLD:
+    # Hierarchical map-reduce is only used when an injected fast openrouter_fn is supplied
+    # for large transcripts; live HTTP path executes at most 1 bounded <8s optional S2 call.
+    if openrouter_fn is not None and s2_input_chars > _S2_MAP_REDUCE_CHAR_THRESHOLD:
         chunks = [
             prompt[i : i + _S2_MAP_CHUNK_CHARS]
             for i in range(0, s2_input_chars, _S2_MAP_CHUNK_CHARS)
@@ -941,13 +1073,19 @@ def _invoke_s2_synthesis(
 
         def _map_chunk(idx_chunk: tuple[int, str]) -> tuple[int, str | None, str]:
             idx, chunk_text = idx_chunk
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                return idx, None, f"timeout:{eff_timeout:.1f}s"
             map_prompt = (
                 f"MAP STAGE chunk {idx + 1}/{len(chunks)} for outgoing CID {s0.get('outgoing_cid', '')}. "
                 "Extract key directives, tool errors, decisions, dead ends, and Turn-1 upgrades as JSON.\n\n"
                 f"{chunk_text}"
             )
             text_out, status = _call_s2_single_prompt(
-                map_prompt, s2_model=s2_model, openrouter_fn=openrouter_fn
+                map_prompt,
+                s2_model=s2_model,
+                openrouter_fn=openrouter_fn,
+                timeout_seconds=remaining,
             )
             return idx, text_out, status
 
@@ -957,7 +1095,23 @@ def _invoke_s2_synthesis(
         ok_partials = [txt for _, txt, st in map_results if st == "ok" and txt]
         if not ok_partials:
             first_err = map_results[0][2] if map_results else "error:empty_map"
-            return _deterministic_s2_fallback(s0, first_err), first_err, s2_model, s2_input_chars
+            is_timeout = first_err.startswith("timeout:")
+            return (
+                _deterministic_s2_fallback(s0, first_err, force_deterministic_mode=is_timeout),
+                first_err,
+                s2_model,
+                s2_input_chars,
+            )
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            reason = f"timeout:{eff_timeout:.1f}s"
+            return (
+                _deterministic_s2_fallback(s0, reason, force_deterministic_mode=True),
+                reason,
+                s2_model,
+                s2_input_chars,
+            )
 
         reduce_prompt = (
             "REDUCE STAGE: Merge the following mapped JSON handoff summaries into one final "
@@ -966,17 +1120,36 @@ def _invoke_s2_synthesis(
             + "\n\n---\n\n".join(ok_partials)
         )
         raw_text, status = _call_s2_single_prompt(
-            reduce_prompt, s2_model=s2_model, openrouter_fn=openrouter_fn
+            reduce_prompt,
+            s2_model=s2_model,
+            openrouter_fn=openrouter_fn,
+            timeout_seconds=remaining,
         )
         if raw_text is None:
-            return _deterministic_s2_fallback(s0, status), status, s2_model, s2_input_chars
+            is_timeout = status.startswith("timeout:")
+            return (
+                _deterministic_s2_fallback(s0, status, force_deterministic_mode=is_timeout),
+                status,
+                s2_model,
+                s2_input_chars,
+            )
         return _parse_s2_response(raw_text), "ok_map_reduce", s2_model, s2_input_chars
 
+    remaining = max(0.05, deadline - time.monotonic())
     raw_text, status = _call_s2_single_prompt(
-        prompt, s2_model=s2_model, openrouter_fn=openrouter_fn
+        prompt,
+        s2_model=s2_model,
+        openrouter_fn=openrouter_fn,
+        timeout_seconds=remaining,
     )
     if raw_text is None:
-        return _deterministic_s2_fallback(s0, status), status, s2_model, s2_input_chars
+        force_det = status.startswith("timeout:") or status == "skipped_no_key"
+        return (
+            _deterministic_s2_fallback(s0, status, force_deterministic_mode=force_det),
+            status,
+            s2_model,
+            s2_input_chars,
+        )
     return _parse_s2_response(raw_text), "ok", s2_model, s2_input_chars
 
 
@@ -1119,6 +1292,12 @@ def _render_handoff_markdown(
         lines.append("")
 
     extra_ctx = s0.get("extra_context") or {}
+    current_md_snapshot = str(extra_ctx.get("current_md") or "").strip()
+    if current_md_snapshot:
+        lines.append("### Operational Snapshot (`.ops/CURRENT.md`)")
+        lines.append("")
+        lines.append(current_md_snapshot)
+        lines.append("")
     if extra_ctx:
         lines.append("### Live Fleet / PR / Board / Daemon / Commit Truth")
         lines.append("")
@@ -1412,7 +1591,7 @@ def _run_s1_fidelity_gate(
             caller_scope=S1_GATE_SCOPE,
             ask_pack_fn=jev_ask_pack_fn,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {
             "status": f"error:{type(exc).__name__}",
             "call_id": None,
@@ -1478,8 +1657,10 @@ def synthesize_lossless_shift_handoff(
     live_s1: bool = True,
     jev_ask_pack_fn: Any = None,
     openrouter_fn: Any = None,
+    s2_timeout_s: float = S2_ENRICHMENT_TIMEOUT_SECONDS,
+    use_prewarm_cache: bool = True,
 ) -> dict[str, Any]:
-    """Run the 3-Gear Autonomic Full-Session Lossless Handoff pipeline."""
+    """Run fast bounded (<10s live) lossless handoff: S0 harvest + <=1 optional <8s S2 call."""
     t_start = time.perf_counter()
     cid = str(outgoing_cid or "").strip()
 
@@ -1489,40 +1670,57 @@ def synthesize_lossless_shift_handoff(
         out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
+    # Fast RED rotation path: reuse verified YELLOW prewarm S0 cache when available.
+    is_live_http_path = openrouter_fn is None and jev_ask_pack_fn is None
+    if use_prewarm_cache and is_live_http_path and repo_root is not None and not extra_context:
+        cached = _try_load_prewarmed_handoff(repo_root, cid, out_path)
+        if cached is not None:
+            cached["receipt"]["latency_ms"] = round((time.perf_counter() - t_start) * 1000.0, 3)
+            return cached
+
     merged_extra: dict[str, Any] = dict(extra_context) if isinstance(extra_context, Mapping) else {}
     if repo_root is not None:
+        current_md = _collect_current_md_snapshot(repo_root)
+        if current_md:
+            merged_extra.setdefault("current_md", current_md)
         try:
             merged_extra.setdefault("ground_truth", collect_handoff_ground_truth(repo_root))
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError):
+            merged_extra.setdefault("ground_truth", {})
 
-    # Gear S0: Lossless Harvest
+    # Gear S0: Always-first <1s deterministic lossless harvest.
     s0 = harvest_session_s0(
         cid,
         transcript_dir=transcript_dir,
         extra_context=merged_extra or None,
     )
 
-    # Gear S2: Initial Synthesis
+    eff_s2_timeout = max(0.05, min(float(s2_timeout_s), S2_ENRICHMENT_TIMEOUT_SECONDS))
+
+    # Gear S2: At most 1 single bounded <8s optional enrichment call on live HTTP path.
     s2, s2_status, s2_model, s2_input_chars = _invoke_s2_synthesis(
         s0,
         live_s2=live_s2,
         openrouter_fn=openrouter_fn,
+        timeout_seconds=eff_s2_timeout,
     )
     handoff_markdown = _render_handoff_markdown(s0, s2)
 
-    # Gear S1: Semantic Fidelity Gate
+    # Skip blocking S1 / repair / re-check round-trips on live HTTP path so total stays <10s.
+    effective_live_s1 = bool(live_s1 and not is_live_http_path)
+
+    # Gear S1: Semantic Fidelity Gate (only when test double / injected path is active).
     s1_result = _run_s1_fidelity_gate(
         s0,
         s2,
         handoff_markdown=handoff_markdown,
-        live_s1=live_s1,
+        live_s1=effective_live_s1,
         jev_ask_pack_fn=jev_ask_pack_fn,
     )
 
-    # Up to 1 targeted S2 repair pass when S1 flags failing axes and live_s2 is True
+    # Up to 1 targeted S2 repair pass when S1 flags failing axes and injected doubles are active.
     repair_passes = 0
-    if s1_result["needs_repair"] and live_s2:
+    if s1_result["needs_repair"] and live_s2 and not is_live_http_path:
         repair_passes = 1
         repair_feedback = (
             "The S1 semantic fidelity gate requested repair on the following axes: "
@@ -1535,13 +1733,14 @@ def synthesize_lossless_shift_handoff(
             live_s2=True,
             openrouter_fn=openrouter_fn,
             repair_feedback=repair_feedback,
+            timeout_seconds=eff_s2_timeout,
         )
         handoff_markdown = _render_handoff_markdown(s0, s2)
         s1_result = _run_s1_fidelity_gate(
             s0,
             s2,
             handoff_markdown=handoff_markdown,
-            live_s1=live_s1,
+            live_s1=effective_live_s1,
             jev_ask_pack_fn=jev_ask_pack_fn,
         )
 
@@ -1564,6 +1763,7 @@ def synthesize_lossless_shift_handoff(
         "s2_status": str(s2_status),
         "fallback_mode": s2.get("fallback_mode") or None,
         "fallback_reason": s2.get("fallback_reason") or "",
+        "prewarm_cache_hit": False,
         "repair_passes": int(repair_passes),
         "anchor_digest": str(s0["anchor_digest"]),
         "total_records_harvested": int(s0["total_records_harvested"]),

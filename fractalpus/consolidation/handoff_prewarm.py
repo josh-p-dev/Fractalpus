@@ -131,6 +131,7 @@ def _synthesize_fallback_handoff(
         "milestone_pct": milestone,
         "step_index": step_index,
         "source": "prewarm_fallback",
+        "fallback_mode": "deterministic_s0_lossless",
         "fallback_reason": reason,
         "status": "prewarmed",
     }
@@ -155,10 +156,11 @@ def run_prewarm_sync(
     *,
     context_pct: float | None = None,
     step_index: int | None = None,
+    transcript_dir: Path | str | None = None,
     force: bool = False,
     verify: bool = False,
 ) -> dict[str, Any]:
-    """Run idempotent handoff pre-warm synchronously into the cache directory."""
+    """Run idempotent deterministic S0 handoff pre-warm synchronously into the cache directory."""
     ws = Path(ws_root).resolve()
     clean_cid = str(cid or "").strip()
     if not clean_cid:
@@ -203,11 +205,17 @@ def run_prewarm_sync(
             synthesize_lossless_shift_handoff,
         )
 
-        result = synthesize_lossless_shift_handoff(
-            outgoing_cid=clean_cid,
-            output_dir=cache_dir,
-            repo_root=ws,
-        )
+        call_kwargs: dict[str, Any] = {
+            "outgoing_cid": clean_cid,
+            "output_dir": cache_dir,
+            "repo_root": ws,
+            "live_s2": False,
+            "live_s1": False,
+            "use_prewarm_cache": False,
+        }
+        if transcript_dir is not None:
+            call_kwargs["transcript_dir"] = transcript_dir
+        result = synthesize_lossless_shift_handoff(**call_kwargs)
         if isinstance(result, dict):
             payload = result.get("handoff_payload")
             handoff_payload = payload if isinstance(payload, dict) else result
@@ -241,6 +249,11 @@ def run_prewarm_sync(
     if not json_path.is_file() or source == "prewarm_fallback":
         _atomic_write_json(json_path, handoff_payload)
 
+    receipt_meta = (
+        handoff_payload.get("receipt")
+        if isinstance(handoff_payload, dict) and isinstance(handoff_payload.get("receipt"), dict)
+        else {}
+    )
     index_payload: dict[str, Any] = {
         "schema_version": SCHEMA_INDEX,
         "conversation_id": clean_cid,
@@ -248,6 +261,8 @@ def run_prewarm_sync(
         "context_pct": context_pct,
         "step_index": step_index,
         "source": source,
+        "fallback_mode": receipt_meta.get("fallback_mode") or "deterministic_s0_lossless",
+        "s0_ms": receipt_meta.get("s0_ms"),
         "generated_utc": _utc_now(),
         "cache_dir": str(cache_dir),
         "artifacts": {

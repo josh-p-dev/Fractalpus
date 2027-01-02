@@ -337,3 +337,126 @@ def test_report_serialization_and_format_text() -> None:
     assert "Gate Determinism Verification: PASS" in text
     assert report.digest in text
     assert "ETA" not in text
+
+
+def test_cli_verify_determinism_live_entrypoint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fractalpus.commands import rsi_gate_synth_cmd
+
+    events = _write_jsonl(
+        tmp_path / "events.jsonl",
+        [
+            {
+                "message": "from scripts.old_tool import run failed in wheel build",
+                "mast_tag": "FM-1.1",
+                "timestamp_utc": "2026-12-10T01:00:00Z",
+            },
+            {
+                "message": "from scripts.old_tool import run failed in wheel build",
+                "mast_tag": "FM-1.1",
+                "timestamp_utc": "2026-12-10T02:00:00Z",
+            },
+        ],
+    )
+    rc = rsi_gate_synth_cmd.main(
+        [
+            "verify-determinism",
+            "--source",
+            str(events),
+            "--now-utc",
+            "2026-12-12T00:00:00Z",
+            "--strict",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is True
+    assert payload["determinism_matches"] is True
+    assert payload["reason_expiry_valid"] is True
+    assert payload["gate_count"] >= 1
+    assert len(payload["digest"]) == 64
+
+    bad_gates = tmp_path / "bad_gates.json"
+    bad_gates.write_text(
+        json.dumps(
+            {
+                "gates": [
+                    {
+                        "gate_id": "gate-expired",
+                        "family": "wheel_import_drift",
+                        "reason": "Expired test gate.",
+                        "created_at_utc": "2026-11-01T00:00:00Z",
+                        "expires_at_utc": "2026-12-01T00:00:00Z",
+                        "expires_after_waves": 5,
+                        "created_wave": 0,
+                        "status": "active",
+                        "evidence_count": 2,
+                        "mast_tags": ["FM-1.1"],
+                        "target_globs": ["**/*.py"],
+                        "check_kind": "wheel_import_drift",
+                        "check_config": {},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_bad = rsi_gate_synth_cmd.main(
+        [
+            "verify-determinism",
+            "--gates-file",
+            str(bad_gates),
+            "--now-utc",
+            "2026-12-12T00:00:00Z",
+            "--strict",
+            "--json",
+        ]
+    )
+    assert rc_bad == 1
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_payload["passed"] is False
+    assert bad_payload["reason_expiry_valid"] is False
+    assert any(f["code"] == "expired_gate" for f in bad_payload["findings"])
+
+
+def test_close_wave_runtime_seam_verifies_synthesized_gates(tmp_path: Path) -> None:
+    import argparse
+
+    from fractalpus.bus.close_wave import _verify_synthesized_gates_determinism
+
+    ops_dir = tmp_path / ".ops"
+    rsi_dir = ops_dir / "rsi"
+    rsi_dir.mkdir(parents=True)
+    gates_file = rsi_dir / "synthesized_gates.json"
+    gates_file.write_text(
+        json.dumps(
+            {
+                "gates": [
+                    {
+                        "gate_id": "gate-active",
+                        "family": "wheel_import_drift",
+                        "reason": "Active wave closeout gate.",
+                        "created_at_utc": "2026-12-01T00:00:00Z",
+                        "expires_at_utc": "2099-01-01T00:00:00Z",
+                        "expires_after_waves": 5,
+                        "created_wave": 0,
+                        "status": "active",
+                        "evidence_count": 2,
+                        "mast_tags": ["FM-1.1"],
+                        "target_globs": ["**/*.py"],
+                        "check_kind": "wheel_import_drift",
+                        "check_config": {},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(wave="wave-test", repo_root=str(tmp_path), ops_dir=str(ops_dir), dry_run=True)
+    res = _verify_synthesized_gates_determinism(args)
+    assert res["ok"] is True
+    assert res["passed"] is True
+    assert res["gate_count"] == 1
+    assert len(res["digest"]) == 64

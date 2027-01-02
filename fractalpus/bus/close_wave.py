@@ -185,6 +185,30 @@ def _run_wave_frontier_inquisition(
         return {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}", "wave_id": wave, "gate": "wave_closeout", "dry_run": is_dry}
 
 
+def _verify_synthesized_gates_determinism(
+    args: argparse.Namespace, *, repo_root: pathlib.Path | str | None = None,
+    ops_dir: pathlib.Path | str | None = None, wave_id: str | None = None, dry_run: bool | None = None,
+) -> dict[str, Any]:
+    wave = str((wave_id if wave_id is not None else getattr(args, "wave", "")) or "").strip() or "wave-current"
+    is_dry = bool(dry_run) if dry_run is not None else bool(getattr(args, "dry_run", False))
+    try:
+        from fractalpus.rsi.friction_gate_determinism_verifier import (
+            verify_gate_outputs_determinism,
+        )
+        from fractalpus.rsi.friction_gate_synthesizer import load_gate_specs
+
+        _, ops = _resolve_repo_and_ops(args, repo_root=repo_root, ops_dir=ops_dir)
+        candidates = (ops / "rsi" / "synthesized_gates.json", ops / "synthesized_gates.json")
+        gates_path = next((p for p in candidates if p.is_file()), None)
+        if gates_path is None:
+            return {"ok": True, "skipped": True, "reason": "no_synthesized_gates", "wave_id": wave, "dry_run": is_dry}
+        gates = load_gate_specs(gates_path)
+        report = verify_gate_outputs_determinism([gates])
+        return {"ok": report.passed, "wave_id": wave, "dry_run": is_dry, "gates_path": str(gates_path), **report.to_dict()}
+    except Exception as exc:
+        return {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}", "wave_id": wave, "dry_run": is_dry}
+
+
 def cmd_close_wave(args: argparse.Namespace) -> int:
     """Execute close-wave, release active SelfCleaningLeases, and run bounded post-wave consolidation."""
     t0 = time.perf_counter()
@@ -197,7 +221,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
     with contextlib.redirect_stdout(buf):
         rc = resolve_org_bus().cmd_close_wave(args)
 
-    sleep_r = sc_r = inq_r = lease_r = None
+    sleep_r = sc_r = inq_r = gd_r = lease_r = None
     if rc == 0:
         if not bool(getattr(args, "no_retire", False)) and not bool(getattr(args, "dry_run", False)):
             try:
@@ -206,6 +230,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
             except Exception as exc:
                 lease_r = {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
         sleep_r, sc_r, inq_r = run_post_wave_consolidation(args, _force=True), _record_wave_scorecard(args), _run_wave_frontier_inquisition(args)
+        gd_r = _verify_synthesized_gates_determinism(args)
 
     raw_stdout = buf.getvalue()
     parsed = None
@@ -217,7 +242,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
     if sleep_r is not None and isinstance(parsed, dict):
         parsed["post_wave_consolidation"] = sleep_r
         parsed.update({k: sleep_r[k] for k in ("legible_scoreboard_line", "semantic_state_digest") if isinstance(sleep_r, dict) and k in sleep_r})
-        parsed.update({k: v for k, v in (("wave_scorecard", sc_r), ("frontier_inquisition", inq_r)) if v is not None})
+        parsed.update({k: v for k, v in (("wave_scorecard", sc_r), ("frontier_inquisition", inq_r), ("gate_determinism", gd_r)) if v is not None})
         if lease_r and (lease_r.get("released") or lease_r.get("ok") is False):
             parsed["lease_teardown"] = lease_r
         print(json.dumps(parsed, indent=2), flush=True)

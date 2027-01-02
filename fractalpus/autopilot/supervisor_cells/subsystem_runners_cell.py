@@ -12,6 +12,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.subsystems.doctrine_capture import run_doctrine_capture_tick
+from fractalpus.autopilot.subsystems.rsi_living import run_rsi_living_tick
 from fractalpus.autopilot.supervisor_cells import get_facade
 
 
@@ -676,10 +678,12 @@ def build_subsystem_handlers(sup: Any) -> dict[str, Callable[..., dict[str, Any]
             "constitution_evolve", ds.run_constitution_evolve_tick
         ),
         "doctrine_capture": sup._wrap_discovered_subsystem(
-            "doctrine_capture", ds.run_doctrine_capture_tick
+            "doctrine_capture",
+            getattr(ds, "run_doctrine_capture_tick", run_doctrine_capture_tick),
         ),
         "rsi_living": sup._wrap_discovered_subsystem(
-            "rsi_living", ds.run_rsi_living_tick
+            "rsi_living",
+            getattr(ds, "run_rsi_living_tick", run_rsi_living_tick),
         ),
     }
     for name, spec in sup._discovered_subsystems.items():

@@ -13,6 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fractalpus.autopilot.supervisor_cells import get_facade
+from fractalpus.autopilot.ticks.speculative_tick import run_speculative_tick
 
 
 def timeout_for_subsystem(sup: Any, name: str) -> float:
@@ -729,7 +730,8 @@ def run_tick(sup: Any, *, dry_run: bool = False, force_all: bool = True) -> dict
         tick_cells_map = {}
         tick_cells_receipt["cells"] = tick_cells_map
     if "speculative" not in tick_cells_map:
-        spec_summary = ds.run_speculative_tick(
+        spec_fn = getattr(ds, "run_speculative_tick", run_speculative_tick)
+        spec_summary = spec_fn(
             sup.repo_dir,
             {"dry_run": dry_run, "tick_count": sup._tick_count, "now_ts": now_ts},
         )

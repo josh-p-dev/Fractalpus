@@ -91,6 +91,90 @@ _WORKSPACE_ROOT_ENV = "FRACTALPUS_WORKSPACE_ROOT"
 
 
 _LAST_BOOTSTRAPPED_MODULES: tuple[str, ...] = ()
+_LAZY_PROXY_NAMES: set[str] = set()
+_CACHED_ORGAN_NAMES: tuple[str, ...] = ()
+
+
+def _clear_lazy_proxies() -> None:
+    """Remove any lazy schema-cache proxy entries from ``_TOOL_REGISTRY``."""
+    for proxy_name in list(_LAZY_PROXY_NAMES):
+        _TOOL_REGISTRY.pop(proxy_name, None)
+    _LAZY_PROXY_NAMES.clear()
+
+
+def _make_lazy_handler(tool_name: str) -> Callable[[dict[str, Any], Path], dict[str, Any]]:
+    """Return a lazy handler that triggers full discovery before invoking the real tool."""
+
+    def _lazy_handler(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+        _ensure_default_tools_registered()
+        real_spec = _TOOL_REGISTRY.get(tool_name)
+        if real_spec is None or tool_name in _LAZY_PROXY_NAMES:
+            raise MCPToolError(f"Unknown MCP tool: '{tool_name}'.")
+        return real_spec.handler(args, repo_root)
+
+    return _lazy_handler
+
+
+def _hydrate_lazy_proxies_from_cache(cached_payload: dict[str, Any]) -> list[str]:
+    """Populate lightweight lazy proxy specs from a validated cache payload.
+
+    Preserves any already-registered manual or built-in ``MCPToolSpec`` entries.
+    """
+    raw_tools = cached_payload.get("tools")
+    if isinstance(raw_tools, list):
+        for entry in raw_tools:
+            if not isinstance(entry, dict):
+                continue
+            t_name = entry.get("name")
+            if not isinstance(t_name, str) or not t_name:
+                continue
+            if t_name in _TOOL_REGISTRY:
+                continue
+            t_desc = str(entry.get("description") or "")
+            raw_schema = entry.get("input_schema")
+            t_schema = (
+                dict(raw_schema)
+                if isinstance(raw_schema, dict)
+                else {"type": "object", "properties": {}, "additionalProperties": False}
+            )
+            t_read_only = bool(entry.get("read_only", True))
+            raw_tags = entry.get("tags")
+            t_tags = (
+                tuple(str(tag) for tag in raw_tags)
+                if isinstance(raw_tags, (list, tuple))
+                else ()
+            )
+            _TOOL_REGISTRY[t_name] = MCPToolSpec(
+                name=t_name,
+                description=t_desc,
+                input_schema=t_schema,
+                handler=_make_lazy_handler(t_name),
+                read_only=t_read_only,
+                tags=t_tags,
+            )
+            _LAZY_PROXY_NAMES.add(t_name)
+
+    raw_organs = cached_payload.get("organ_names")
+    if isinstance(raw_organs, list):
+        return [o for o in raw_organs if isinstance(o, str) and o]
+    return []
+
+
+def _snapshot_tool_specs() -> list[dict[str, Any]]:
+    """Return a JSON-serializable snapshot of all registered tool specs sorted by name."""
+    snapshot: list[dict[str, Any]] = []
+    for name in sorted(_TOOL_REGISTRY):
+        spec = _TOOL_REGISTRY[name]
+        snapshot.append(
+            {
+                "name": spec.name,
+                "description": spec.description,
+                "input_schema": spec.input_schema,
+                "read_only": spec.read_only,
+                "tags": list(spec.tags),
+            }
+        )
+    return snapshot
 
 
 def _ensure_default_tools_registered() -> None:
@@ -101,6 +185,7 @@ def _ensure_default_tools_registered() -> None:
     try:
         from fractalpus.mcp_server.discovery import discover_tool_modules
 
+        _clear_lazy_proxies()
         _LAST_BOOTSTRAPPED_MODULES = tuple(discover_tool_modules())
         _DEFAULT_TOOLS_BOOTSTRAPPED = True
     except Exception as exc:  # noqa: BLE001 - fail-open bootstrap
@@ -620,6 +705,7 @@ def register_mcp_tool(
             read_only=read_only,
             tags=tags,
         )
+        _LAZY_PROXY_NAMES.discard(name)
         _TOOL_REGISTRY[name] = spec
         return fn
 
@@ -628,6 +714,7 @@ def register_mcp_tool(
 
 def unregister_mcp_tool(name: str) -> bool:
     """Remove a tool from the registry (primarily for test isolation)."""
+    _LAZY_PROXY_NAMES.discard(name)
     return _TOOL_REGISTRY.pop(name, None) is not None
 
 
@@ -757,14 +844,64 @@ def list_tools(
     repo_root: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Return registered MCP tools sorted deterministically and filtered by active `do` stage."""
-    _ensure_default_tools_registered()
-    all_tools = [_schema_with_repo_root(_TOOL_REGISTRY[k]) for k in sorted(_TOOL_REGISTRY)]
-    try:
-        from fractalpus.mcp_server.discovery import discover_gen3_organs
+    global _CACHED_ORGAN_NAMES
+    organ_names: list[str] = []
 
-        organ_names = [o["name"] for o in discover_gen3_organs()]
-    except Exception:  # noqa: BLE001 - fail-open organ schema enrichment
-        organ_names = []
+    if not _DEFAULT_TOOLS_BOOTSTRAPPED:
+        cache_hit = False
+        try:
+            from fractalpus.mcp_server.discovery import (
+                compute_discovery_fingerprint,
+                default_schema_cache_path,
+                load_schema_cache,
+                save_schema_cache,
+            )
+
+            pkg_dir = Path(__file__).resolve().parent
+            organs_dir = pkg_dir / "gen3_organs"
+            cache_path = default_schema_cache_path(repo_root)
+            fingerprint = compute_discovery_fingerprint((pkg_dir, organs_dir))
+            cached_payload = load_schema_cache(cache_path, fingerprint)
+            if cached_payload is not None:
+                organ_names = _hydrate_lazy_proxies_from_cache(cached_payload)
+                _CACHED_ORGAN_NAMES = tuple(organ_names)
+                cache_hit = True
+        except Exception:  # noqa: BLE001 - fail-open cache lookup
+            cache_hit = False
+            fingerprint = None
+            cache_path = None
+            save_schema_cache = None
+
+        if not cache_hit:
+            _ensure_default_tools_registered()
+            try:
+                from fractalpus.mcp_server.discovery import discover_gen3_organs
+
+                organ_names = [o["name"] for o in discover_gen3_organs()]
+            except Exception:  # noqa: BLE001 - fail-open organ schema enrichment
+                organ_names = []
+            _CACHED_ORGAN_NAMES = tuple(organ_names)
+            if fingerprint is not None and cache_path is not None and save_schema_cache is not None:
+                try:
+                    save_schema_cache(
+                        cache_path,
+                        fingerprint,
+                        {
+                            "tools": _snapshot_tool_specs(),
+                            "organ_names": organ_names,
+                        },
+                    )
+                except Exception:  # noqa: BLE001, S110 - fail-open cache persist
+                    pass
+    else:
+        try:
+            from fractalpus.mcp_server.discovery import discover_gen3_organs
+
+            organ_names = [o["name"] for o in discover_gen3_organs()]
+        except Exception:  # noqa: BLE001 - fail-open organ schema enrichment
+            organ_names = list(_CACHED_ORGAN_NAMES)
+
+    all_tools = [_schema_with_repo_root(_TOOL_REGISTRY[k]) for k in sorted(_TOOL_REGISTRY)]
     if organ_names:
         for tool in all_tools:
             if tool.get("name") == "fractalpus_do":

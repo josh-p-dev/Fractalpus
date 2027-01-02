@@ -1266,7 +1266,7 @@ priv fn bb1_replay_quarter(first: u64) -> bool needs { std.sys.Random } fails { 
                     allow_count += 1
                     bb1_json_decision_matches(resp, true)
                 } else if slot == 42 {
-                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_yellow\",\"conversationId\":\"cid-y\",\"level\":\"L1\",\"initialNumSteps\":920,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_yellow\",\"conversationId\":\"cid-y\",\"level\":\"L1\",\"initialNumSteps\":500,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
                     allow_count += 1
                     bb1_json_decision_matches(resp, true) && resp.contains("SHIFT_STALENESS_YELLOW")
                 } else if slot == 43 {

@@ -11,14 +11,17 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from fractalpus.routing.bandit_cells.complexity_bucket_leaf import (
+    normalize_complexity_bucket,
+)
 from fractalpus.routing.bandit_cells.ledger import (
     _is_verified_outcome_row,
     _parse_strict_outcome_bool,
     _safe_float,
 )
 from fractalpus.routing.bandit_cells.models import (
+    BANDIT_GEARS,
     BanditObservation,
-    normalize_complexity_bucket,
 )
 
 __all__ = [
@@ -111,12 +114,44 @@ def calibrate_outcome_reward(row: Mapping[str, Any]) -> tuple[float | None, bool
     return (None, False, "missing_outcome")
 
 
+_TIER_TO_DEFAULT_GEAR: dict[str, str] = {
+    "eco": "eco",
+    "cruise": "cruise",
+    "high": "high",
+    "overdrive": "overdrive",
+    "l0": "overdrive",
+    "peer_sniper": "overdrive",
+    "l1": "high",
+    "l2": "cruise",
+    "l3": "cruise",
+    "l3_subagent": "cruise",
+    "worker": "cruise",
+    "subagent": "cruise",
+}
+
+
 def _extract_gear(row: Mapping[str, Any]) -> str:
-    for key in ("gear", "model_tier", "tier"):
+    for key in ("active_gear", "selected_gear", "gear"):
         raw = str(row.get(key) or "").strip().lower()
-        if raw:
+        if raw in BANDIT_GEARS:
             return raw
-    return "worker"
+    for key in ("model_tier", "tier"):
+        raw = str(row.get(key) or "").strip().lower()
+        if raw in BANDIT_GEARS:
+            return raw
+        mapped = _TIER_TO_DEFAULT_GEAR.get(raw)
+        if mapped:
+            return mapped
+    return "cruise"
+
+
+def _extract_model(row: Mapping[str, Any], meta: Mapping[str, Any]) -> str:
+    for src in (row, meta):
+        for key in ("model", "selected_model"):
+            val = str(src.get(key) or "").strip()
+            if val:
+                return val
+    return ""
 
 
 def _extract_latency_s(row: Mapping[str, Any]) -> float:
@@ -178,9 +213,14 @@ def extract_verified_feedback_rows(ledger_path: Path | str) -> dict[str, Any]:
                 negative_rewards += 1
             raw_meta = obj.get("metadata")
             meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+            resolved_gear = _extract_gear(obj)
             normalized_rows.append(
                 {
-                    "gear": _extract_gear(obj),
+                    "gear": resolved_gear,
+                    "active_gear": resolved_gear,
+                    "model": _extract_model(obj, meta),
+                    "outcome_verified": True,
+                    "timestamp_utc": str(obj.get("timestamp_utc") or "").strip(),
                     "level": str(obj.get("level") or meta.get("level") or "L2").strip() or "L2",
                     "role": str(obj.get("role") or "builder").strip() or "builder",
                     "complexity_bucket": normalize_complexity_bucket(
@@ -236,12 +276,14 @@ def replay_routing_ledger_feedback(
     if bandit is not None and hasattr(bandit, "invalid_lines_skipped"):
         bandit.invalid_lines_skipped = int(getattr(bandit, "invalid_lines_skipped", 0)) + extracted["invalid_lines_skipped"]
 
-    arm_stats: dict[str, dict[str, float]] = {}
+    arm_stats: dict[str, dict[str, Any]] = {}
     for row in rows:
         gear = row["gear"]
-        stats = arm_stats.setdefault(gear, {"n": 0.0, "reward_sum": 0.0})
+        stats = arm_stats.setdefault(gear, {"n": 0.0, "reward_sum": 0.0, "model": ""})
         stats["n"] += 1.0
         stats["reward_sum"] += row["reward"]
+        if not stats["model"] and row.get("model"):
+            stats["model"] = str(row["model"])
 
         if bandit is not None:
             obs = BanditObservation(
@@ -317,6 +359,7 @@ def replay_routing_ledger_feedback(
             "beta": round(beta, 6),
             "posterior_mean": round(alpha / denom if denom > 0.0 else 0.5, 6),
             "empirical_mean_reward": round(empirical_mean, 6),
+            "model": str(stats.get("model") or ""),
         }
 
     return {

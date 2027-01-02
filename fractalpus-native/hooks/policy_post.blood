@@ -129,6 +129,26 @@ priv fn build_comms_push_json(info: DoneEnvelopeInfo) -> str {
     out.to_str() ?? "{\"triggered\":true}"
 }
 
+pub fn build_hook_telemetry_jsonl(
+    event_name: str,
+    tool_name: str,
+    status: str,
+    ts_epoch: u64,
+) -> str {
+    let safe_event = redact_secrets(event_name, 64)
+    let safe_tool = redact_secrets(tool_name, 128)
+    let safe_status = redact_secrets(status, 64)
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "schema_version", "1.0")
+    push_json_str_field(mut out, false, "source", "native_hook")
+    push_json_str_field(mut out, false, "event", safe_event)
+    push_json_str_field(mut out, false, "tool_name", safe_tool)
+    push_json_str_field(mut out, false, "status", safe_status)
+    out.push_str(",\"ts_epoch\":$ts_epoch}")
+    out.to_str() ?? "{}"
+}
+
 priv fn is_urgent_record(priority: str, kind: str) -> bool {
     let p = ascii_lower(priority.trim())
     if p == "urgent" || p == "high" {

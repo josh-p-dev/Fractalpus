@@ -968,6 +968,20 @@ priv fn run_session_start() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clo
     write_delivery(move pending)
 }
 
+priv fn emit_hook_telemetry(cwd: str, event_name: str, tool_name: str, status: str) needs { std.sys.Fs, std.sys.Clock } {
+    if cwd.is_empty() {
+        return
+    }
+    let ops_dir = join_path(cwd, ".ops")
+    if !fs_exists(ops_dir) {
+        return
+    }
+    let ts_epoch = std.sys.Clock.wall().ns / 1_000_000_000
+    let line = build_hook_telemetry_jsonl(event_name, tool_name, status, ts_epoch)
+    let telemetry_path = join_path(ops_dir, "telemetry.jsonl")
+    let _ok = append_line_to_file(telemetry_path, line)
+}
+
 priv fn run_stop() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let raw_opt = read_stdin_text()
     let .Some(raw) = raw_opt else {
@@ -983,6 +997,7 @@ priv fn run_stop() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.s
         }
         let event = extract_hook_event(root)
         let _summary = evaluate_stop_consolidate(root, event)
+        emit_hook_telemetry(event.cwd, "stop", event.tool_name, "allow")
         // Antigravity protojson Stop hook response only accepts
         // systemMessage, decision, and reason. Consolidation summary is
         // persisted to .ops/capability_ledger.jsonl and octopus_stop_rollup.json.
@@ -1437,6 +1452,8 @@ priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clo
             }
         }
 
+        emit_hook_telemetry(event.cwd, "post_tool_use", event.tool_name, "ok")
+
         let pending = prepare_urgent_inbox(event)
         let inbox_ctx = pending.output.clone()
         if !inbox_ctx.is_empty() {
@@ -1737,4 +1754,43 @@ pub fn format_isolation_canary_json(res: IsolationCanaryResult) -> str {
     let s_str = if res.secret_block_ok { "true" } else { "false" }
     let i_str = if res.inline_secret_block_ok { "true" } else { "false" }
     "{\"ok\":$ok_str,\"healthy\":$h_str,\"benign_allow_ok\":$b_str,\"secret_block_ok\":$s_str,\"inline_secret_block_ok\":$i_str}"
+}
+
+test "telemetry: stop and post-tool-use emit valid JSONL parity records" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.nanos(42_000_000_000u64))
+        std.sys.Fs.make_dir_all("/tel/.ops")?
+        std.sys.write_text("/tel/.ops/fractalpus.json", "{}")?
+        let tpath = "/tel/.ops/telemetry.jsonl"
+
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/tel\",\"hook_event_name\":\"Stop\",\"tool_name\":\"run_command\"}")
+            assert run_stop() == 0
+        }
+        let after_stop = std.sys.Fs.read_text(tpath)?
+        assert !after_stop.trim().is_empty()
+        let stop_obj = parse_json_object_secure(after_stop.trim())?
+        assert map_get_str(stop_obj, "event") == "stop"
+        assert map_get_str(stop_obj, "source") == "native_hook"
+        assert map_get_str(stop_obj, "status") == "allow"
+        assert map_get_u64(stop_obj, "ts_epoch") == 42u64
+
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/tel\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"read_file\"}")
+            assert run_post_tool_use() == 0
+        }
+        let after_post = std.sys.Fs.read_text(tpath)?
+        let lines: Vec<str> = []
+        for l in after_post.lines() {
+            let t = l.trim()
+            if !t.is_empty() { lines.push(move t) }
+        }
+        assert lines.len() == 2u64
+        let post_obj = parse_json_object_secure(lines[1])?
+        assert map_get_str(post_obj, "event") == "post_tool_use"
+        assert map_get_str(post_obj, "tool_name") == "read_file"
+        assert map_get_str(post_obj, "status") == "ok"
+        assert map_get_u64(post_obj, "ts_epoch") == 42u64
+    }
 }

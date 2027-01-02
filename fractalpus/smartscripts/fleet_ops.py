@@ -78,6 +78,9 @@ from fractalpus.smartscripts.fleet_dispatch_cell import (
 from fractalpus.smartscripts.fleet_dispatch_cell import (
     audit_fleet_pack_reachability as _cell_audit_fleet_pack_reachability,
 )
+
+# Back-compat lazy-init sentinel (catalog itself lives in fleet_dispatch_cell).
+_CATALOG: dict[str, FleetScriptSpec] | None = None
 from fractalpus.smartscripts.fleet_dispatch_cell import (
     build_fleet_repair_callback as _cell_build_fleet_repair_callback,
 )

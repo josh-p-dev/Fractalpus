@@ -359,7 +359,7 @@ priv fn route_args(args: [str]) -> RouteResult needs {} {
             } else {
                 RouteResult {
                     exit_code: 0,
-                    stdout: "fractalpus-native 0.1.0 (blood 0.0.23)\n",
+                    stdout: version_human(),
                     stderr: "",
                 }
             }
@@ -440,6 +440,14 @@ priv fn route_args(args: [str]) -> RouteResult needs {} {
         }
         "hygiene-scan" | "hygiene_scan_s0" => {
             let body = hygiene_scan_s0.health_json()
+            RouteResult {
+                exit_code: 0,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
+        "cards-index" | "retire-index" | "cards_index_s0" => {
+            let body = cards_index_s0.health_json()
             RouteResult {
                 exit_code: 0,
                 stdout: "$body\n",

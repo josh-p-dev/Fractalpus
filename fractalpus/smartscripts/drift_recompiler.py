@@ -133,6 +133,28 @@ def _load_drift_cooldown(skill_dir: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _compute_source_mtime_ns(skill_dir: Path) -> int:
+    """Return the latest mtime_ns among manifest/script files inside ``skill_dir``."""
+    latest = 0
+    if not skill_dir.is_dir():
+        return latest
+    try:
+        for child in skill_dir.iterdir():
+            if child.is_file() and (
+                child.name in {"active.json", "manifest.json"}
+                or _VERSION_MANIFEST_RE.match(child.name)
+                or child.suffix == ".py"
+            ):
+                try:
+                    mtime_ns = child.stat().st_mtime_ns
+                except OSError:
+                    continue
+                latest = max(latest, mtime_ns)
+    except OSError:
+        return latest
+    return latest
+
+
 def _save_drift_cooldown(
     skill_dir: Path,
     *,
@@ -144,7 +166,7 @@ def _save_drift_cooldown(
     stderr_tail: str = "",
     drift_kinds: Sequence[str] = (),
     max_cooldown_s: float = 86400.0,
-    circuit_breaker_threshold: int = 3,
+    circuit_breaker_threshold: int = 1,
 ) -> None:
     if cooldown_s <= 0.0 or not skill_dir.is_dir():
         return
@@ -172,6 +194,7 @@ def _save_drift_cooldown(
     )
     payload = {
         "content_hash": content_hash,
+        "source_mtime_ns": _compute_source_mtime_ns(skill_dir),
         "last_attempt_ts": now_ts,
         "cooldown_until_ts": now_ts + effective_cooldown_s,
         "effective_cooldown_s": effective_cooldown_s,
@@ -338,6 +361,7 @@ class RecompileOutcome:
     error: str = ""
     receipt_path: str | None = None
     backup_dir: str | None = None
+    skipped_quarantined: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -353,6 +377,7 @@ class RecompileOutcome:
             "error": self.error,
             "receipt_path": self.receipt_path,
             "backup_dir": self.backup_dir,
+            "skipped_quarantined": bool(self.skipped_quarantined),
         }
 
 
@@ -1270,6 +1295,7 @@ def _write_drift_recompile_receipt(
         "dry_run": bool(outcome.dry_run),
         "provenance": outcome.provenance,
         "error": outcome.error,
+        "skipped_quarantined": bool(outcome.skipped_quarantined),
     }
     atomic_append_jsonl(receipt_path, payload)
     return receipt_path
@@ -1376,7 +1402,7 @@ def recompile_drifted_pack(
     timeout_s: float = 30.0,
     cooldown_s: float = 300.0,
     max_cooldown_s: float = 86400.0,
-    circuit_breaker_threshold: int = 3,
+    circuit_breaker_threshold: int = 1,
     now_ts: float | None = None,
 ) -> RecompileOutcome:
     """Recompile, shadow-verify, and atomically promote a drifted SmartScript pack."""
@@ -1417,6 +1443,58 @@ def recompile_drifted_pack(
         raise ValueError(
             f"skill_id {skill_id!r} escapes store_dir or is a symlink"
         )
+    # Fast-path quarantine check before invoking drift detection when caller
+    # did not supply a pre-computed drift_report.
+    if not dry_run and drift_report is None:
+        cd_fast = _load_drift_cooldown(skill_dir)
+        persisted_kinds_fast = cd_fast.get("drift_kinds")
+        if bool(cd_fast.get("circuit_open")) and isinstance(persisted_kinds_fast, list):
+            fast_hash = _compute_pack_content_hash(skill_dir, persisted_kinds_fast)
+            if fast_hash == str(cd_fast.get("content_hash") or ""):
+                attempt_count = cd_fast.get("attempt_count")
+                circuit_reason = str(cd_fast.get("circuit_reason") or DRIFT_MISSING_TARGET_SYMBOL)
+                last_error = _tail_text(cd_fast.get("last_error"), limit=500)
+                mismatches = ["circuit_breaker_open"]
+                if circuit_reason:
+                    mismatches.append(circuit_reason)
+                details = {
+                    "circuit_open": True,
+                    "skipped_quarantined": True,
+                    "attempt_count": attempt_count,
+                    "drift_kinds": list(persisted_kinds_fast),
+                    "circuit_reason": circuit_reason,
+                    "last_error": last_error,
+                    "content_hash": fast_hash,
+                    "stdout_tail": _tail_text(cd_fast.get("stdout_tail")),
+                    "stderr_tail": _tail_text(cd_fast.get("stderr_tail")),
+                }
+                outcome = RecompileOutcome(
+                    skill_id=skill_id,
+                    drift_kinds=list(persisted_kinds_fast),
+                    candidate_sha256="",
+                    candidate_version=None,
+                    shadow_parity=ShadowParityResult(
+                        passed=False,
+                        mismatches=mismatches,
+                        expected_exit_code=expected_exit_code,
+                        details=details,
+                    ),
+                    promoted=False,
+                    rolled_back=False,
+                    dry_run=False,
+                    provenance=provenance,
+                    error=(
+                        f"circuit_breaker_open: skipping recompile for "
+                        f"content_hash={fast_hash[:12]} after attempt_count={attempt_count} "
+                        f"drift_kinds={persisted_kinds_fast} ({circuit_reason}); last_error={last_error}"
+                    ),
+                    skipped_quarantined=True,
+                )
+                receipt_file = _write_drift_recompile_receipt(resolved_store, outcome)
+                return RecompileOutcome(
+                    **{**outcome.__dict__, "receipt_path": str(receipt_file)}
+                )
+
     report = drift_report or detect_pack_drift(
         skill_dir,
         repo_root=repo_root,
@@ -1442,6 +1520,7 @@ def recompile_drifted_pack(
                 mismatches.append(circuit_reason)
             details = {
                 "circuit_open": True,
+                "skipped_quarantined": True,
                 "attempt_count": attempt_count,
                 "drift_kinds": persisted_kinds,
                 "circuit_reason": circuit_reason,
@@ -1470,6 +1549,7 @@ def recompile_drifted_pack(
                     f"content_hash={content_hash[:12]} after attempt_count={attempt_count} "
                     f"drift_kinds={persisted_kinds} ({circuit_reason}); last_error={last_error}"
                 ),
+                skipped_quarantined=True,
             )
             receipt_file = _write_drift_recompile_receipt(resolved_store, outcome)
             return RecompileOutcome(

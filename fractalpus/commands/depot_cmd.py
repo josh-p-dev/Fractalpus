@@ -457,7 +457,7 @@ def _format_human_run(result: dict[str, Any]) -> list[str]:
 
 def _format_human_verify(result: dict[str, Any]) -> list[str]:
     lines: list[str] = []
-    for key in ("target", "ok", "valid", "verified", "status", "summary"):
+    for key in ("target", "ok", "valid", "verified", "signature_verified", "verdict", "status", "summary"):
         if key in result and result[key] is not None and result[key] != "":
             lines.append(f"{key}: {result[key]}")
     for key in ("errors", "warnings", "details"):
@@ -691,8 +691,19 @@ def cmd_depot(args: argparse.Namespace) -> int:
             err = {"ok": False, "error_type": "ValueError", "message": "Missing target (positional or --target)."}
             print(json.dumps(err, indent=2, sort_keys=True) if as_json else err["message"])
             return 1
-        result = verify_depot_pack(target)
-        rc = 0 if result.get("ok", True) else 1
+        allow_unsigned = bool(getattr(args, "allow_unsigned", False))
+        public_key = getattr(args, "public_key", None)
+        result = verify_depot_pack(
+            target,
+            allow_unsigned=allow_unsigned,
+            public_key=public_key,
+        )
+        if not result.get("ok") or (
+            not allow_unsigned and not (result.get("verified") and result.get("signature_verified"))
+        ):
+            rc = 1
+        else:
+            rc = 0
     else:
         result = probe_depot_capabilities()
         action = "status"
@@ -764,6 +775,19 @@ def register_parser(
     )
     p_verify.add_argument("target_pos", metavar="target", nargs="?", default=None, help="Pack ID or manifest path.")
     p_verify.add_argument("--target", default=None, help="Pack ID or manifest path (alternative to positional).")
+    p_verify.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        default=False,
+        help="Allow static preview of genuinely unsigned packs (never sets verified or signature_verified).",
+    )
+    p_verify.add_argument(
+        "--public-key",
+        "--pubkey",
+        dest="public_key",
+        default=None,
+        help="Public key (file path, base64, or hex) for FIPS 205 SLH-DSA verification.",
+    )
     p_verify.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
     p_verify.set_defaults(func=cmd_depot, depot_command="verify")
 

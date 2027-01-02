@@ -208,14 +208,13 @@ def _compute_savings(
             "pricing_basis": SAVINGS_PRICING_BASIS,
         }
 
-    # Runtime already subtracted tokens_used. Its estimate is floored at 1
-    # even when the true net baseline is zero.
+    # Preserve positive (>= 1) token estimates when explicit net savings are absent.
     net = rec.get("tokens_saved")
     if net is None:
         net = rec.get("baseline_tokens_saved")
     if net is None:
         estimate = _safe_int(rec.get("tokens_saved_est"))
-        net = estimate if estimate > 1 else 0
+        net = estimate if estimate >= 1 else 0
     tokens_saved = max(0, _safe_int(net))
 
     baseline_ms = _safe_float(rec.get("baseline_latency_ms"), 0.0)

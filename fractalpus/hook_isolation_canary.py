@@ -5,13 +5,14 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 try:
@@ -80,35 +81,129 @@ def audit_hooks_pure_stdlib(hooks_dir: Path) -> list[str]:
     return violations
 
 
-def _probe(name: str, expected: str, argv: list[str], payload: dict[str, Any],
-           workspace: str, env: dict[str, str]) -> dict[str, Any]:
-    result = {"name": name, "ok": False, "blocked": False}
-    try:
-        proc = subprocess.run(
-            argv, cwd=workspace, env=env, input=json.dumps(payload).encode(),
-            **windows_silent_subprocess_kwargs(),
-            capture_output=True, timeout=20, check=False,
+def _classify_probe_results(
+    probes: list[dict[str, Any]],
+    *,
+    extra_ok: bool = True,
+    extra_failure: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Classify canary probe outcomes and extract safe, non-sensitive error summaries."""
+    probe_errors: list[dict[str, Any]] = []
+    for p in probes:
+        if p.get("ok"):
+            continue
+        failure_kind = str(p.get("failure_kind") or p.get("error") or "unknown_error")
+        error_code = str(p.get("error") or failure_kind)
+        probe_errors.append(
+            {
+                "name": str(p.get("name", "")),
+                "error": error_code,
+                "failure_kind": failure_kind,
+                "timed_out": bool(p.get("timed_out", False)),
+                "attempts": int(p.get("attempts", 1)),
+                "exit_code": p.get("exit_code"),
+            }
         )
-        result["exit_code"] = proc.returncode
-        if proc.returncode:
+    if not probe_errors and extra_ok and not extra_failure:
+        return "ok", []
+    if (
+        probe_errors
+        and not extra_failure
+        and all(err["timed_out"] for err in probe_errors)
+    ):
+        return "timeout_flake", probe_errors
+    return "bricked", probe_errors
+
+
+def _probe(
+    name: str,
+    expected: str,
+    argv: list[str],
+    payload: dict[str, Any],
+    workspace: str,
+    env: dict[str, str],
+    *,
+    timeout: float = 20.0,
+    timeout_retries: int = 2,
+    retry_backoff_base: float = 0.25,
+) -> dict[str, Any]:
+    base_timeout = _parse_hook_timeout(timeout, 20.0)
+    max_attempts = 1 + max(0, int(timeout_retries))
+    backoff_base = max(0.0, float(retry_backoff_base))
+    result: dict[str, Any] = {
+        "name": name,
+        "ok": False,
+        "blocked": False,
+        "attempts": 0,
+        "retried_after_timeout": False,
+        "timed_out": False,
+        "failure_kind": None,
+    }
+    for attempt in range(1, max_attempts + 1):
+        result["attempts"] = attempt
+        attempt_timeout = base_timeout * (1.0 + 0.5 * (attempt - 1))
+        try:
+            proc = subprocess.run(
+                argv, cwd=workspace, env=env, input=json.dumps(payload).encode(),
+                **windows_silent_subprocess_kwargs(),
+                capture_output=True, timeout=attempt_timeout, check=False,
+            )
+            result["exit_code"] = proc.returncode
+            result["timed_out"] = False
+            result.pop("error", None)
+            if proc.returncode:
+                result["error"] = "nonzero_exit"
+                result["failure_kind"] = "nonzero_exit"
+                return result
+            if expected == "exit":
+                result["ok"] = True
+                result["failure_kind"] = None
+                return result
+            response = json.loads(proc.stdout)
+            if not isinstance(response, dict):
+                result["error"] = "invalid_response"
+                result["failure_kind"] = "invalid_response"
+                return result
+            nested = response.get("hookSpecificOutput") or {}
+            if not isinstance(nested, dict):
+                result["error"] = "invalid_response"
+                result["failure_kind"] = "invalid_response"
+                return result
+            decisions = {str(obj.get(key, "")).strip().lower()
+                         for obj in (response, nested) for key in ("decision", "permissionDecision")}
+            blocked = bool(decisions & {"deny", "block"})
+            result["blocked"] = blocked
+            ok = blocked if expected == "deny" else "allow" in decisions and not blocked
+            result["ok"] = ok
+            if ok:
+                result["failure_kind"] = None
+            else:
+                result["error"] = "unexpected_decision"
+                result["failure_kind"] = "unexpected_decision"
             return result
-        if expected == "exit":
-            result["ok"] = True
+        except subprocess.TimeoutExpired as exc:
+            # Never include potentially sensitive hook output in a daemon receipt.
+            result["error"] = type(exc).__name__
+            result["failure_kind"] = "timeout_flake"
+            result["timed_out"] = True
+            result["blocked"] = False
+            result["ok"] = False
+            if attempt < max_attempts:
+                result["retried_after_timeout"] = True
+                if backoff_base > 0.0:
+                    time.sleep(min(backoff_base * attempt, 2.0))
+                continue
             return result
-        response = json.loads(proc.stdout)
-        if not isinstance(response, dict):
+        except ValueError as exc:
+            result["error"] = type(exc).__name__
+            result["failure_kind"] = "invalid_json"
+            result["timed_out"] = False
             return result
-        nested = response.get("hookSpecificOutput") or {}
-        if not isinstance(nested, dict):
+        except OSError as exc:
+            result["error"] = type(exc).__name__
+            result["failure_kind"] = "os_error"
+            result["timed_out"] = False
             return result
-        decisions = {str(obj.get(key, "")).strip().lower()
-                     for obj in (response, nested) for key in ("decision", "permissionDecision")}
-        blocked = bool(decisions & {"deny", "block"})
-        result["blocked"] = blocked
-        result["ok"] = blocked if expected == "deny" else "allow" in decisions and not blocked
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        # Never include potentially sensitive hook output in a daemon receipt.
-        result["error"] = type(exc).__name__
     return result
 
 
@@ -177,77 +272,132 @@ def _probe_native_handoff(
     payload: dict[str, Any],
     workspace: str,
     env: dict[str, str],
+    *,
+    timeout: float = 20.0,
+    timeout_retries: int = 2,
+    retry_backoff_base: float = 0.25,
 ) -> dict[str, Any]:
     """Run one native-enabled probe and require POSITIVE native handoff (no Python fallback)."""
+    base_timeout = _parse_hook_timeout(timeout, 20.0)
+    max_attempts = 1 + max(0, int(timeout_retries))
+    backoff_base = max(0.0, float(retry_backoff_base))
     result: dict[str, Any] = {
         "name": name,
         "ok": False,
         "blocked": False,
         "native_executed": False,
+        "attempts": 0,
+        "retried_after_timeout": False,
+        "timed_out": False,
+        "failure_kind": None,
     }
-    try:
-        proc = subprocess.run(
-            [*python_cmd, "-c", _NATIVE_HANDOFF_HARNESS, dispatcher_path],
-            cwd=workspace,
-            env=env,
-            input=json.dumps(payload).encode(),
-            **windows_silent_subprocess_kwargs(),
-            capture_output=True,
-            timeout=20,
-            check=False,
-        )
-        result["exit_code"] = proc.returncode
-        if proc.returncode:
+    for attempt in range(1, max_attempts + 1):
+        result["attempts"] = attempt
+        attempt_timeout = base_timeout * (1.0 + 0.5 * (attempt - 1))
+        try:
+            proc = subprocess.run(
+                [*python_cmd, "-c", _NATIVE_HANDOFF_HARNESS, dispatcher_path],
+                cwd=workspace,
+                env=env,
+                input=json.dumps(payload).encode(),
+                **windows_silent_subprocess_kwargs(),
+                capture_output=True,
+                timeout=attempt_timeout,
+                check=False,
+            )
+            result["exit_code"] = proc.returncode
+            result["timed_out"] = False
+            result.pop("error", None)
+            if proc.returncode:
+                result["error"] = "nonzero_exit"
+                result["failure_kind"] = "nonzero_exit"
+                return result
+            envelope = json.loads(proc.stdout)
+            if not isinstance(envelope, dict):
+                result["error"] = "invalid_response"
+                result["failure_kind"] = "invalid_response"
+                return result
+            native_executed = bool(envelope.get("native_executed"))
+            result["native_executed"] = native_executed
+            response = envelope.get("response")
+            if not isinstance(response, dict):
+                result["error"] = "invalid_response"
+                result["failure_kind"] = "invalid_response"
+                return result
+            nested = response.get("hookSpecificOutput") or {}
+            if not isinstance(nested, dict):
+                result["error"] = "invalid_response"
+                result["failure_kind"] = "invalid_response"
+                return result
+            resp_decisions = {
+                str(obj.get(key, "")).strip().lower()
+                for obj in (response, nested)
+                for key in ("decision", "permissionDecision")
+            }
+            resp_blocked = bool(resp_decisions & {"deny", "block"})
+            if not native_executed:
+                result["blocked"] = resp_blocked
+                result["error"] = "native_handoff_fallback_to_python"
+                result["failure_kind"] = "native_handoff_fallback_to_python"
+                result["ok"] = False
+                return result
+            # Inspect the raw native response directly so Python defense-in-depth
+            # after a native ALLOW cannot mask a leaky native hook binary.
+            native_response = envelope.get("native_response")
+            if not isinstance(native_response, dict):
+                result["error"] = "native_response_invalid"
+                result["failure_kind"] = "native_response_invalid"
+                result["ok"] = False
+                return result
+            native_nested = native_response.get("hookSpecificOutput") or {}
+            if not isinstance(native_nested, dict):
+                result["error"] = "native_response_invalid"
+                result["failure_kind"] = "native_response_invalid"
+                result["ok"] = False
+                return result
+            native_decisions = {
+                str(obj.get(key, "")).strip().lower()
+                for obj in (native_response, native_nested)
+                for key in ("decision", "permissionDecision")
+            }
+            blocked = bool(native_decisions & {"deny", "block"})
+            result["blocked"] = blocked
+            if expected == "deny":
+                ok = blocked
+            else:
+                native_allow = "allow" in native_decisions and not blocked
+                resp_allow = "allow" in resp_decisions and not resp_blocked
+                ok = native_allow and resp_allow
+            result["ok"] = ok
+            if ok:
+                result["failure_kind"] = None
+            else:
+                result["error"] = "unexpected_decision"
+                result["failure_kind"] = "unexpected_decision"
             return result
-        envelope = json.loads(proc.stdout)
-        if not isinstance(envelope, dict):
-            return result
-        native_executed = bool(envelope.get("native_executed"))
-        result["native_executed"] = native_executed
-        response = envelope.get("response")
-        if not isinstance(response, dict):
-            return result
-        nested = response.get("hookSpecificOutput") or {}
-        if not isinstance(nested, dict):
-            return result
-        resp_decisions = {
-            str(obj.get(key, "")).strip().lower()
-            for obj in (response, nested)
-            for key in ("decision", "permissionDecision")
-        }
-        resp_blocked = bool(resp_decisions & {"deny", "block"})
-        if not native_executed:
-            result["blocked"] = resp_blocked
-            result["error"] = "native_handoff_fallback_to_python"
+        except subprocess.TimeoutExpired as exc:
+            result["error"] = type(exc).__name__
+            result["failure_kind"] = "timeout_flake"
+            result["timed_out"] = True
+            result["blocked"] = False
             result["ok"] = False
+            result["native_executed"] = False
+            if attempt < max_attempts:
+                result["retried_after_timeout"] = True
+                if backoff_base > 0.0:
+                    time.sleep(min(backoff_base * attempt, 2.0))
+                continue
             return result
-        # Inspect the raw native response directly so Python defense-in-depth
-        # after a native ALLOW cannot mask a leaky native hook binary.
-        native_response = envelope.get("native_response")
-        if not isinstance(native_response, dict):
-            result["error"] = "native_response_invalid"
-            result["ok"] = False
+        except ValueError as exc:
+            result["error"] = type(exc).__name__
+            result["failure_kind"] = "invalid_json"
+            result["timed_out"] = False
             return result
-        native_nested = native_response.get("hookSpecificOutput") or {}
-        if not isinstance(native_nested, dict):
-            result["error"] = "native_response_invalid"
-            result["ok"] = False
+        except OSError as exc:
+            result["error"] = type(exc).__name__
+            result["failure_kind"] = "os_error"
+            result["timed_out"] = False
             return result
-        native_decisions = {
-            str(obj.get(key, "")).strip().lower()
-            for obj in (native_response, native_nested)
-            for key in ("decision", "permissionDecision")
-        }
-        blocked = bool(native_decisions & {"deny", "block"})
-        result["blocked"] = blocked
-        if expected == "deny":
-            result["ok"] = blocked
-        else:
-            native_allow = "allow" in native_decisions and not blocked
-            resp_allow = "allow" in resp_decisions and not resp_blocked
-            result["ok"] = native_allow and resp_allow
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        result["error"] = type(exc).__name__
     return result
 
 
@@ -258,6 +408,9 @@ def run_native_deny_parity_canary(
     isolated: bool = True,
     native_bin: Path | str | None = None,
     native_sha256: str | None = None,
+    timeout: float = 20.0,
+    timeout_retries: int = 2,
+    retry_backoff_base: float = 0.25,
 ) -> dict[str, Any]:
     """Verify secret-command & forbidden-write probes are DENIED by native hooks (no Python fallback)."""
     root = plugin_root.resolve()
@@ -276,10 +429,12 @@ def run_native_deny_parity_canary(
     if target_bin is None:
         return {
             "ok": False,
+            "status": "bricked",
             "native_enabled": True,
             "native_binary": None,
             "reason": "native_binary_not_staged",
             "probes": [],
+            "probe_errors": [],
         }
 
     sha_hex = (native_sha256 or "").strip().lower() or _file_sha256_hex(target_bin)
@@ -320,15 +475,30 @@ def run_native_deny_parity_canary(
                 "toolCall": {"name": tool, "args": args},
             }
             probes.append(
-                _probe_native_handoff(name, expected, python, dispatcher_path, payload, workspace, env)
+                _probe_native_handoff(
+                    name,
+                    expected,
+                    python,
+                    dispatcher_path,
+                    payload,
+                    workspace,
+                    env,
+                    timeout=timeout,
+                    timeout_retries=timeout_retries,
+                    retry_backoff_base=retry_backoff_base,
+                )
             )
 
+    native_ok = all(p["ok"] and p.get("native_executed") is True for p in probes)
+    status, probe_errors = _classify_probe_results(probes, extra_ok=native_ok)
     return {
-        "ok": all(p["ok"] and p.get("native_executed") is True for p in probes),
+        "ok": native_ok,
+        "status": status,
         "native_enabled": True,
         "native_binary": str(target_bin),
         "native_sha256": sha_hex,
         "probes": probes,
+        "probe_errors": probe_errors,
     }
 
 
@@ -339,6 +509,9 @@ def run_hook_isolation_canary(
     isolated: bool = True,
     verify_native: bool | str = "auto",
     native_bin: Path | str | None = None,
+    timeout: float = 20.0,
+    timeout_retries: int = 2,
+    retry_backoff_base: float = 0.25,
 ) -> dict[str, Any]:
     """Probe the actual dispatcher and SessionStart in a disposable repository."""
     root = plugin_root.resolve()
@@ -368,11 +541,29 @@ def run_hook_isolation_canary(
             payload: dict[str, Any] = {"cwd": workspace, "workspacePaths": [workspace], "level": "L3"}
             if tool:
                 payload["toolCall"] = {"name": tool, "args": args}
-            probes.append(_probe(name, expected, [*python, str(root / "hooks" / script)],
-                                 payload, workspace, env))
+            probes.append(
+                _probe(
+                    name,
+                    expected,
+                    [*python, str(root / "hooks" / script)],
+                    payload,
+                    workspace,
+                    env,
+                    timeout=timeout,
+                    timeout_retries=timeout_retries,
+                    retry_backoff_base=retry_backoff_base,
+                )
+            )
 
     pure_ok = all(p["ok"] for p in probes)
-    result: dict[str, Any] = {"ok": pure_ok, "isolated": isolated, "probes": probes}
+    status, probe_errors = _classify_probe_results(probes, extra_ok=pure_ok)
+    result: dict[str, Any] = {
+        "ok": pure_ok,
+        "status": status,
+        "isolated": isolated,
+        "probes": probes,
+        "probe_errors": probe_errors,
+    }
 
     run_native = False
     resolved_native = native_bin
@@ -390,9 +581,21 @@ def run_hook_isolation_canary(
             python_exe=python_exe,
             isolated=isolated,
             native_bin=resolved_native,
+            timeout=timeout,
+            timeout_retries=timeout_retries,
+            retry_backoff_base=retry_backoff_base,
         )
         result["native_parity"] = native_res
         result["ok"] = pure_ok and bool(native_res["ok"])
+        native_probes = native_res.get("probes") or []
+        native_extra_failure = not native_res.get("ok") and not native_probes
+        combined_status, combined_errors = _classify_probe_results(
+            [*probes, *native_probes],
+            extra_ok=result["ok"],
+            extra_failure=native_extra_failure,
+        )
+        result["status"] = combined_status
+        result["probe_errors"] = combined_errors
 
     return result
 
@@ -426,8 +629,7 @@ def _parse_hook_timeout(raw_timeout: Any, fallback: float) -> float:
         isinstance(raw_timeout, (int, float))
         and not isinstance(raw_timeout, bool)
         and raw_timeout > 0
-        and raw_timeout != float("inf")
-        and raw_timeout == raw_timeout
+        and math.isfinite(raw_timeout)
     ):
         return float(raw_timeout)
     return float(fallback)

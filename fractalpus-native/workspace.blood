@@ -119,6 +119,7 @@ Workspace {
     "quorum_fence_s0",
     "slot_cutover_s0",
     "hygiene_scan_s0",
+    "cards_index_s0",
   ],
   toolchain: "0.0.23",
 }

@@ -6,10 +6,6 @@ import argparse
 import json
 
 from fractalpus.commands import CommandSpec
-from fractalpus.onboarding.quickstart_v2 import (
-    format_quickstart_summary,
-    run_quickstart,
-)
 
 
 def register_parser(
@@ -52,6 +48,11 @@ def register_parser(
 
 def cmd_quickstart(args: argparse.Namespace) -> int:
     """Dispatch ``fractalpus quickstart``."""
+    from fractalpus.onboarding.quickstart_v2 import (
+        format_quickstart_summary,
+        run_quickstart,
+    )
+
     result = run_quickstart(
         repo=args.repo,
         non_interactive=bool(args.non_interactive),

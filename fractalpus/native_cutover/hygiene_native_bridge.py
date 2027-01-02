@@ -55,6 +55,28 @@ _UNKNOWN_SUBCOMMAND_MARKERS: tuple[str, ...] = (
     "no such subcommand",
 )
 
+# Conservative batch budget below Windows CreateProcessW (32,767 chars) command-line limit.
+_NATIVE_ARG_BUDGET_CHARS = 24_000
+
+
+def _batch_file_args(paths: list[Path], base_cmd_len: int) -> list[list[str]]:
+    """Split file paths into OS-safe command-line batches for native scan invocation."""
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_len = base_cmd_len
+    for path in paths:
+        arg = str(path)
+        added_len = len(arg) + 3  # account for space + optional quoting
+        if current and current_len + added_len > _NATIVE_ARG_BUDGET_CHARS:
+            batches.append(current)
+            current = []
+            current_len = base_cmd_len
+        current.append(arg)
+        current_len += added_len
+    if current:
+        batches.append(current)
+    return batches
+
 
 def _build_hygiene_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
     """Build Bucket-A hygiene regexes dynamically to avoid self-matching literals."""
@@ -309,46 +331,63 @@ def run_native_hygiene_scan(
         if not verification.verified:
             fallback_reason = str(verification.reason or "sha256_verification_failed")
         else:
-            cmd = [
-                str(located),
-                "hygiene-scan",
-                "--path",
-                str(target),
-                "--json",
-            ]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                fallback_reason = "native_timeout"
-            except OSError as exc:
-                fallback_reason = f"native_exec_error:{type(exc).__name__}"
-            else:
-                if proc.returncode != 0:
-                    if _is_subcommand_unsupported(proc.stderr or "", proc.stdout or ""):
-                        fallback_reason = "native_subcommand_unsupported"
-                    else:
-                        fallback_reason = f"native_exit_{proc.returncode}"
-                else:
+            scan_files = _iter_scan_files(target)
+            if not scan_files:
+                return {
+                    "ok": True,
+                    "used_native": True,
+                    "latency_ms": _elapsed_ms(),
+                    "binary_sha256": binary_sha256,
+                    "fallback_reason": None,
+                    "scanned_count": 0,
+                    "findings": [],
+                }
+            base_cmd = [str(located), "hygiene-scan", "scan", "--json"]
+            base_len = sum(len(part) + 3 for part in base_cmd)
+            batches = _batch_file_args(scan_files, base_len)
+            total_scanned = 0
+            all_findings: list[dict[str, Any]] = []
+            for batch in batches:
+                cmd = [*base_cmd, *batch]
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_seconds,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    fallback_reason = "native_timeout"
+                    break
+                except OSError as exc:
+                    fallback_reason = f"native_exec_error:{type(exc).__name__}"
+                    break
+                if proc.returncode in (0, 1):
                     parsed = _parse_native_payload(proc.stdout or "")
-                    if parsed is None:
+                    if parsed is not None:
+                        batch_scanned, batch_findings = parsed
+                        total_scanned += batch_scanned
+                        all_findings.extend(batch_findings)
+                        continue
+                    if proc.returncode == 0:
                         fallback_reason = "native_invalid_json"
-                    else:
-                        scanned_count, findings = parsed
-                        return {
-                            "ok": len(findings) == 0,
-                            "used_native": True,
-                            "latency_ms": _elapsed_ms(),
-                            "binary_sha256": binary_sha256,
-                            "fallback_reason": None,
-                            "scanned_count": scanned_count,
-                            "findings": findings,
-                        }
+                        break
+                if _is_subcommand_unsupported(proc.stderr or "", proc.stdout or ""):
+                    fallback_reason = "native_subcommand_unsupported"
+                else:
+                    fallback_reason = f"native_exit_{proc.returncode}"
+                break
+            else:
+                return {
+                    "ok": len(all_findings) == 0,
+                    "used_native": True,
+                    "latency_ms": _elapsed_ms(),
+                    "binary_sha256": binary_sha256,
+                    "fallback_reason": None,
+                    "scanned_count": total_scanned,
+                    "findings": all_findings,
+                }
 
     scanned_count, findings = scan_public_hygiene_python(target)
     return {

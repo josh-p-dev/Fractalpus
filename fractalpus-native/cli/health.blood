@@ -5,6 +5,8 @@ priv struct VersionReceipt {
     pub ok: bool,
     pub binary: str,
     pub version: str,
+    pub git_sha: str,
+    pub verb_digest: str,
     pub blood_toolchain: str,
     pub crates: u64,
     pub unified: bool,
@@ -129,22 +131,39 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "quorum_fence_s0",
         "slot_cutover_s0",
         "hygiene_scan_s0",
+        "cards_index_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",
     ]
 }
 
-priv fn version_json() -> str needs {} {
-    let receipt = VersionReceipt {
+priv fn version_receipt() -> VersionReceipt needs {} {
+    VersionReceipt {
         ok: true,
         binary: "fractalpus-native",
         version: "0.1.0",
+        git_sha: git_sha(),
+        verb_digest: verb_digest(),
         blood_toolchain: "0.0.23",
         crates: canonical_crates().len(),
         unified: true,
     }
-    std.json.encode(receipt)
+}
+
+priv fn version_human() -> str needs {} {
+    let r = version_receipt()
+    let bin = r.binary
+    let ver = r.version
+    let tc = r.blood_toolchain
+    let sha = r.git_sha
+    let digest = r.verb_digest
+    let n = r.crates
+    "$bin $ver+$sha (blood $tc, verbs=$digest, crates=$n)\n"
+}
+
+priv fn version_json() -> str needs {} {
+    std.json.encode(version_receipt())
 }
 
 pub fn smoke_backpressure_s0() -> bool needs {} {
@@ -174,9 +193,13 @@ pub fn smoke_hygiene_scan_s0() -> bool needs {} {
     hygiene_scan_s0.smoke_check()
 }
 
+pub fn smoke_cards_index_s0() -> bool needs {} {
+    cards_index_s0.smoke_check()
+}
+
 priv fn health_json() -> str needs {} {
     let receipt = HealthReceipt {
-        ok: smoke_backpressure_s0() && smoke_quorum_fence_s0() && smoke_slot_cutover_s0() && smoke_hygiene_scan_s0(),
+        ok: smoke_backpressure_s0() && smoke_quorum_fence_s0() && smoke_slot_cutover_s0() && smoke_hygiene_scan_s0() && smoke_cards_index_s0(),
         binary: "fractalpus-native",
         version: "0.1.0",
         blood_toolchain: "0.0.23",
@@ -248,6 +271,8 @@ priv fn capabilities_json() -> str needs {} {
             "seat-fabric-s0",
             "census-scan",
             "hygiene-scan",
+            "cards-index",
+            "retire-index",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),
@@ -261,8 +286,9 @@ priv fn self_test_json(ok: bool, passed: u64, total: u64, crates: Vec<str>) -> s
     let qf_ok = smoke_quorum_fence_s0()
     let sc_ok = smoke_slot_cutover_s0()
     let hs_ok = smoke_hygiene_scan_s0()
+    let ci_ok = smoke_cards_index_s0()
     let receipt = SelfTestReceipt {
-        ok: ok && bp_ok && qf_ok && sc_ok && hs_ok,
+        ok: ok && bp_ok && qf_ok && sc_ok && hs_ok && ci_ok,
         passed,
         total,
         crates: crates.clone(),

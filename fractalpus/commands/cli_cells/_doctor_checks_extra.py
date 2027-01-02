@@ -324,11 +324,41 @@ _PIP_DEBRIS_DIR_RE = re.compile(
     r")$",
     re.IGNORECASE,
 )
-_SKIP_DEBRIS_WALK_DIRS = frozenset({"__pycache__", ".git"})
+_SKIP_DEBRIS_WALK_DIRS = frozenset({
+    "__pycache__",
+    ".git",
+    "_plugin_root",
+    "target",
+    "node_modules",
+    ".venv",
+})
 
 
 def _is_pip_debris_dirname(name: str) -> bool:
     return len(name) >= 2 and name.startswith("~") and _PIP_DEBRIS_DIR_RE.match(name) is not None
+
+
+def _scan_dir_pip_debris(
+    target_dir: Path,
+    *,
+    prefix: str,
+    add_fn: Callable[[str], None],
+) -> None:
+    """Bounded depth-1 ``os.scandir`` pass for ``~*`` pip temp directories."""
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                if entry.name in _SKIP_DEBRIS_WALK_DIRS:
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                if _is_pip_debris_dirname(entry.name):
+                    add_fn(f"{prefix}{entry.name}")
+    except OSError:
+        return
 
 
 def _collect_pip_debris(plugins_dir: Path, installed_pkg_dir: Path | None) -> list[str]:
@@ -340,16 +370,27 @@ def _collect_pip_debris(plugins_dir: Path, installed_pkg_dir: Path | None) -> li
             seen_labels.add(label)
             debris.append(label)
 
-    if plugins_dir.is_dir():
+    # Depth-1 scan over plugins_dir and installed_pkg_dir.parent (site-packages).
+    seen_top_dirs: set[str] = set()
+    top_candidates: tuple[Path | None, ...] = (
+        plugins_dir,
+        installed_pkg_dir.parent if installed_pkg_dir is not None else None,
+    )
+    for cand in top_candidates:
+        if cand is None:
+            continue
+        key = os.path.normcase(os.path.normpath(str(cand)))
+        if key in seen_top_dirs:
+            continue
         try:
-            with os.scandir(plugins_dir) as it:
-                for entry in it:
-                    if entry.is_dir(follow_symlinks=False) and _is_pip_debris_dirname(entry.name):
-                        _add(entry.name)
+            if not cand.is_dir() or cand.is_symlink():
+                continue
         except OSError:
-            pass
+            continue
+        seen_top_dirs.add(key)
+        _scan_dir_pip_debris(cand, prefix="", add_fn=_add)
 
-    pkg_candidates: list[Path] = []
+    # Depth-1 scan over installed_pkg_dir and plugins_dir/fractalpus (no recursive walk).
     seen_pkg_dirs: set[str] = set()
     for cand in (installed_pkg_dir, plugins_dir / "fractalpus"):
         if cand is None:
@@ -358,33 +399,12 @@ def _collect_pip_debris(plugins_dir: Path, installed_pkg_dir: Path | None) -> li
         if key in seen_pkg_dirs:
             continue
         try:
-            if cand.is_dir() and not cand.is_symlink():
-                seen_pkg_dirs.add(key)
-                pkg_candidates.append(cand)
+            if not cand.is_dir() or cand.is_symlink():
+                continue
         except OSError:
             continue
-
-    for pkg_dir in pkg_candidates:
-        try:
-            for root, dirnames, _filenames in os.walk(pkg_dir, topdown=True, followlinks=False):
-                kept: list[str] = []
-                for dname in dirnames:
-                    if dname in _SKIP_DEBRIS_WALK_DIRS:
-                        continue
-                    dpath = Path(root) / dname
-                    try:
-                        if dpath.is_symlink():
-                            continue
-                    except OSError:
-                        continue
-                    if _is_pip_debris_dirname(dname):
-                        rel = dpath.relative_to(pkg_dir).as_posix()
-                        _add(f"fractalpus/{rel}")
-                        continue
-                    kept.append(dname)
-                dirnames[:] = kept
-        except OSError:
-            continue
+        seen_pkg_dirs.add(key)
+        _scan_dir_pip_debris(cand, prefix="fractalpus/", add_fn=_add)
 
     return sorted(debris)
 
@@ -659,44 +679,47 @@ def _check_dual_cli_diagnostics(
 ) -> dict[str, dict[str, Any]]:
     """Strictly offline dual-CLI (``claude`` + ``codex``) discovery and readiness check."""
     del repo_dir, eff_cfg
-    results: dict[str, dict[str, Any]] = {}
-    ready_names: list[str] = []
-    missing_or_unready: list[str] = []
+    cli_names = ("claude", "codex")
 
-    for cli_name in ("claude", "codex"):
+    def _probe_one(cli_name: str) -> tuple[dict[str, Any], str | None, str | None]:
         fix_hint = _DUAL_CLI_FIX_HINTS[cli_name]
         binary_path = _discover_cli_binary(cli_name)
         if not binary_path:
-            results[cli_name] = {
-                "name": cli_name,
-                "found": False,
-                "path": None,
-                "ready": False,
-                "version": "",
-                "status": "missing",
-                "detail": f"{cli_name} binary not found; fix: {fix_hint}",
-                "fix_hint": fix_hint,
-                "offline": True,
-            }
-            missing_or_unready.append(f"{cli_name}=missing (fix: {fix_hint})")
-            continue
+            return (
+                {
+                    "name": cli_name,
+                    "found": False,
+                    "path": None,
+                    "ready": False,
+                    "version": "",
+                    "status": "missing",
+                    "detail": f"{cli_name} binary not found; fix: {fix_hint}",
+                    "fix_hint": fix_hint,
+                    "offline": True,
+                },
+                None,
+                f"{cli_name}=missing (fix: {fix_hint})",
+            )
 
         ok, version, reason = _probe_cli_version(binary_path)
         if ok:
-            results[cli_name] = {
-                "name": cli_name,
-                "found": True,
-                "path": binary_path,
-                "ready": True,
-                "version": version,
-                "status": "ready",
-                "detail": f"{cli_name} ready ({version})",
-                "fix_hint": "",
-                "offline": True,
-            }
-            ready_names.append(f"{cli_name}={version}")
-        else:
-            results[cli_name] = {
+            return (
+                {
+                    "name": cli_name,
+                    "found": True,
+                    "path": binary_path,
+                    "ready": True,
+                    "version": version,
+                    "status": "ready",
+                    "detail": f"{cli_name} ready ({version})",
+                    "fix_hint": "",
+                    "offline": True,
+                },
+                f"{cli_name}={version}",
+                None,
+            )
+        return (
+            {
                 "name": cli_name,
                 "found": True,
                 "path": binary_path,
@@ -706,8 +729,42 @@ def _check_dual_cli_diagnostics(
                 "detail": f"{cli_name} found at {binary_path} but --version failed ({reason}); fix: {fix_hint}",
                 "fix_hint": fix_hint,
                 "offline": True,
-            }
-            missing_or_unready.append(f"{cli_name}=not_ready({reason}; fix: {fix_hint})")
+            },
+            None,
+            f"{cli_name}=not_ready({reason}; fix: {fix_hint})",
+        )
+
+    outcomes: dict[str, tuple[dict[str, Any], str | None, str | None]] = {}
+    errors: dict[str, Exception] = {}
+
+    def _worker(cli_name: str) -> None:
+        try:
+            outcomes[cli_name] = _probe_one(cli_name)
+        except Exception as exc:  # noqa: BLE001
+            errors[cli_name] = exc
+
+    threads = [
+        threading.Thread(target=_worker, args=(cli_name,), name=f"dual-cli-{cli_name}", daemon=True)
+        for cli_name in cli_names
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    if errors:
+        raise next(iter(errors.values()))
+
+    results: dict[str, dict[str, Any]] = {}
+    ready_names: list[str] = []
+    missing_or_unready: list[str] = []
+    for cli_name in cli_names:
+        entry, ready_label, warn_label = outcomes[cli_name]
+        results[cli_name] = entry
+        if ready_label is not None:
+            ready_names.append(ready_label)
+        if warn_label is not None:
+            missing_or_unready.append(warn_label)
 
     if not missing_or_unready:
         add_check("dual_cli", "PASS", f"both CLIs ready ({', '.join(ready_names)}; offline)")

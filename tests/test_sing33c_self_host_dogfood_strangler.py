@@ -207,7 +207,16 @@ def test_full_dogfood_cycle_and_cli_query_mode(tmp_path: Path) -> None:
     report = shd.run_self_host_dogfood_cycle(REPO_ROOT, ops_dir, live_mode=False)
     assert report.overall_status == "ok"
     assert report.unit_verified is True
-    assert len(report.stages) == 6
+    stage_ids = {s.engine_id for s in report.stages}
+    assert {
+        "cognitive_profiler_trace_jit",
+        "blackboard_causal_graveyard",
+        "modality_router_skill_compiler",
+        "federated_tablets_verifier",
+        "shadow_evolution_cycle",
+        "gh_pool_host_verification",
+    }.issubset(stage_ids)
+    assert all(s.status == "ok" for s in report.stages)
 
     out_json = tmp_path / "advisories.json"
     exit_code = shd.main(

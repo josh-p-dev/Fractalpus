@@ -205,7 +205,7 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
                 tmp_wal_path = Path(tmp_fh.name)
                 for row in live_rows:
                     tmp_fh.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
-            compiled_manifests = compiler.compile_from_wal(tmp_wal_path, version="1.0.0")
+            compiled_manifests = compiler.compile_from_wal(tmp_wal_path)
         except Exception as exc:  # noqa: BLE001 - report compile failure in stage receipt
             compiled_manifests = []
             compile_error = f"{exc.__class__.__name__}: {exc}"
@@ -322,7 +322,7 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
         wal_text = "\n".join(json.dumps(t.to_dict(), sort_keys=True) for t in wal_trajectories) + "\n"
         _atomic_write_text(synthetic_wal_path, wal_text)
 
-        compiled_manifests = compiler.compile_from_wal(synthetic_wal_path, version="1.0.0")
+        compiled_manifests = compiler.compile_from_wal(synthetic_wal_path)
 
         for manifest in compiled_manifests:
             out_path = skills_dir / f"{manifest.skill_id}.json"

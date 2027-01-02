@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -12,13 +13,15 @@ from fractalpus.jev_features import (
     RoutingFeatureVectorV1,
     extract_routing_feature_vector,
 )
+from fractalpus.routing.bandit_cells.complexity_bucket_leaf import (
+    normalize_complexity_bucket,
+)
 from fractalpus.routing.bandit_cells.ledger import _clamp_unit_float
 from fractalpus.routing.bandit_cells.models import (
     BanditContextKey,
     BanditSelection,
     GearPosterior,
     _norm_token,
-    normalize_complexity_bucket,
 )
 
 
@@ -315,6 +318,20 @@ class ThompsonSelectMixin:
             provenance = "synthetic_test"
 
         producer_id = "fractalpus.routing.thompson_bandit"
+        model_id = str(spec.get("model") or spec.get("selected_model") or "").strip()
+        detail: dict[str, Any] = {
+            "surface": "bus_pre_dispatch",
+            "event": "gear_route_selected",
+            "source": selection.source,
+            "selected_gear": selection.selected_gear,
+            "active_gear": selection.selected_gear,
+            "feature_hash": selection.feature_hash,
+            "shifted_for_uncertainty": selection.shifted_for_uncertainty,
+            "elapsed_ms": elapsed_ms,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        if model_id:
+            detail["model"] = model_id
         record_organ_activation(
             producer_id,
             ops_dir=self._ops_dir,
@@ -322,15 +339,7 @@ class ThompsonSelectMixin:
             invoked=True,
             effective=eligible,
             provenance=provenance,
-            detail={
-                "surface": "bus_pre_dispatch",
-                "event": "gear_route_selected",
-                "source": selection.source,
-                "selected_gear": selection.selected_gear,
-                "feature_hash": selection.feature_hash,
-                "shifted_for_uncertainty": selection.shifted_for_uncertainty,
-                "elapsed_ms": elapsed_ms,
-            },
+            detail=detail,
             decision_contract={
                 "schema_version": DECISION_CONTRACT_SCHEMA,
                 "producer_id": producer_id,

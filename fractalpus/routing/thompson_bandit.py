@@ -14,8 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fractalpus.routing.bandit_cells.models import (  # isort: skip
+from fractalpus.routing.bandit_cells.complexity_bucket_leaf import (
     _COMPLEXITY_MAP,
+    normalize_complexity_bucket,
+)
+
+from fractalpus.routing.bandit_cells.models import (  # isort: skip
     _DEFAULT_GEAR_PRIORS,
     _EXT_TO_STACK,
     _MARKER_TO_STACK,
@@ -26,7 +30,6 @@ from fractalpus.routing.bandit_cells.models import (  # isort: skip
     GearPosterior,
     _norm_token,
     infer_repo_stack,
-    normalize_complexity_bucket,
 )
 from fractalpus.routing.bandit_cells.economy_models import (
     _TIER_COST_RANK,
@@ -188,6 +191,9 @@ class EmpiricalOutcomeReceipt:
     ci_bounces: int = 0
     sniper_rescued: bool = False
     stalled: bool = False
+    model: str = ""
+    active_gear: str = ""
+    timestamp_utc: str = ""
 
     def __post_init__(self) -> None:
         if self.verified_cost_usd is not None:
@@ -263,8 +269,13 @@ class EmpiricalOutcomeReceipt:
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any]) -> EmpiricalOutcomeReceipt:
-        raw_gear = payload.get("gear") if payload.get("gear") is not None else payload.get("tier", "")
+        raw_gear = payload.get("gear") if payload.get("gear") is not None else payload.get("active_gear")
+        if raw_gear is None:
+            raw_gear = payload.get("tier", "")
         gear = str(raw_gear or "").strip().lower()
+        active_gear = str(payload.get("active_gear") or gear).strip().lower()
+        model = str(payload.get("model") or payload.get("selected_model") or "").strip()
+        timestamp_utc = str(payload.get("timestamp_utc") or "").strip()
         pass_at_1 = bool(payload.get("pass_at_1", False))
         raw_cost = (
             payload.get("verified_cost_usd")
@@ -295,6 +306,9 @@ class EmpiricalOutcomeReceipt:
             pr_number=pr_number,
             sha=str(payload.get("sha") or ""),
             source=str(payload.get("source") or "empirical_receipt"),
+            model=model,
+            active_gear=active_gear,
+            timestamp_utc=timestamp_utc,
         )
 
 
@@ -455,7 +469,7 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
         key = r.dedup_key()
         if key in self._ingested_receipt_keys:
             return False
-        gear = str(r.gear or "").strip().lower()
+        gear = str(r.gear or r.active_gear or "").strip().lower()
         effective_pass = r.effective_reward() >= 1.0
         self.observe(
             BanditObservation(

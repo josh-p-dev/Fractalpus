@@ -19,6 +19,10 @@ import subprocess
 from typing import Any, Mapping, Sequence
 
 from fractalpus.specialization import SpecializationStore, SquadBlueprintV1
+from fractalpus.specialization.squads import (
+    detect_repo_stack_markers,
+    is_squad_compatible_with_repo,
+)
 from fractalpus.specialization.constants import (
     CORE_WORKFLOW_ROLES,
     _MIN_OVERLAY_CHARS,
@@ -215,8 +219,8 @@ _RAW_CATALOG_SPECS: tuple[_CatalogSpec, ...] = (
         ),
         extensions=(".gd", ".tscn", ".tres", ".gdshader"),
         filenames=("project.godot", "export_presets.cfg"),
-        path_tokens=("godot", "scenes", "scripts", "gdscript", "autoload"),
-        title_tokens=("godot", "gdscript", "tscn", "tres", "scene", "shader", "tilemap"),
+        path_tokens=("godot", "gdscript"),
+        title_tokens=("godot", "gdscript", "tscn", "tres", "gdshader", "tilemap"),
         stack_tokens=("godot", "gdscript"),
         task_families=("godot_gdscript", "gamedev", "godot"),
     ),
@@ -240,8 +244,8 @@ _RAW_CATALOG_SPECS: tuple[_CatalogSpec, ...] = (
         ),
         extensions=(".blood",),
         filenames=("package.blood", "blood.toml"),
-        path_tokens=("blood", "stdlib", "runtime"),
-        title_tokens=("blood", "effect", "handler", "package.blood"),
+        path_tokens=("blood",),
+        title_tokens=("blood", "package.blood"),
         stack_tokens=("blood", "blood-lang"),
         task_families=("blood_native", "blood"),
     ),
@@ -1326,7 +1330,11 @@ def match_lane_to_speciated_squad(
     stack_tokens = _tokenize(*repo_stack)
     task_family_norm = str(task_family or "").strip().lower()
 
-    repo_squads = _load_repo_squads(repo_root, store_squads=store_squads)
+    repo_squads = [
+        sq
+        for sq in _load_repo_squads(repo_root, store_squads=store_squads)
+        if is_squad_compatible_with_repo(sq.squad_id, repo_root)
+    ]
     catalog_entries = list_speciated_squads(
         None if store_squads is not None else repo_root
     )
@@ -1486,6 +1494,51 @@ def match_lane_to_speciated_squad(
         task_family_norm=task_family_norm,
         repo_root=repo_root,
     )
+
+    # Hard repo-stack compatibility guard: never assign a stack-locked squad
+    # (godot, blood, cloudflare) when the repo on disk lacks its real markers
+    # and the lane itself does not reference those file extensions/manifests.
+    if repo_root is not None and Path(repo_root).is_dir():
+        markers = detect_repo_stack_markers(repo_root)
+        lane_has_godot = bool(extensions & {".gd", ".tscn", ".tres", ".gdshader"}) or bool(
+            filenames & {"project.godot", "export_presets.cfg"}
+        )
+        lane_has_blood = ".blood" in extensions or bool(
+            filenames & {"package.blood", "blood.toml"}
+        )
+        lane_has_cf = bool(filenames & {"wrangler.toml", "wrangler.json", "wrangler.jsonc"})
+        effective_markers = {
+            **markers,
+            "godot": bool(markers.get("godot") or lane_has_godot),
+            "blood": bool(markers.get("blood") or lane_has_blood),
+            "cloudflare": bool(markers.get("cloudflare") or lane_has_cf),
+        }
+        if not is_squad_compatible_with_repo(best_squad_id, repo_root, markers=effective_markers):
+            best_squad_id = "polyglot-swe-squad"
+            best_score = 0.0
+            for spec in _RAW_CATALOG_SPECS:
+                if spec.squad_id == "polyglot-swe-squad":
+                    continue
+                if not is_squad_compatible_with_repo(
+                    spec.squad_id, repo_root, markers=effective_markers
+                ):
+                    continue
+                cand_score = _score_catalog_spec(
+                    spec,
+                    extensions=extensions,
+                    filenames=filenames,
+                    path_tokens=path_tokens,
+                    title_tokens=title_tokens,
+                    epic_tokens=epic_tokens,
+                    stack_tokens=stack_tokens,
+                    task_family_norm=task_family_norm,
+                )
+                if cand_score > best_score:
+                    best_score = cand_score
+                    best_squad_id = spec.squad_id
+            if best_score <= 0.0:
+                best_squad_id = "polyglot-swe-squad"
+                best_score = 1.0
 
     chosen = _CATALOG_BY_ID[best_squad_id]
     return _finalize(

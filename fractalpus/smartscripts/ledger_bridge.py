@@ -188,6 +188,33 @@ def _read_jsonl_records(
     return records
 
 
+def _infer_smartscript_gear(rec: Mapping[str, Any]) -> str:
+    """Infer 3-Gear tier (``S0``/``S1``/``S2``) honestly from receipt metadata."""
+    for key in ("gear", "tier", "smartscript_tier"):
+        raw = rec.get(key)
+        if isinstance(raw, str):
+            norm = raw.strip().upper()
+            if norm in {"S0", "S1", "S2"}:
+                return norm
+    detail = rec.get("detail")
+    if isinstance(detail, Mapping):
+        for key in ("gear", "tier", "smartscript_tier"):
+            raw = detail.get(key)
+            if isinstance(raw, str):
+                norm = raw.strip().upper()
+                if norm in {"S0", "S1", "S2"}:
+                    return norm
+    hint = " ".join(
+        str(rec.get(k) or "")
+        for k in ("execution_mode", "model", "s2_model", "s1_model")
+    ).lower()
+    if "system2" in hint or "deepseek" in hint or "s2" in hint.split("_"):
+        return "S2"
+    if "jev" in hint or "s1" in hint.split("_"):
+        return "S1"
+    return "S0"
+
+
 def _compute_savings(
     rec: Mapping[str, Any],
     *,
@@ -203,6 +230,7 @@ def _compute_savings(
     if not is_real_effective:
         return {
             "tokens_saved": 0,
+            "baseline_ms": 0.0,
             "ms_saved": 0.0,
             "usd_saved": 0.0,
             "pricing_basis": SAVINGS_PRICING_BASIS,
@@ -225,6 +253,7 @@ def _compute_savings(
     usd_saved = round((tokens_saved / 1000.0) * DEFAULT_USD_PER_1K_TOKENS, 6)
     return {
         "tokens_saved": tokens_saved,
+        "baseline_ms": round(baseline_ms, 2),
         "ms_saved": ms_saved,
         "usd_saved": usd_saved,
         "pricing_basis": SAVINGS_PRICING_BASIS,
@@ -520,16 +549,26 @@ def record_execution_outcome(
             if rc_id:
                 existing_by_receipt[(rc_id, state)] = ev_id
 
+    gear = _infer_smartscript_gear(rec)
+    baseline_ms = float(savings.get("baseline_ms") or 0.0)
+    pareto_tok = float(savings["tokens_saved"]) if savings["tokens_saved"] > 0 else None
+    pareto_usd = float(savings["usd_saved"]) if savings["usd_saved"] > 0 else None
     detail: dict[str, Any] = {
         "receipt_id": receipt_id,
         "execution_mode": execution_mode,
         "version": version,
+        "gear": gear,
         "latency_ms": latency_ms,
+        "baseline_ms": baseline_ms,
         "tokens_saved": savings["tokens_saved"],
         "ms_saved": savings["ms_saved"],
         "usd_saved": savings["usd_saved"],
         "pricing_basis": SAVINGS_PRICING_BASIS,
     }
+    if pareto_tok is not None:
+        detail["pareto_token_uplift"] = pareto_tok
+    if pareto_usd is not None:
+        detail["pareto_usd_uplift"] = pareto_usd
 
     emitted_states: list[str] = []
     skipped_states: list[str] = []
@@ -556,6 +595,10 @@ def record_execution_outcome(
             execution_id=execution_id,
             parent_event_id=current_parent,
             provenance=provenance,
+            gear=gear,
+            baseline_ms=baseline_ms if baseline_ms > 0.0 else None,
+            pareto_token_uplift=pareto_tok,
+            pareto_usd_uplift=pareto_usd,
         )
         new_event_id = str(emitted_record.get("event_id") or "").strip()
         if new_event_id:

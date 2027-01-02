@@ -31,6 +31,8 @@ BASELINE_DEPOT_URIS: tuple[str, ...] = (
     "depot://library/living-issue-context-packer",
     "depot://library/selective-context-router",
     "depot://library/ci-failure-triage",
+    "depot://library/public-hygiene-scrubber",
+    "depot://library/release-asset-verifier",
     "depot://hunter/three_gear_review_seal",
     "depot://hunter/three_gear_shift_pulse",
     "depot://meta/smartscript-composer",

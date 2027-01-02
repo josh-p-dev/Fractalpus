@@ -190,6 +190,14 @@ def _run_amortized_speciation_and_evolve(
         _log_degraded_hook("roles.evolver.maybe_evolve_roles", exc, ops_dir=target_ops)
 
     try:
+        from fractalpus.roles.outcomes import auto_evolve_trigger
+
+        auto_evolve_trigger(repo_root, min_new_events=1, run_live_evolution=True)
+        auto_evolve_ran = True
+    except (OSError, ValueError, TypeError, ImportError, RuntimeError) as exc:
+        _log_degraded_hook("roles.outcomes.auto_evolve_trigger", exc, ops_dir=target_ops)
+
+    try:
         from fractalpus.squads.speciation_engine import run_speciation_cycle
 
         run_speciation_cycle(repo_root, use_jev=False, persist=True)

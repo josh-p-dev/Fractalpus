@@ -138,15 +138,8 @@ priv fn canonical_crates() -> Vec<str> needs {} {
     ]
 }
 
-priv fn version_human() -> str needs {} {
-    let sha = git_sha()
-    let digest = verb_digest()
-    let n = crate_count()
-    "fractalpus-native 0.1.0+$sha (blood 0.0.23, verbs=$digest, crates=$n)\n"
-}
-
-priv fn version_json() -> str needs {} {
-    let receipt = VersionReceipt {
+priv fn version_receipt() -> VersionReceipt needs {} {
+    VersionReceipt {
         ok: true,
         binary: "fractalpus-native",
         version: "0.1.0",
@@ -156,7 +149,21 @@ priv fn version_json() -> str needs {} {
         crates: crate_count(),
         unified: true,
     }
-    std.json.encode(receipt)
+}
+
+priv fn version_human() -> str needs {} {
+    let r = version_receipt()
+    let bin = r.binary
+    let ver = r.version
+    let tc = r.blood_toolchain
+    let sha = r.git_sha
+    let digest = r.verb_digest
+    let n = r.crates
+    "$bin $ver+$sha (blood $tc, verbs=$digest, crates=$n)\n"
+}
+
+priv fn version_json() -> str needs {} {
+    std.json.encode(version_receipt())
 }
 
 pub fn smoke_backpressure_s0() -> bool needs {} {

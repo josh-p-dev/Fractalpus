@@ -976,7 +976,8 @@ priv fn emit_hook_telemetry(cwd: str, event_name: str, tool_name: str, status: s
     if !fs_exists(ops_dir) {
         return
     }
-    let ts_epoch = std.sys.Clock.wall().ns / 1_000_000_000
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    let ts_epoch: u64 = if wall_ns >= 0 { (wall_ns / 1_000_000_000).to_u64() } else { 0u64 }
     let line = build_hook_telemetry_jsonl(event_name, tool_name, status, ts_epoch)
     let telemetry_path = join_path(ops_dir, "telemetry.jsonl")
     let _ok = append_line_to_file(telemetry_path, line)

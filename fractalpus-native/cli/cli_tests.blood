@@ -120,35 +120,40 @@ priv fn assert_valid_capabilities(out: str) needs {} {
 }
 
 test "route version flags and json" {
+    let vr = version_receipt()
+    let bin = vr.binary
+    let ver = vr.version
+    let tc = vr.blood_toolchain
     let sha = git_sha()
     let digest = verb_digest()
     let n = crate_count()
+    let expected_stamp = "$bin $ver+$sha"
     let r1 = route_args(["--version"])
     assert(r1.exit_code == 0)
     assert(r1.stderr.is_empty())
-    assert(std.text.contains(r1.stdout, "fractalpus-native 0.1.0+$sha"))
+    assert(std.text.contains(r1.stdout, expected_stamp))
     assert(std.text.contains(r1.stdout, "verbs=$digest"))
     assert(std.text.contains(r1.stdout, "crates=$n"))
 
     let r2 = route_args(["-V"])
     assert(r2.exit_code == 0)
     assert(r2.stderr.is_empty())
-    assert(std.text.contains(r2.stdout, "fractalpus-native 0.1.0+$sha"))
+    assert(std.text.contains(r2.stdout, expected_stamp))
 
     let r3 = route_args(["version"])
     assert(r3.exit_code == 0)
     assert(r3.stderr.is_empty())
-    assert(std.text.contains(r3.stdout, "fractalpus-native 0.1.0+$sha"))
+    assert(std.text.contains(r3.stdout, expected_stamp))
 
     let r4 = route_args(["version", "--json"])
     assert(r4.exit_code == 0)
     assert(r4.stderr.is_empty())
     assert(std.text.contains(r4.stdout, "\"ok\":true"))
-    assert(std.text.contains(r4.stdout, "\"binary\":\"fractalpus-native\""))
-    assert(std.text.contains(r4.stdout, "\"version\":\"0.1.0\""))
+    assert(std.text.contains(r4.stdout, "\"binary\":\"$bin\""))
+    assert(std.text.contains(r4.stdout, "\"version\":\"$ver\""))
     assert(std.text.contains(r4.stdout, "\"git_sha\":\"$sha\""))
     assert(std.text.contains(r4.stdout, "\"verb_digest\":\"$digest\""))
-    assert(std.text.contains(r4.stdout, "\"blood_toolchain\":\"0.0.23\""))
+    assert(std.text.contains(r4.stdout, "\"blood_toolchain\":\"$tc\""))
     assert(std.text.contains(r4.stdout, "\"crates\":$n"))
     assert(std.text.contains(r4.stdout, "\"unified\":true"))
 }

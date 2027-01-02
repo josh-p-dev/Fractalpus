@@ -109,6 +109,86 @@ def _validate_l3_telemetry_fields(data: dict[str, Any]) -> list[str]:
     return errs
 
 
+_VALID_OBJECTIVE_STATUSES: frozenset[str] = frozenset({"complete", "partial", "blocked"})
+_LIVE_CLAIMED_TIERS: frozenset[str] = frozenset(
+    {"live_verified", "live-run", "experientially_evaluated", "human_accepted"}
+)
+
+
+def _is_operational_preflight_only(data: dict[str, Any]) -> bool:
+    """Return True when cited evidence is strictly operational SmartScript preflight exit_code == 0."""
+    receipts = data.get("receipts")
+    if isinstance(receipts, dict):
+        # Explicit outcome verification clears the preflight-only flag.
+        if receipts.get("outcome_verified") is True or data.get("outcome_verified") is True:
+            return False
+        ss_flag = (
+            receipts.get("operational_only") is True
+            or receipts.get("kind") in {"smartscript_preflight", "operational_preflight"}
+            or (
+                receipts.get("operational_ok") is True
+                and receipts.get("outcome_verified") is False
+            )
+        )
+        if ss_flag:
+            return True
+    if isinstance(receipts, list) and receipts:
+        if data.get("outcome_verified") is True:
+            return False
+        all_preflight = True
+        for item in receipts:
+            if not isinstance(item, dict):
+                all_preflight = False
+                break
+            is_pf = (
+                item.get("outcome_verified") is False
+                or item.get("operational_only") is True
+                or item.get("kind") in {"smartscript_preflight", "operational_preflight"}
+            )
+            if not is_pf:
+                all_preflight = False
+                break
+        if all_preflight:
+            return True
+    if data.get("operational_ok") is True and data.get("outcome_verified") is False:
+        return True
+    return False
+
+
+def _validate_objective_status_fields(data: dict[str, Any]) -> list[str]:
+    """Validate ``objective_status`` and ``unverified_remaining`` invariants."""
+    errs: list[str] = []
+    obj_status: str | None = None
+    if "objective_status" in data and data["objective_status"] is not None:
+        raw_os = data["objective_status"]
+        if not isinstance(raw_os, str) or raw_os.strip().lower() not in _VALID_OBJECTIVE_STATUSES:
+            allowed_os = ", ".join(sorted(_VALID_OBJECTIVE_STATUSES))
+            errs.append(f"invalid_objective_status:{raw_os!r} (allowed: {allowed_os})")
+        else:
+            obj_status = raw_os.strip().lower()
+
+    unverified_items: list[str] = []
+    if "unverified_remaining" in data and data["unverified_remaining"] is not None:
+        raw_ur = data["unverified_remaining"]
+        if not isinstance(raw_ur, list):
+            errs.append("invalid_unverified_remaining:must_be_list")
+        else:
+            unverified_items = [str(item).strip() for item in raw_ur if _is_nonempty_str(item)]
+
+    raw_vt = data.get("verification_tier")
+    vt_norm = raw_vt.strip().lower() if isinstance(raw_vt, str) else ""
+    claims_complete_or_live = (
+        obj_status == "complete"
+        or vt_norm in _LIVE_CLAIMED_TIERS
+        or data.get("live_verified") is True
+    )
+    if claims_complete_or_live and unverified_items:
+        errs.append(f"objective_complete_with_unverified_remaining:{len(unverified_items)}")
+    if claims_complete_or_live and _is_operational_preflight_only(data):
+        errs.append("objective_complete_operational_preflight_only")
+    return errs
+
+
 def _validate_honesty_fields(data: dict[str, Any]) -> list[str]:
     """Validate optional v1.2.0 DONE.json honesty ladder and capability-accounting fields."""
     errs: list[str] = []
@@ -123,6 +203,7 @@ def _validate_honesty_fields(data: dict[str, Any]) -> list[str]:
         and not isinstance(data["activated_live"], bool)
     ):
         errs.append(f"invalid_activated_live:{data['activated_live']!r}")
+    errs.extend(_validate_objective_status_fields(data))
     if "capability_accounting" in data and data["capability_accounting"] is not None:
         ca = data["capability_accounting"]
         if not isinstance(ca, list):

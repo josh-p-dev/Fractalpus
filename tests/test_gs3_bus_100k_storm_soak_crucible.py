@@ -12,6 +12,9 @@ from fractalpus.crucibles.bus_100k_storm_soak_crucible import (
     main,
     run_bus_100k_storm_soak_crucible,
 )
+from fractalpus.crucibles.bus_storm_resilience_crucible import (
+    run_100k_storm_soak,
+)
 
 
 def test_clean_100k_message_convergence() -> None:
@@ -121,3 +124,31 @@ def test_cli_json_round_trip(capsys: pytest.CaptureFixture[str]) -> None:
     assert payload["tamper_count"] == 0
     assert payload["sha384_match"] is True
     assert len(payload["observed_stream_sha384"]) == 96
+
+
+def test_delegated_run_100k_storm_soak_entrypoint() -> None:
+    report = run_100k_storm_soak(message_count=2_000, lanes=4)
+
+    assert isinstance(report, Storm100KSoakReport)
+    assert report.ok is True
+    assert report.schema_version == CRUCIBLE_SCHEMA_VERSION
+    assert report.message_count == 2_000
+    assert report.processed_count == 2_000
+    assert report.lanes == 4
+    assert report.drop_count == 0
+    assert report.causal_inversion_count == 0
+    assert report.tamper_count == 0
+    assert report.sha384_match is True
+    assert len(report.observed_stream_sha384) == 96
+    assert report.observed_stream_sha384 == report.expected_stream_sha384
+    assert report.errors == []
+
+    tampered = run_100k_storm_soak(
+        message_count=500,
+        lanes=4,
+        inject_tamper_indices=(42,),
+    )
+    assert tampered.ok is False
+    assert tampered.tamper_count == 1
+    assert tampered.sha384_match is False
+    assert tampered.errors

@@ -219,11 +219,16 @@ def test_facade_subprocess_and_monkeypatch_overrides(tmp_path: Path, monkeypatch
 
     custom_ops: dict = {}
     custom_rev: dict = {}
-    monkeypatch.setattr(mci, "_OPS_CACHE", custom_ops)
-    monkeypatch.setattr(mci, "_REVOCATION_CACHE", custom_rev)
-
-    mci._load_ops_state_cached(ops_dir)
-    mci._load_disk_revocations(ops_dir)
+    orig_ops = mci._OPS_CACHE
+    orig_rev = mci._REVOCATION_CACHE
+    try:
+        mci._OPS_CACHE = custom_ops
+        mci._REVOCATION_CACHE = custom_rev
+        mci._load_ops_state_cached(ops_dir)
+        mci._load_disk_revocations(ops_dir)
+    finally:
+        mci._OPS_CACHE = orig_ops
+        mci._REVOCATION_CACHE = orig_rev
     assert str(ops_dir.resolve()) in custom_ops
     assert str(ops_dir.resolve()) in custom_rev
 

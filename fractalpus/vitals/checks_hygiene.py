@@ -16,18 +16,19 @@ from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.common import (
-    FRACTALPUS_PKG_DIR,
     _ADVISORY_SEVERITY,
     _GIT_TIMEOUT_SECONDS,
     _PYPROJECT_NAME_RE,
     _PYPROJECT_PROJECT_SECTION_RE,
     _PYPROJECT_VERSION_RE,
     _SEMVER_RE,
+    FRACTALPUS_PKG_DIR,
     _load_sibling_loader,
     _parse_numeric_ts,
     _read_json_object,
     _resolve_fractalpus_plugin_dir,
 )
+
 
 def _emit_hygiene_telemetry(
     *,
@@ -80,8 +81,11 @@ def _emit_hygiene_telemetry(
                 ),
             },
         )
-    except Exception:
-        return
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "degraded",
+            "degraded_reason": f"DEGRADED:{type(exc).__name__}: {exc}",
+        }
 
 
 def _parse_semver(raw: str | None) -> tuple[int, int, int, tuple[str, ...]] | None:
@@ -147,7 +151,8 @@ def _resolve_installed_distribution_version() -> str | None:
         ver = importlib.metadata.version("fractalpus")
         if isinstance(ver, str) and ver.strip():
             return ver.strip()
-    except Exception:
+    except (ImportError, OSError, ValueError, AttributeError):
+        # Distribution metadata unavailable in editable/uninstalled environments.
         pass
     return None
 
@@ -165,7 +170,8 @@ def _resolve_wheel_version(explicit_version: str | None = None) -> str | None:
         ver = getattr(fractalpus, "__version__", None)
         if isinstance(ver, str) and ver.strip():
             return ver.strip()
-    except Exception:
+    except (ImportError, AttributeError, OSError, ValueError):
+        # Package version attribute unavailable; caller treats wheel version as None.
         pass
     return None
 
@@ -196,7 +202,8 @@ def _resolve_repo_version(repo_root: Path) -> str | None:
                 return None
             ver = (ver_match.group(1) or ver_match.group(2) or "").strip()
             return ver or None
-        except Exception:
+        except (UnicodeDecodeError, ValueError, TypeError):
+            # Fallback pyproject regex parse failed; return None so caller reports missing version.
             return None
     try:
         data = tomllib.loads(raw_bytes.decode("utf-8-sig"))
@@ -208,7 +215,8 @@ def _resolve_repo_version(repo_root: Path) -> str | None:
             ver = project.get("version")
             if isinstance(ver, str) and ver.strip():
                 return ver.strip()
-    except Exception:
+    except (UnicodeDecodeError, ValueError, TypeError, KeyError):
+        # tomllib parse failed; return None so caller reports missing version.
         return None
     return None
 
@@ -668,10 +676,13 @@ def check_parity_gate(
     if not wheel_versions:
         drift_reasons.append("wheels_missing")
         alarms.append({"code": "HOST_WHEELS_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "No local Python interpreter reported a valid installed fractalpus wheel version.", "remediation": "Install fractalpus across local Python interpreters via fractalpus upgrade --local-main."})
-    elif plugin_sem is not None and any(_compare_semver(_parse_semver(v), plugin_sem) != 0 for v in wheel_versions if _parse_semver(v) is not None):
-        if "python_version_drift" not in drift_reasons:
-            drift_reasons.append("wheel_version_mismatch")
-            alarms.append({"code": "HOST_PYTHON_VERSION_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": f"Installed wheel versions {sorted(set(wheel_versions))} mismatch plugin ({plugin_ver}).", "remediation": "Run fractalpus upgrade --local-main."})
+    elif (
+        plugin_sem is not None
+        and any(_compare_semver(_parse_semver(v), plugin_sem) != 0 for v in wheel_versions if _parse_semver(v) is not None)
+        and "python_version_drift" not in drift_reasons
+    ):
+        drift_reasons.append("wheel_version_mismatch")
+        alarms.append({"code": "HOST_PYTHON_VERSION_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": f"Installed wheel versions {sorted(set(wheel_versions))} mismatch plugin ({plugin_ver}).", "remediation": "Run fractalpus upgrade --local-main."})
     native_info = _probe_native_blood_binary(native_binary_path)
     if not native_info["available"]:
         drift_reasons.append("native_blood_missing")
@@ -1223,7 +1234,7 @@ def _check_organ_activation(
             repo_root=root,
             include_downstream_init=False,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return (
             {
                 "status": "error",
@@ -1587,5 +1598,63 @@ def check_media_privacy_rail(
         "alarms": alarms,
         "violations": violations,
         "ignored_local_count": int(report["ignored_local_count"]),
+        "report": report,
+    }
+
+
+def check_zero_silent_zero_gate(
+    repo_root: Path | str | None = None,
+    *,
+    files: Sequence[str] | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Run the Zero-Silent-Zero AST gate against repository modules."""
+    from fractalpus.vitals.zero_silent_zero_gate import run_gate
+
+    root = Path(repo_root).expanduser() if repo_root is not None else Path.cwd()
+    report = run_gate(repo_root=root, files=files, strict=strict)
+    ok = bool(report["ok"])
+    violations = list(report["violations"])
+    parse_errors = list(report["parse_errors"])
+    alarms = [
+        {
+            "code": str(item.get("violation_code") or "ZERO_SILENT_ZERO"),
+            "severity": _ADVISORY_SEVERITY,
+            "detail": f"{item.get('file')}:{item.get('line')}: {item.get('reason')}",
+        }
+        for item in violations
+    ]
+    alarms.extend(
+        {
+            "code": "ZERO_SILENT_ZERO_PARSE_ERROR",
+            "severity": _ADVISORY_SEVERITY,
+            "detail": f"{item.get('file')}: {item.get('error')}",
+        }
+        for item in parse_errors
+    )
+    status = "ok" if ok else _ADVISORY_SEVERITY
+    _emit_hygiene_telemetry(
+        ops_dir=root / ".ops",
+        check_name="check_zero_silent_zero_gate",
+        effective=True,
+        behavioral_delta=(
+            f"status={status};scanned={int(report['scanned_files'])};"
+            f"violations={len(violations)};parse_errors={len(parse_errors)}"
+        ),
+        detail={
+            "status": status,
+            "scanned_files": int(report["scanned_files"]),
+            "violation_count": len(violations),
+            "parse_error_count": len(parse_errors),
+            "strict": bool(strict),
+        },
+    )
+    return {
+        "status": status,
+        "ok": ok,
+        "alarms": alarms,
+        "violations": violations,
+        "parse_errors": parse_errors,
+        "scanned_files": int(report["scanned_files"]),
         "report": report,
     }

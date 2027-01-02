@@ -253,16 +253,28 @@ def test_parity_version_mismatch_and_invalid_semver(tmp_path: Path) -> None:
     assert any(f["rule"] == "invalid_semver" for f in bad_data["findings"])
 
 
-def test_parity_python310_toml_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_parity_python310_toml_fallback(tmp_path: Path) -> None:
     repo = _copy_manifest_repo(tmp_path / "py310_fallback")
-    monkeypatch.setattr(check_public_hygiene, "_tomllib", None)
-
-    version, err = check_public_hygiene._read_pyproject_version(repo / "pyproject.toml")
-    assert err is None
     expected = json.loads((repo / "plugin.json").read_text(encoding="utf-8"))["version"]
-    assert version == expected
-
-    report = check_public_hygiene.scan_repo(repo)
+    probe = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+        "sys.modules['tomllib'] = None\n"
+        "import check_public_hygiene\n"
+        f"repo = Path({str(repo)!r})\n"
+        "report = check_public_hygiene.scan_repo(repo)\n"
+        "print(json.dumps(report))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"fallback probe failed:\n{proc.stdout}\n{proc.stderr}"
+    report = json.loads(proc.stdout)
     assert report["ok"] is True, report["findings"]
     assert report["parity"]["pyproject_version"] == expected
 

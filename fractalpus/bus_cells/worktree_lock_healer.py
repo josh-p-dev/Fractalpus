@@ -172,7 +172,7 @@ def _inspect_and_heal_lock(
         )
         return
 
-    if age_seconds < min_age_seconds:
+    if pid is None and age_seconds < min_age_seconds:
         skipped_live_locks.append(
             {
                 "path": str(lock_path),
@@ -289,6 +289,17 @@ def heal_stale_worktree_locks(
                 skipped_live_locks=skipped_live_locks,
             )
 
+            locked_file = entry / "locked"
+            if locked_file.is_file():
+                _inspect_and_heal_lock(
+                    locked_file,
+                    now=now,
+                    min_age_seconds=min_age_seconds,
+                    dry_run=dry_run,
+                    healed_locks=healed_locks,
+                    skipped_live_locks=skipped_live_locks,
+                )
+
             gitdir_file = entry / "gitdir"
             if not gitdir_file.is_file():
                 continue
@@ -305,18 +316,15 @@ def heal_stale_worktree_locks(
             if missing_worktree.exists():
                 continue
 
-            locked_file = entry / "locked"
             if locked_file.is_file():
                 lock_pid, _ = _extract_lock_pid(locked_file)
                 if lock_pid is not None and _is_pid_alive(lock_pid):
-                    skipped_live_locks.append(
-                        {
-                            "path": str(locked_file),
-                            "pid": lock_pid,
-                            "age_seconds": 0.0,
-                            "reason": "worktree_locked_by_live_pid",
-                        }
-                    )
+                    continue
+                if lock_pid is None and any(
+                    item.get("path") == str(locked_file)
+                    and item.get("reason") == "younger_than_grace_window"
+                    for item in skipped_live_locks
+                ):
                     continue
 
             pruned_orphan_entries.append(

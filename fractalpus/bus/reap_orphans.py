@@ -359,7 +359,41 @@ def _find_hook_policy_s0_binary(repo_root: str = "") -> pathlib.Path | None:
     return None
 
 
-def _is_active_worktree(card: Mapping[str, Any], *, repo_root: str = "") -> bool:
+_UNSET: Any = object()
+
+
+def _list_active_worktrees(repo_root: str) -> set[str] | None:
+    """Run ``git worktree list --porcelain`` once and return normalized paths, or ``None`` on error."""
+    if not repo_root:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+            **windows_silent_subprocess_kwargs(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        listed: set[str] = set()
+        for line in proc.stdout.splitlines():
+            if line.startswith("worktree "):
+                norm = _normalize_ws_path(line[len("worktree "):].strip())
+                if norm:
+                    listed.add(norm)
+        return listed
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _is_active_worktree(
+    card: Mapping[str, Any],
+    *,
+    repo_root: str = "",
+    active_worktrees: Any = _UNSET,
+) -> bool:
     """Return True if *card* points to an active registered git worktree ([scar-03ad243f92ec])."""
     raw_wt = card_worktree(card)
     if not raw_wt:
@@ -375,26 +409,10 @@ def _is_active_worktree(card: Mapping[str, Any], *, repo_root: str = "") -> bool
             return False
     except OSError:
         return True
-    base_repo = repo_root or raw_wt
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(base_repo), "worktree", "list", "--porcelain"],
-            **windows_silent_subprocess_kwargs(),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return True
-        for line in proc.stdout.splitlines():
-            if line.startswith("worktree "):
-                listed = _normalize_ws_path(line[len("worktree "):].strip())
-                if listed and listed == wt_norm:
-                    return True
-    except (OSError, subprocess.SubprocessError):
+    listed = _list_active_worktrees(repo_root or raw_wt) if active_worktrees is _UNSET else active_worktrees
+    if listed is None:
         return True
-    return False
+    return wt_norm in listed
 
 
 def evaluate_orphan_reap_s0(
@@ -1005,8 +1023,26 @@ def sweep_orphans(
         if cid not in skips[k]:
             skips[k].append(cid)
 
+    worktree_list_cache: dict[str, set[str] | None] = {}
+
+    def _get_active_worktrees(base: str) -> set[str] | None:
+        key = _normalize_ws_path(base) or base
+        if key not in worktree_list_cache:
+            worktree_list_cache[key] = _list_active_worktrees(base)
+        return worktree_list_cache[key]
+
     def _protect_wt(card: dict[str, Any]) -> bool:
-        if _is_active_worktree(card, repo_root=repo_root) or _worktree_has_recent_unpushed_work(card, now_ts=now_ts, recent_minutes=dirty_worktree_grace_minutes):
+        raw_wt = card_worktree(card)
+        is_active = (
+            _is_active_worktree(
+                card,
+                repo_root=repo_root,
+                active_worktrees=_get_active_worktrees(repo_root or raw_wt),
+            )
+            if raw_wt
+            else False
+        )
+        if is_active or _worktree_has_recent_unpushed_work(card, now_ts=now_ts, recent_minutes=dirty_worktree_grace_minutes):
             _skip("dirty_wt", _card_cid(card))
             return True
         return False
@@ -1189,6 +1225,14 @@ def sweep_orphans(
     _emit_bus_decision_effect(action="sweep_orphans", effective=(not dry_run) and bool(reaped or prune_res["pruned_cards"] or cards_stamped), consumer_id="org_bus.reap_orphans_consumer", activation_mechanism="fractalpus.bus.reap_orphans:sweep_orphans", before=f"scanned:{len(cards)}", after=f"dry_run_found:{len(candidates)}" if dry_run else f"reaped:{len(reaped)}:pruned:{len(prune_res['pruned_cards'])}:stamped:{len(cards_stamped)}", receipt_id=f"reap_orphans:dry_run:{len(candidates)}" if dry_run else f"reap_orphans:{len(reaped)}:{len(prune_res['pruned_cards'])}", ops_dir=eff_ops, detail={"dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": len(reaped), "pruned_cards": len(prune_res["pruned_cards"]), "cards_stamped": len(cards_stamped), "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))})
     result: dict[str, Any] = {"ok": True, "dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": reaped, "reaped_superseded_shifts": reaped_sup, "reaped_zombies": reaped_zomb, "reaped_workspace_orphans": reaped_ws, "would_reap": candidates if dry_run else [], "skipped_protected": skipped_protected, "skipped_running": skips["running"], "skipped_unknown": skips["unknown"], "skipped_rotation_grace": skips["rotation_grace"], "skipped_idle_grace": skips["idle_grace"], "skipped_recheck": skips["recheck"], "skipped_dirty_worktree": skips["dirty_wt"], "skipped_live_task": skips["live_background_task"] + skips["live_task_pid"] + skips["active_task_log"] + skips["active_hardware_lease"], "released_leases": released_leases_all, "unexpected_reap_notifications": unexpected_reap_notifications, "cards_stamped": cards_stamped, "skipped_manifests": prune_res["skipped_manifests"], "would_prune_cards": prune_res["would_prune_cards"], "pruned_cards": prune_res["pruned_cards"], "errors": errors}
     if reap_worktrees and repo_root:
+        try:
+            from fractalpus.bus_cells.worktree_lock_healer import (
+                heal_stale_worktree_locks,
+            )
+
+            result["lock_heal"] = heal_stale_worktree_locks(repo_root, dry_run=dry_run)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            errors.append({"action": "heal_stale_worktree_locks", "error": str(exc)})
         result["worktree_reap"] = reap_closed_epic_worktrees(
             repo_root,
             base_ref=base_ref,

@@ -1,34 +1,130 @@
 """Fleet-Ops SmartScripts: deterministic, SHA-256-sealed, $0-token workflows.
 
-Pure Python 3.10+ stdlib implementation providing:
-- ``FLEET_SKILL_IDS``: canonical fleet catalog.
-- ``FleetScriptSpec``: frozen specification for each fleet SmartScript.
-- ``get_fleet_catalog``, ``get_fleet_spec``, ``build_fleet_manifest``,
-  ``materialize_fleet_skill``, ``materialize_fleet_scripts``.
-- ``get_fleet_callable_registry``: ``fleet.*`` python_callable implementations
-  with strict ``dry_run=True`` safety, ``shell=False`` subprocesses, and
-  fail-closed ``repo_root`` validation.
-- ``build_fleet_repair_callback``: deterministic 0-token repair strategy.
-- ``run_fleet_script``: end-to-end guarded execution via ``SmartScriptRuntime``.
+Pure Python 3.10+ stdlib facade over:
+- ``fractalpus.smartscripts.fleet_dispatch_cell``: catalog, materialization, repair, and dispatch.
+- ``fractalpus.smartscripts.fleet_cells.manifest_ops``: pre-PR checks, board seed/audit, validation, and planning.
+- ``fractalpus.smartscripts.fleet_cells.execution_ops``: merge, CI, retire, shift-rebind, worktree, hygiene, dogfood, and release ops.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import math
-import os
-import re
-import shutil
-import subprocess
-import sys
-import time
+import subprocess  # noqa: F401  # Back-compat for tests monkeypatching fleet_ops.subprocess.run
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from fractalpus.quorum_policy import FreshnessGate, FreshnessStatus
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _ALLOWED_CI_CONCLUSIONS,  # noqa: F401
+    _ALREADY_MERGED_OR_WORKTREE_MARKERS,  # noqa: F401
+    _run_cmd,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _check_pr_ci_and_head as _cell_check_pr_ci_and_head,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _find_linked_worktrees_for_branch as _cell_find_linked_worktrees_for_branch,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_ci_inspect_and_classify as _cell_fleet_ci_inspect_and_classify,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_ci_unblock_action as _cell_fleet_ci_unblock_action,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_issue_and_link as _cell_fleet_issue_and_link,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_live_dogfood_crucible as _cell_fleet_live_dogfood_crucible,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_merge_cleanup_and_retire as _cell_fleet_merge_cleanup_and_retire,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_merge_squash_and_pull as _cell_fleet_merge_squash_and_pull,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_merge_validate_ci as _cell_fleet_merge_validate_ci,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_release_verify_upgrade as _cell_fleet_release_verify_upgrade,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_retire_lane_and_prune as _cell_fleet_retire_lane_and_prune,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_shift_rebind_and_retire as _cell_fleet_shift_rebind_and_retire,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_worktree_and_bus_hygiene as _cell_fleet_worktree_and_bus_hygiene,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _fleet_worktree_forge as _cell_fleet_worktree_forge,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _inspect_pr_ci_and_head as _cell_inspect_pr_ci_and_head,
+)
+from fractalpus.smartscripts.fleet_cells.execution_ops import (
+    _remove_linked_worktrees_and_branch as _cell_remove_linked_worktrees_and_branch,
+)
+from fractalpus.smartscripts.fleet_cells.manifest_ops import (
+    _BARE_SCRIPTS_IMPORT_TEST,  # noqa: F401
+    _PACKAGING_HYGIENE_TEST,  # noqa: F401
+    _PRE_PR_INVARIANT_TESTS,  # noqa: F401
+    _SYS_PATH_MUTATION_TEST,  # noqa: F401
+    _build_blood_checks,  # noqa: F401
+    _build_pytest_command,  # noqa: F401
+    _detect_consumer_test_checks,  # noqa: F401
+    _has_active_shift_card,
+    _resolve_blood_bin,  # noqa: F401
+    _resolve_pre_pr_pytest_targets,  # noqa: F401
+)
+from fractalpus.smartscripts.fleet_cells.manifest_ops import (
+    _fleet_pre_pr_checks as _cell_fleet_pre_pr_checks,
+)
+from fractalpus.smartscripts.fleet_cells.manifest_ops import (
+    _fleet_retire_verify_done as _cell_fleet_retire_verify_done,
+)
+from fractalpus.smartscripts.fleet_cells.manifest_ops import (
+    _fleet_roadmap_replenish as _cell_fleet_roadmap_replenish,
+)
+from fractalpus.smartscripts.fleet_cells.manifest_ops import (
+    _fleet_seed_audit_board as _cell_fleet_seed_audit_board,
+)
+from fractalpus.smartscripts.fleet_cells.manifest_ops import (
+    _fleet_seed_create_epic_tree as _cell_fleet_seed_create_epic_tree,
+)
+from fractalpus.smartscripts.fleet_cells.manifest_ops import (
+    _fleet_shift_validate_handoff as _cell_fleet_shift_validate_handoff,
+)
+from fractalpus.smartscripts.fleet_cells.manifest_ops import (
+    _list_pre_pr_changed_files as _cell_list_pre_pr_changed_files,
+)
+from fractalpus.smartscripts.fleet_dispatch_cell import (
+    FLEET_OPS_SCHEMA_VERSION,
+    FLEET_SKILL_IDS,
+    FleetScriptSpec,
+    _get_catalog,
+    _seed_manifest_payload,  # noqa: F401
+    build_fleet_manifest,
+    get_fleet_catalog,
+    get_fleet_spec,
+    heal_fleet_scripts,
+    materialize_fleet_scripts,
+    materialize_fleet_skill,
+)
+from fractalpus.smartscripts.fleet_dispatch_cell import (
+    audit_fleet_pack_reachability as _cell_audit_fleet_pack_reachability,
+)
+from fractalpus.smartscripts.fleet_dispatch_cell import (
+    build_fleet_repair_callback as _cell_build_fleet_repair_callback,
+)
+from fractalpus.smartscripts.fleet_dispatch_cell import (
+    dispatch_smartscript as _cell_dispatch_smartscript,
+)
+from fractalpus.smartscripts.fleet_dispatch_cell import (
+    run_fleet_script as _cell_run_fleet_script,
+)
 from fractalpus.smartscripts.healer import (
     RepairStrategy,
     SelfHealingEngine,
@@ -41,7 +137,33 @@ from fractalpus.smartscripts.unified_dispatcher import (
     UnifiedDispatchReceipt,
     UnifiedSmartScriptDispatcher,
 )
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.smartscripts_cells.dag_and_fleet_helpers import (
+    _ISOLATED_PYTEST_RUNNER_CODE,  # noqa: F401
+    _PRE_PR_MAX_TIMEOUT_S,  # noqa: F401
+    _PRE_PR_MIN_TIMEOUT_S,  # noqa: F401
+    _PYTEST_PYTHONPATH_RE,  # noqa: F401
+    _PYTEST_SCAN_SKIP_DIRS,  # noqa: F401
+    _SAFE_EPHEMERAL_CACHE_DIRS,  # noqa: F401
+    _SAFE_EPHEMERAL_ROOT_FILES,  # noqa: F401
+    _WINDOWS_VALID_EXEC_EXTS,  # noqa: F401
+    _atomic_write_json,  # noqa: F401
+    _atomic_write_text,  # noqa: F401
+    _classify_worktree_dirty_entries,  # noqa: F401
+    _compute_pre_pr_timeout_s,  # noqa: F401
+    _consumer_configures_pytest_pythonpath,  # noqa: F401
+    _extract_p0_count,  # noqa: F401
+    _has_installed_pytest,  # noqa: F401
+    _has_python_tests,  # noqa: F401
+    _is_changed_test_file,  # noqa: F401
+    _is_in_consumer_venv,  # noqa: F401
+    _is_python_or_packaging_path,  # noqa: F401
+    _is_safe_ephemeral_worktree_path,  # noqa: F401
+    _is_valid_executable_file,  # noqa: F401
+    _is_within_path,  # noqa: F401
+    _norm_rel_test_path,  # noqa: F401
+    _resolve_external_pytest_bin,  # noqa: F401
+    _validate_repo_root,
+)
 
 __all__ = [
     "FLEET_OPS_SCHEMA_VERSION",
@@ -62,118 +184,14 @@ __all__ = [
     "run_fleet_script",
 ]
 
-from fractalpus.smartscripts.fleet_dispatch_cell import (
-    FLEET_OPS_SCHEMA_VERSION,
-    FLEET_SKILL_IDS,
-    FleetScriptSpec,
-    _get_catalog,
-    _seed_manifest_payload,  # noqa: F401
-    build_fleet_manifest,
-    get_fleet_catalog,
-    get_fleet_spec,
-    heal_fleet_scripts,
-    materialize_fleet_scripts,
-    materialize_fleet_skill,
-)
-from fractalpus.smartscripts.fleet_dispatch_cell import (
-    audit_fleet_pack_reachability as _cell_audit_fleet_pack_reachability,
-)
-
 # Back-compat lazy-init sentinel (catalog itself lives in fleet_dispatch_cell).
 _CATALOG: dict[str, FleetScriptSpec] | None = None
-from fractalpus.smartscripts.fleet_dispatch_cell import (
-    build_fleet_repair_callback as _cell_build_fleet_repair_callback,
-)
-from fractalpus.smartscripts.fleet_dispatch_cell import (
-    dispatch_smartscript as _cell_dispatch_smartscript,
-)
-from fractalpus.smartscripts.fleet_dispatch_cell import (
-    run_fleet_script as _cell_run_fleet_script,
-)
-from fractalpus.smartscripts_cells.dag_and_fleet_helpers import (
-    _ISOLATED_PYTEST_RUNNER_CODE,
-    _PRE_PR_MAX_TIMEOUT_S,  # noqa: F401
-    _PRE_PR_MIN_TIMEOUT_S,  # noqa: F401
-    _PYTEST_PYTHONPATH_RE,  # noqa: F401
-    _PYTEST_SCAN_SKIP_DIRS,  # noqa: F401
-    _SAFE_EPHEMERAL_CACHE_DIRS,  # noqa: F401
-    _SAFE_EPHEMERAL_ROOT_FILES,  # noqa: F401
-    _WINDOWS_VALID_EXEC_EXTS,  # noqa: F401
-    _atomic_write_json,  # noqa: F401
-    _atomic_write_text,  # noqa: F401
-    _classify_worktree_dirty_entries,
-    _compute_pre_pr_timeout_s,
-    _consumer_configures_pytest_pythonpath,
-    _extract_p0_count,
-    _has_installed_pytest,
-    _has_python_tests,
-    _is_changed_test_file,
-    _is_in_consumer_venv,  # noqa: F401
-    _is_python_or_packaging_path,
-    _is_safe_ephemeral_worktree_path,  # noqa: F401
-    _is_valid_executable_file,  # noqa: F401
-    _is_within_path,  # noqa: F401
-    _norm_rel_test_path,
-    _resolve_external_pytest_bin,
-    _validate_repo_root,
-)
-
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Atomic file helpers & fail-closed repo/subprocess utilities
-# ---------------------------------------------------------------------------
-
-
-def _run_cmd(
-    argv: list[str],
-    *,
-    cwd: Path,
-    timeout_s: float = 60.0,
-    env: dict[str, str] | None = None,
-) -> tuple[int, str, str]:
-    if not argv or not all(isinstance(arg, str) and arg for arg in argv):
-        return 1, "", "command argv must be a non-empty list of non-empty strings"
-    if not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
-        return 1, "", f"timeout_s must be a positive finite number, got {timeout_s!r}"
-    try:
-        run_kwargs: dict[str, Any] = {
-            "cwd": str(cwd),
-            "capture_output": True,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "shell": False,
-            "timeout": timeout_s,
-        }
-        if env is not None:
-            run_kwargs["env"] = dict(env)
-        elif any("anti_theater_guard.py" in str(a) for a in argv):
-            run_kwargs["env"] = {**os.environ, "PYTHONPATH": ""}
-        existing_flags = int(run_kwargs.pop("creationflags", 0) or 0)
-        proc = subprocess.run(argv, check=False, **run_kwargs, **windows_silent_subprocess_kwargs(existing_flags))
-        return int(proc.returncode), proc.stdout, proc.stderr
-    except FileNotFoundError as exc:
-        return 127, "", f"command not found: {exc}"
-    except subprocess.TimeoutExpired as exc:
-        return 124, "", f"command timed out after {timeout_s}s: {exc}"
-    except OSError as exc:
-        return 1, "", f"os error: {exc}"
-
 
 # ---------------------------------------------------------------------------
-# Fleet callable implementations (all shell=False, dry_run-safe, fail-closed)
+# Facade wrappers forwarding monkeypatchable _run_cmd / _validate_repo_root
 # ---------------------------------------------------------------------------
-
-
-_ALLOWED_CI_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
-_ALREADY_MERGED_OR_WORKTREE_MARKERS: tuple[str, ...] = (
-    "already merged",
-    "was already merged",
-    "cannot delete branch",
-    "used by worktree",
-    "checked out at",
-)
 
 
 def _inspect_pr_ci_and_head(
@@ -184,142 +202,13 @@ def _inspect_pr_ci_and_head(
     allow_merged: bool = False,
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
     """Query PR state, headRefName, headRefOid, and statusCheckRollup; fail closed on drift."""
-    rc, out, err_txt = _run_cmd(
-        [
-            "gh",
-            "pr",
-            "view",
-            str(pr_number),
-            "--json",
-            "state,headRefName,headRefOid,statusCheckRollup",
-        ],
-        cwd=root,
+    return _cell_inspect_pr_ci_and_head(
+        root,
+        pr_number,
+        expected_head_sha,
+        allow_merged=allow_merged,
+        run_cmd_fn=_run_cmd,
     )
-    if rc != 0 or not out.strip():
-        return (
-            {
-                "exit_code": rc or 1,
-                "ci_green": False,
-                "pr_number": pr_number,
-                "error": err_txt or out or "unable to query PR headRefOid and statusCheckRollup",
-                "dry_run": False,
-            },
-            "",
-            {},
-        )
-    try:
-        payload = json.loads(out)
-    except json.JSONDecodeError as exc:
-        return (
-            {
-                "exit_code": 1,
-                "ci_green": False,
-                "pr_number": pr_number,
-                "error": f"invalid JSON from gh pr view: {exc}",
-                "dry_run": False,
-            },
-            "",
-            {},
-        )
-    if not isinstance(payload, dict):
-        return (
-            {
-                "exit_code": 1,
-                "ci_green": False,
-                "pr_number": pr_number,
-                "error": "unexpected non-object payload from gh pr view",
-                "dry_run": False,
-            },
-            "",
-            {},
-        )
-
-    pr_state = str(payload.get("state") or "").strip().upper()
-    head_ref_name = str(payload.get("headRefName") or "").strip()
-    head_ref_oid = str(payload.get("headRefOid") or "").strip()
-    meta: dict[str, Any] = {
-        "state": pr_state,
-        "head_ref_name": head_ref_name,
-        "already_merged": pr_state == "MERGED",
-    }
-
-    if not head_ref_oid:
-        return (
-            {
-                "exit_code": 1,
-                "ci_green": False,
-                "pr_number": pr_number,
-                "error": "missing headRefOid in gh pr view response",
-                "dry_run": False,
-            },
-            "",
-            meta,
-        )
-
-    expected = expected_head_sha.strip()
-    if expected and head_ref_oid.lower() != expected.lower():
-        return (
-            {
-                "exit_code": 1,
-                "ci_green": False,
-                "pr_number": pr_number,
-                "error": f"headRefOid_mismatch: expected {expected}, got {head_ref_oid}",
-                "dry_run": False,
-            },
-            "",
-            meta,
-        )
-
-    if allow_merged and pr_state == "MERGED":
-        return None, head_ref_oid, meta
-
-    rollup = payload.get("statusCheckRollup")
-    if not isinstance(rollup, list):
-        return (
-            {
-                "exit_code": 1,
-                "ci_green": False,
-                "pr_number": pr_number,
-                "error": "missing or invalid statusCheckRollup in gh pr view response",
-                "dry_run": False,
-            },
-            "",
-            meta,
-        )
-
-    for entry in rollup:
-        if not isinstance(entry, dict):
-            return (
-                {
-                    "exit_code": 1,
-                    "ci_green": False,
-                    "pr_number": pr_number,
-                    "error": "invalid statusCheckRollup entry (expected dict)",
-                    "dry_run": False,
-                },
-                "",
-                meta,
-            )
-        status = str(entry.get("status") or "").strip().upper()
-        conclusion = str(entry.get("conclusion") or "").strip().upper()
-        name = str(entry.get("name") or entry.get("context") or "unknown")
-        if status != "COMPLETED" or conclusion not in _ALLOWED_CI_CONCLUSIONS:
-            return (
-                {
-                    "exit_code": 1,
-                    "ci_green": False,
-                    "pr_number": pr_number,
-                    "error": (
-                        f"stale_or_failing_ci_check: {name} "
-                        f"status={status or 'MISSING'} conclusion={conclusion or 'MISSING'}"
-                    ),
-                    "dry_run": False,
-                },
-                "",
-                meta,
-            )
-
-    return None, head_ref_oid, meta
 
 
 def _check_pr_ci_and_head(
@@ -328,23 +217,17 @@ def _check_pr_ci_and_head(
     expected_head_sha: str = "",
 ) -> tuple[dict[str, Any] | None, str]:
     """Query PR headRefOid and statusCheckRollup; fail closed on drift or non-green checks."""
-    err_res, head_ref_oid, _ = _inspect_pr_ci_and_head(
-        root, pr_number, expected_head_sha, allow_merged=False
+    return _cell_check_pr_ci_and_head(
+        root,
+        pr_number,
+        expected_head_sha,
+        run_cmd_fn=_run_cmd,
     )
-    return err_res, head_ref_oid
 
 
 def _find_linked_worktrees_for_branch(root: Path, branch_name: str) -> list[Path]:
     """Return non-main linked worktree paths currently holding ``branch_name``."""
-    branch = branch_name.strip()
-    if not branch:
-        return []
-    rc, out, _ = _run_cmd(["git", "worktree", "list", "--porcelain"], cwd=root)
-    if rc != 0 or not out.strip():
-        return []
-    from fractalpus.autopilot.merge_train_v2 import match_worktree_for_branch
-
-    return match_worktree_for_branch(out, branch, repo_root=root)
+    return _cell_find_linked_worktrees_for_branch(root, branch_name, run_cmd_fn=_run_cmd)
 
 
 def _remove_linked_worktrees_and_branch(
@@ -354,68 +237,14 @@ def _remove_linked_worktrees_and_branch(
     *,
     expected_head_sha: str = "",
 ) -> tuple[list[str], list[str]]:
-    """Safely remove clean, HEAD-verified linked worktrees holding ``branch_name``,
-    then delete the local branch only when zero warnings occurred.
-
-    Never invokes ``git worktree remove --force``.
-    """
-    cleaned: list[str] = []
-    warnings: list[str] = []
-    expected = expected_head_sha.strip().lower()
-    for wt_path in linked_worktrees:
-        if not expected:
-            warnings.append(
-                f"worktree_unverified_head({wt_path}): missing expected/PR head SHA; preserving worktree"
-            )
-            continue
-
-        rc_head, out_head, err_head = _run_cmd(
-            ["git", "-C", str(wt_path), "rev-parse", "HEAD"],
-            cwd=root,
-        )
-        actual_head = out_head.strip().lower()
-        if rc_head != 0 or not actual_head:
-            warnings.append(
-                f"worktree_head_check_failed({wt_path}): {err_head or out_head or 'unable to read HEAD'}"
-            )
-            continue
-        if not (
-            actual_head == expected
-            or actual_head.startswith(expected)
-            or expected.startswith(actual_head)
-        ):
-            warnings.append(
-                f"worktree_head_mismatch({wt_path}): expected {expected_head_sha.strip()}, got {out_head.strip()}"
-            )
-            continue
-
-        rc_st, out_st, err_st = _run_cmd(
-            ["git", "-C", str(wt_path), "status", "--porcelain"],
-            cwd=root,
-        )
-        if rc_st != 0:
-            warnings.append(
-                f"worktree_status_check_failed({wt_path}): {err_st or out_st or 'status failed'}"
-            )
-            continue
-        if out_st.strip():
-            warnings.append(
-                f"worktree_dirty_preserved({wt_path}): uncommitted or untracked changes present"
-            )
-            continue
-
-        rc_rm, out_rm, err_rm = _run_cmd(["git", "worktree", "remove", str(wt_path)], cwd=root)
-        if rc_rm == 0:
-            cleaned.append(str(wt_path))
-        else:
-            warnings.append(f"worktree_remove({wt_path}): {err_rm or out_rm}")
-
-    branch = branch_name.strip()
-    if branch and not warnings:
-        rc_br, out_br, err_br = _run_cmd(["git", "branch", "-d", branch], cwd=root)
-        if rc_br != 0 and "not found" not in (err_br or out_br).lower():
-            warnings.append(f"branch_delete({branch}): {err_br or out_br}")
-    return cleaned, warnings
+    """Safely remove clean, HEAD-verified linked worktrees holding ``branch_name``."""
+    return _cell_remove_linked_worktrees_and_branch(
+        root,
+        branch_name,
+        linked_worktrees,
+        expected_head_sha=expected_head_sha,
+        run_cmd_fn=_run_cmd,
+    )
 
 
 def _fleet_merge_validate_ci(
@@ -426,97 +255,20 @@ def _fleet_merge_validate_ci(
     expected_ci_status_sha256: str = "",
     expected_head_sha: str = "",
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    if ci_status_file:
-        status_path = Path(ci_status_file)
-        if not status_path.is_absolute():
-            status_path = root / status_path
-        if not status_path.is_file():
-            return {"exit_code": 1, "error": f"ci_status_file not found: {status_path}"}
-        if expected_ci_status_sha256.strip():
-            freshness = FreshnessGate.check(status_path, expected_ci_status_sha256)
-            if freshness.status != FreshnessStatus.FRESH:
-                return {
-                    "exit_code": 1,
-                    "ci_green": False,
-                    "pr_number": pr_number,
-                    "error": (
-                        f"ci_status_file freshness check failed: {freshness.status.value} "
-                        f"(expected={freshness.expected_hash}, actual={freshness.actual_hash})"
-                    ),
-                    "dry_run": bool(dry_run),
-                }
-        try:
-            data = json.loads(status_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return {
-                "exit_code": 1,
-                "ci_green": False,
-                "pr_number": pr_number,
-                "error": f"invalid ci_status_file {status_path}: {exc}",
-                "dry_run": bool(dry_run),
-            }
-        if not isinstance(data, dict):
-            return {
-                "exit_code": 1,
-                "ci_green": False,
-                "pr_number": pr_number,
-                "error": f"invalid ci_status_file {status_path}: expected JSON object, got {type(data).__name__}",
-                "dry_run": bool(dry_run),
-            }
-        raw_ci = data.get("ci_green")
-        if not isinstance(raw_ci, bool):
-            return {
-                "exit_code": 1,
-                "ci_green": False,
-                "pr_number": pr_number,
-                "error": f"invalid 'ci_green' in {status_path}: must be bool, got {type(raw_ci).__name__}",
-                "dry_run": bool(dry_run),
-            }
-        ci_green = raw_ci
-        return {
-            "exit_code": 0 if ci_green else 1,
-            "ci_green": ci_green,
-            "pr_number": pr_number,
-            "dry_run": bool(dry_run),
-            "planned_actions": [
-                f"gh pr view {pr_number} --json state,headRefName,headRefOid,statusCheckRollup"
-            ]
-            if dry_run
-            else [],
-        }
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "ci_green": True,
-            "pr_number": pr_number,
-            "dry_run": True,
-            "planned_actions": [
-                f"gh pr view {pr_number} --json state,headRefName,headRefOid,statusCheckRollup"
-            ],
-        }
-
-    err_res, head_ref_oid, pr_meta = _inspect_pr_ci_and_head(
-        root, pr_number, expected_head_sha, allow_merged=True
+    return _cell_fleet_merge_validate_ci(
+        repo_root=repo_root,
+        pr_number=pr_number,
+        ci_status_file=ci_status_file,
+        expected_ci_status_sha256=expected_ci_status_sha256,
+        expected_head_sha=expected_head_sha,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        inspect_pr_ci_and_head_fn=_inspect_pr_ci_and_head,
+        **extra,
     )
-    if err_res is not None:
-        return err_res
-    return {
-        "exit_code": 0,
-        "ci_green": True,
-        "pr_number": pr_number,
-        "head_ref_oid": head_ref_oid,
-        "head_ref_name": pr_meta.get("head_ref_name", ""),
-        "already_merged": bool(pr_meta.get("already_merged", False)),
-        "dry_run": False,
-    }
 
 
 def _fleet_merge_squash_and_pull(
@@ -528,236 +280,23 @@ def _fleet_merge_squash_and_pull(
     expected_head_sha: str = "",
     skip_local_pull: bool = False,
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    planned = [f"gh pr merge {pr_number} --squash"]
-    if not skip_local_pull:
-        planned.extend(
-            [
-                f"git checkout {base_branch}",
-                f"git pull --ff-only origin {base_branch}",
-            ]
-        )
-    if dry_run:
-        dry_res: dict[str, Any] = {
-            "exit_code": 0,
-            "merged_sha": "dry-run-sha",
-            "merge_commit_sha": "dry-run-sha",
-            "pr_number": pr_number,
-            "dry_run": True,
-            "planned_actions": planned,
-        }
-        if skip_local_pull:
-            dry_res["local_pull_skipped"] = True
-            dry_res["local_pull_skipped_reason"] = "skip_local_pull_requested"
-        return dry_res
-
-    # For real PR merges (pr_number > 0), expected_head_sha is the PR's headRefOid
-    # (verified strictly by _inspect_pr_ci_and_head below and on linked worktrees),
-    # not the local repo_root checkout HEAD (typically `main`).
-    expected = expected_head_sha.strip()
-    if expected and pr_number <= 0:
-        rc_local, out_local, err_local = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
-        if rc_local != 0 or not out_local.strip():
-            return {
-                "exit_code": rc_local or 1,
-                "error": err_local or out_local or "unable to determine local HEAD SHA",
-                "dry_run": False,
-            }
-        actual_head = out_local.strip()
-        expected_lower = expected.lower()
-        actual_lower = actual_head.lower()
-        if not (
-            actual_lower == expected_lower
-            or actual_lower.startswith(expected_lower)
-            or expected_lower.startswith(actual_lower)
-        ):
-            return {
-                "exit_code": 1,
-                "error": f"head_sha_mismatch: expected {expected}, got {actual_head}",
-                "dry_run": False,
-            }
-
-    err_res, pr_head_oid, pr_meta = _inspect_pr_ci_and_head(
-        root, pr_number, expected_head_sha, allow_merged=True
+    return _cell_fleet_merge_squash_and_pull(
+        repo_root=repo_root,
+        pr_number=pr_number,
+        base_branch=base_branch,
+        head_sha=head_sha,
+        expected_head_sha=expected_head_sha,
+        skip_local_pull=skip_local_pull,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        inspect_pr_ci_and_head_fn=_inspect_pr_ci_and_head,
+        find_linked_worktrees_fn=_find_linked_worktrees_for_branch,
+        remove_linked_worktrees_fn=_remove_linked_worktrees_and_branch,
+        **extra,
     )
-    if err_res is not None:
-        return err_res
-
-    head_ref_name = str(pr_meta.get("head_ref_name") or "").strip()
-    already_merged = bool(pr_meta.get("already_merged", False))
-    expected_wt_sha = expected_head_sha.strip() or head_sha.strip() or pr_head_oid
-    resolved_head_sha = head_sha.strip() or pr_head_oid
-    linked_worktrees = _find_linked_worktrees_for_branch(root, head_ref_name) if head_ref_name else []
-    cleaned_worktrees: list[str] = []
-    cleanup_warnings: list[str] = []
-
-    if already_merged:
-        if linked_worktrees or head_ref_name:
-            cleaned_worktrees, cleanup_warnings = _remove_linked_worktrees_and_branch(
-                root,
-                head_ref_name,
-                linked_worktrees,
-                expected_head_sha=expected_wt_sha,
-            )
-    else:
-        if linked_worktrees:
-            # Remove linked worktrees BEFORE branch deletion and omit `--delete-branch`
-            # on `gh pr merge` so gh never fails post-merge on a locked worktree branch.
-            merge_cmd = [
-                "gh",
-                "pr",
-                "merge",
-                str(pr_number),
-                "--squash",
-                "--match-head-commit",
-                resolved_head_sha,
-            ]
-        else:
-            merge_cmd = [
-                "gh",
-                "pr",
-                "merge",
-                str(pr_number),
-                "--squash",
-                "--delete-branch",
-                "--match-head-commit",
-                resolved_head_sha,
-            ]
-        rc, out, err_txt = _run_cmd(merge_cmd, cwd=root)
-        if rc != 0:
-            combined = f"{err_txt}\n{out}".lower()
-            if any(marker in combined for marker in _ALREADY_MERGED_OR_WORKTREE_MARKERS):
-                # Confirm the PR is genuinely MERGED on GitHub before treating local cleanup as non-fatal.
-                rc_v, out_v, _ = _run_cmd(
-                    ["gh", "pr", "view", str(pr_number), "--json", "state,headRefName,headRefOid"],
-                    cwd=root,
-                )
-                confirmed_merged = False
-                if rc_v == 0 and out_v.strip():
-                    try:
-                        vdata = json.loads(out_v)
-                        if isinstance(vdata, dict):
-                            confirmed_merged = str(vdata.get("state") or "").strip().upper() == "MERGED"
-                            v_head_oid = str(vdata.get("headRefOid") or "").strip()
-                            if not head_ref_name:
-                                head_ref_name = str(vdata.get("headRefName") or "").strip()
-                            if not expected_wt_sha:
-                                expected_wt_sha = v_head_oid
-                            recovery_expected_sha = expected or resolved_head_sha
-                            if confirmed_merged and recovery_expected_sha:
-                                if not v_head_oid:
-                                    return {
-                                        "exit_code": 1,
-                                        "error": "missing headRefOid in gh pr view response during merge recovery",
-                                        "dry_run": False,
-                                    }
-                                if v_head_oid.lower() != recovery_expected_sha.lower():
-                                    return {
-                                        "exit_code": 1,
-                                        "error": f"headRefOid_mismatch: expected {recovery_expected_sha}, got {v_head_oid}",
-                                        "dry_run": False,
-                                    }
-                    except json.JSONDecodeError:
-                        confirmed_merged = False
-                if confirmed_merged:
-                    already_merged = True
-                    linked_worktrees = (
-                        _find_linked_worktrees_for_branch(root, head_ref_name)
-                        if head_ref_name
-                        else []
-                    )
-                    cleaned_worktrees, post_warnings = _remove_linked_worktrees_and_branch(
-                        root,
-                        head_ref_name,
-                        linked_worktrees,
-                        expected_head_sha=expected_wt_sha,
-                    )
-                    cleanup_warnings.append(
-                        f"post_merge_cleanup_warning: {(err_txt or out).strip()}"
-                    )
-                    cleanup_warnings.extend(post_warnings)
-                else:
-                    return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-            else:
-                return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-        elif linked_worktrees:
-            cleaned_worktrees, cleanup_warnings = _remove_linked_worktrees_and_branch(
-                root,
-                head_ref_name,
-                linked_worktrees,
-                expected_head_sha=resolved_head_sha or expected_wt_sha,
-            )
-
-    local_pull_skipped_reason: str | None = None
-    if skip_local_pull:
-        local_pull_skipped_reason = "skip_local_pull_requested"
-    else:
-        rc_st, st_out, _err_st = _run_cmd(["git", "status", "--porcelain"], cwd=root)
-        if rc_st == 0 and st_out.strip():
-            local_pull_skipped_reason = "dirty_worktree"
-        else:
-            rc_br, br_out, _err_br = _run_cmd(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root
-            )
-            cur_branch = br_out.strip()
-            if rc_br == 0 and cur_branch and cur_branch != base_branch:
-                local_pull_skipped_reason = f"non_main_branch:{cur_branch}"
-
-    if local_pull_skipped_reason is not None:
-        merged_sha = resolved_head_sha or expected_head_sha.strip() or head_sha.strip()
-        if not merged_sha:
-            rc_sha, sha_out, _err_sha = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
-            if rc_sha == 0 and sha_out.strip():
-                merged_sha = sha_out.strip()
-        result_payload: dict[str, Any] = {
-            "exit_code": 0,
-            "merged_sha": merged_sha,
-            "merge_commit_sha": merged_sha,
-            "pr_number": pr_number,
-            "already_merged": already_merged,
-            "dry_run": False,
-            "local_pull_skipped": True,
-            "local_pull_skipped_reason": local_pull_skipped_reason,
-        }
-        if cleaned_worktrees:
-            result_payload["cleaned_worktrees"] = cleaned_worktrees
-        if cleanup_warnings:
-            result_payload["partial_cleanup_warning"] = "; ".join(cleanup_warnings)
-        return result_payload
-
-    rc_co, out_co, err_co = _run_cmd(["git", "checkout", base_branch], cwd=root)
-    if rc_co != 0:
-        return {"exit_code": rc_co, "error": err_co or out_co, "dry_run": False}
-
-    rc_pull, out_pull, err_pull = _run_cmd(
-        ["git", "pull", "--ff-only", "origin", base_branch], cwd=root
-    )
-    if rc_pull != 0:
-        return {"exit_code": rc_pull, "error": err_pull or out_pull, "dry_run": False}
-
-    rc_sha, sha_out, err_sha = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
-    if rc_sha != 0 or not sha_out.strip():
-        return {"exit_code": rc_sha or 1, "error": err_sha or "failed to resolve HEAD SHA", "dry_run": False}
-    merged_sha = sha_out.strip()
-    result_payload: dict[str, Any] = {
-        "exit_code": 0,
-        "merged_sha": merged_sha,
-        "merge_commit_sha": merged_sha,
-        "pr_number": pr_number,
-        "already_merged": already_merged,
-        "dry_run": False,
-    }
-    if cleaned_worktrees:
-        result_payload["cleaned_worktrees"] = cleaned_worktrees
-    if cleanup_warnings:
-        result_payload["partial_cleanup_warning"] = "; ".join(cleanup_warnings)
-    return result_payload
 
 
 def _fleet_merge_cleanup_and_retire(
@@ -768,82 +307,19 @@ def _fleet_merge_cleanup_and_retire(
     sub_issues: list[Any] | None = None,
     merged_sha: str = "",
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    issues = list(sub_issues or [])
-    planned = [f"comment merged SHA {merged_sha} on issue #{i}" for i in issues]
-    if worktree_path:
-        planned.append(f"git worktree remove {worktree_path}")
-    if lane_id:
-        planned.append(
-            f"fractalpus bus retire --conversation-id {lane_id} --archive --no-recursive --no-reap-orphans"
-        )
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "retired_lane": lane_id,
-            "cleaned_worktree": worktree_path,
-            "dry_run": True,
-            "planned_actions": planned,
-        }
-
-    commented_issues: list[Any] = []
-    for issue in issues:
-        rc, out, err_txt = _run_cmd(
-            ["gh", "issue", "comment", str(issue), "--body", f"Merged in {merged_sha}"],
-            cwd=root,
-        )
-        if rc != 0:
-            return {
-                "exit_code": rc,
-                "error": err_txt or out,
-                "commented_issues": commented_issues,
-                "failed_issue": issue,
-                "dry_run": False,
-            }
-        commented_issues.append(issue)
-    if worktree_path:
-        wt_p = Path(worktree_path)
-        if not wt_p.is_absolute():
-            wt_p = root / wt_p
-        if wt_p.exists():
-            rc, out, err_txt = _run_cmd(["git", "worktree", "remove", worktree_path], cwd=root)
-            if rc != 0:
-                return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-    if lane_id:
-        clean_lane = str(lane_id).strip()
-        if clean_lane.startswith("--conversation-id"):
-            clean_lane = clean_lane[len("--conversation-id") :].strip()
-        rc, out, err_txt = _run_cmd(
-            [
-                sys.executable,
-                "-m",
-                "fractalpus",
-                "bus",
-                "retire",
-                "--conversation-id",
-                clean_lane,
-                "--archive",
-                "--no-recursive",
-                "--no-reap-orphans",
-            ],
-            cwd=root,
-        )
-        if rc != 0:
-            return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-
-    return {
-        "exit_code": 0,
-        "retired_lane": lane_id,
-        "cleaned_worktree": worktree_path,
-        "dry_run": False,
-    }
+    return _cell_fleet_merge_cleanup_and_retire(
+        repo_root=repo_root,
+        worktree_path=worktree_path,
+        lane_id=lane_id,
+        sub_issues=sub_issues,
+        merged_sha=merged_sha,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_ci_inspect_and_classify(
@@ -852,40 +328,17 @@ def _fleet_ci_inspect_and_classify(
     run_id: str = "",
     log_path: str = "",
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    log_text = ""
-    if log_path:
-        lp = Path(log_path)
-        if not lp.is_absolute():
-            lp = root / lp
-        if not lp.is_file():
-            return {"exit_code": 1, "error": f"log_path not found: {lp}"}
-        log_text = lp.read_text(encoding="utf-8", errors="replace")
-    elif not dry_run and run_id:
-        rc, out, err_txt = _run_cmd(["gh", "run", "view", str(run_id), "--log-failed"], cwd=root)
-        if rc != 0:
-            return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-        log_text = out
-
-    lower = log_text.lower()
-    flaky_markers = ("timeout", "timed out", "rate limit", "econnreset", "connection reset", "temporarily unavailable")
-    is_flaky = any(m in lower for m in flaky_markers)
-    classification = "flaky" if is_flaky else "deterministic"
-
-    return {
-        "exit_code": 0,
-        "run_id": run_id,
-        "classification": classification,
-        "recommended_action": "gh run rerun --failed" if is_flaky else "fix_code_and_push",
-        "dry_run": bool(dry_run),
-        "planned_actions": [f"gh run view {run_id} --log-failed"] if dry_run else [],
-    }
+    return _cell_fleet_ci_inspect_and_classify(
+        repo_root=repo_root,
+        run_id=run_id,
+        log_path=log_path,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_ci_unblock_action(
@@ -894,43 +347,17 @@ def _fleet_ci_unblock_action(
     run_id: str = "",
     classification: str = "deterministic",
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    planned = [f"gh run rerun {run_id} --failed"] if classification == "flaky" else [f"emit unblock receipt for {run_id}"]
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "run_id": run_id,
-            "classification": classification,
-            "action_taken": "planned_only",
-            "dry_run": True,
-            "planned_actions": planned,
-        }
-
-    if classification == "flaky" and run_id:
-        rc, out, err_txt = _run_cmd(["gh", "run", "rerun", str(run_id), "--failed"], cwd=root)
-        if rc != 0:
-            return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-        return {
-            "exit_code": 0,
-            "run_id": run_id,
-            "classification": classification,
-            "action_taken": "rerun_triggered",
-            "dry_run": False,
-        }
-
-    return {
-        "exit_code": 0,
-        "run_id": run_id,
-        "classification": classification,
-        "action_taken": "deterministic_report_emitted",
-        "dry_run": False,
-    }
+    return _cell_fleet_ci_unblock_action(
+        repo_root=repo_root,
+        run_id=run_id,
+        classification=classification,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_seed_create_epic_tree(
@@ -940,88 +367,18 @@ def _fleet_seed_create_epic_tree(
     sub_issue_titles: list[Any] | None = None,
     labels: list[Any] | None = None,
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    subs = [str(s) for s in (sub_issue_titles or [])]
-    lbls = [str(lbl) for lbl in (labels or [])]
-    planned = [f"create epic: {epic_title} labels={lbls}"] + [f"create sub-issue: {s}" for s in subs]
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "epic_title": epic_title,
-            "sub_issue_count": len(subs),
-            "dry_run": True,
-            "planned_actions": planned,
-        }
-
-    # Live execution via gh issue create (fail-closed if gh fails)
-    cmd = ["gh", "issue", "create", "--title", epic_title, "--body", f"Epic: {epic_title}"]
-    for lbl in lbls:
-        cmd.extend(["--label", lbl])
-    rc, out, err_txt = _run_cmd(cmd, cwd=root)
-    if rc != 0:
-        return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-
-    epic_url = out.strip()
-    epic_ref = epic_url.rstrip("/").split("/")[-1] or epic_url
-    created_subs: list[str] = []
-    for sub_title in subs:
-        rc_sub, out_sub, err_sub = _run_cmd(
-            ["gh", "issue", "create", "--title", str(sub_title), "--body", f"Sub-issue of {epic_url}"],
-            cwd=root,
-        )
-        if rc_sub != 0:
-            return {
-                "exit_code": rc_sub,
-                "error": err_sub or out_sub,
-                "epic_title": epic_title,
-                "epic_url": epic_url,
-                "sub_issue_count": len(created_subs),
-                "created_sub_issues": created_subs,
-                "dry_run": False,
-            }
-        sub_url = out_sub.strip()
-        sub_ref = sub_url.rstrip("/").split("/")[-1] or sub_url
-        rc_link, out_link, err_link = _run_cmd(
-            [
-                sys.executable,
-                "-m",
-                "fractalpus",
-                "board",
-                "link",
-                "--epic",
-                epic_ref,
-                "--issue",
-                sub_ref,
-            ],
-            cwd=root,
-        )
-        if rc_link != 0:
-            return {
-                "exit_code": rc_link,
-                "error": err_link or out_link,
-                "epic_title": epic_title,
-                "epic_url": epic_url,
-                "sub_issue_count": len(created_subs),
-                "created_sub_issues": created_subs,
-                "dry_run": False,
-            }
-        created_subs.append(sub_url)
-
-    return {
-        "exit_code": 0,
-        "epic_title": epic_title,
-        "epic_url": epic_url,
-        "sub_issue_count": len(created_subs),
-        "created_sub_issues": created_subs,
-        "dry_run": False,
-    }
+    return _cell_fleet_seed_create_epic_tree(
+        repo_root=repo_root,
+        epic_title=epic_title,
+        sub_issue_titles=sub_issue_titles,
+        labels=labels,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_seed_audit_board(
@@ -1029,59 +386,16 @@ def _fleet_seed_audit_board(
     repo_root: str,
     audit_json_path: str = "",
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    if audit_json_path:
-        ap = Path(audit_json_path)
-        if not ap.is_absolute():
-            ap = root / ap
-        if not ap.is_file():
-            return {"exit_code": 1, "error": f"audit_json_path not found: {ap}"}
-        try:
-            data = json.loads(ap.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            return {"exit_code": 1, "error": f"invalid audit JSON: {exc}"}
-        p0_count, p0_err = _extract_p0_count(data)
-        if p0_err is not None or p0_count is None:
-            return {"exit_code": 1, "error": p0_err or "invalid p0_count"}
-        return {
-            "exit_code": 0 if p0_count == 0 else 1,
-            "p0_count": p0_count,
-            "dry_run": bool(dry_run),
-            "planned_actions": ["fractalpus board audit --json"] if dry_run else [],
-        }
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "p0_count": 0,
-            "dry_run": True,
-            "planned_actions": ["fractalpus board audit --json"],
-        }
-
-    rc, out, err_txt = _run_cmd(
-        [sys.executable, "-m", "fractalpus", "board", "audit", "--json"],
-        cwd=root,
+    return _cell_fleet_seed_audit_board(
+        repo_root=repo_root,
+        audit_json_path=audit_json_path,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
     )
-    if rc != 0:
-        return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-    try:
-        parsed = json.loads(out)
-    except json.JSONDecodeError as exc:
-        return {"exit_code": 1, "error": f"invalid audit JSON from board audit: {exc}", "dry_run": False}
-    p0_count, p0_err = _extract_p0_count(parsed)
-    if p0_err is not None or p0_count is None:
-        return {"exit_code": 1, "error": p0_err or "invalid p0_count", "dry_run": False}
-    return {
-        "exit_code": 0 if p0_count == 0 else 1,
-        "p0_count": p0_count,
-        "dry_run": False,
-    }
 
 
 def _fleet_retire_verify_done(
@@ -1091,71 +405,17 @@ def _fleet_retire_verify_done(
     slot: str = "",
     conversation_id: str = "",
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    if not done_json_path:
-        if dry_run:
-            return {
-                "exit_code": 0,
-                "done_valid": True,
-                "dry_run": True,
-                "planned_actions": ["verify DONE.json"],
-            }
-        return {"exit_code": 1, "error": "done_json_path is required"}
-
-    dp = Path(done_json_path)
-    if not dp.is_absolute():
-        dp = root / dp
-    if not dp.is_file():
-        return {"exit_code": 1, "error": f"DONE.json not found: {dp}"}
-    try:
-        data = json.loads(dp.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        return {"exit_code": 1, "error": f"invalid DONE.json: {exc}"}
-    if not isinstance(data, dict) or not data.get("status"):
-        return {"exit_code": 1, "error": "DONE.json missing required 'status' field"}
-
-    raw_status = str(data.get("status", "")).strip().lower()
-    if raw_status not in {"completed", "done", "success"}:
-        return {
-            "exit_code": 1,
-            "done_valid": False,
-            "status": str(data.get("status")),
-            "error": f"DONE.json status {data.get('status')!r} is not an approved terminal status",
-        }
-
-    if slot:
-        done_slot = str(data.get("slot", "")).strip()
-        if done_slot != str(slot).strip():
-            return {
-                "exit_code": 1,
-                "done_valid": False,
-                "status": str(data.get("status")),
-                "error": f"DONE.json slot {done_slot!r} does not match expected {slot!r}",
-            }
-
-    if conversation_id:
-        done_cid = str(data.get("conversation_id", "")).strip()
-        if done_cid != str(conversation_id).strip():
-            return {
-                "exit_code": 1,
-                "done_valid": False,
-                "status": str(data.get("status")),
-                "error": f"DONE.json conversation_id {done_cid!r} does not match expected {conversation_id!r}",
-            }
-
-    return {
-        "exit_code": 0,
-        "done_valid": True,
-        "status": str(data.get("status")),
-        "dry_run": bool(dry_run),
-        "planned_actions": [f"verify {dp}"] if dry_run else [],
-    }
+    return _cell_fleet_retire_verify_done(
+        repo_root=repo_root,
+        done_json_path=done_json_path,
+        slot=slot,
+        conversation_id=conversation_id,
+        dry_run=dry_run,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_retire_lane_and_prune(
@@ -1165,423 +425,22 @@ def _fleet_retire_lane_and_prune(
     worktree_path: str = "",
     force: bool = False,
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    clean_lane_id = str(lane_id or "").strip()
-    if clean_lane_id.startswith("--conversation-id"):
-        clean_lane_id = clean_lane_id[len("--conversation-id") :].strip()
-
-    planned = [
-        f"fractalpus bus retire --conversation-id {clean_lane_id} --archive --no-recursive --no-reap-orphans"
-    ]
-    if worktree_path:
-        planned.append(f"confirm worktree cleanup: {worktree_path}")
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "retired_lane": clean_lane_id,
-            "worktree_cleaned": True,
-            "dry_run": True,
-            "planned_actions": planned,
-        }
-
-    if not clean_lane_id:
-        return {"exit_code": 2, "error": "lane_id is required for --conversation-id", "dry_run": False}
-
-    rc, out, err_txt = _run_cmd(
-        [
-            sys.executable,
-            "-m",
-            "fractalpus",
-            "bus",
-            "retire",
-            "--conversation-id",
-            clean_lane_id,
-            "--archive",
-            "--no-recursive",
-            "--no-reap-orphans",
-        ],
-        cwd=root,
+    return _cell_fleet_retire_lane_and_prune(
+        repo_root=repo_root,
+        lane_id=lane_id,
+        worktree_path=worktree_path,
+        force=force,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
     )
-    if rc != 0:
-        return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-
-    wt_cleaned = True
-    forced_ephemeral_cleanup = False
-    if worktree_path:
-        wt_p = Path(worktree_path)
-        if not wt_p.is_absolute():
-            wt_p = (root / wt_p).resolve()
-        else:
-            wt_p = wt_p.resolve()
-        if wt_p.exists() and wt_p.is_dir():
-            safe_ephemeral: list[str] = []
-            rc_st, out_st, err_st = _run_cmd(["git", "status", "--porcelain"], cwd=wt_p)
-            if rc_st != 0:
-                if not force:
-                    return {
-                        "exit_code": 1,
-                        "error": err_st or out_st or "git status --porcelain failed",
-                        "reason": "git_status_failed",
-                        "retired_lane": clean_lane_id,
-                        "worktree_cleaned": False,
-                        "dry_run": False,
-                    }
-            else:
-                safe_ephemeral, unsafe_dirty = _classify_worktree_dirty_entries(out_st)
-                if unsafe_dirty and not force:
-                    return {
-                        "exit_code": 1,
-                        "error": (
-                            "refusing to remove worktree with unsafe dirty entries: "
-                            + ", ".join(unsafe_dirty)
-                        ),
-                        "reason": "uncommitted_tracked_changes",
-                        "retired_lane": clean_lane_id,
-                        "worktree_cleaned": False,
-                        "dry_run": False,
-                    }
-
-            if not force:
-                has_unpushed = False
-                unpushed_detail = ""
-                rc_up, out_up, _ = _run_cmd(
-                    ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-                    cwd=wt_p,
-                )
-                if rc_up == 0 and out_up.strip():
-                    upstream_ref = out_up.strip()
-                    rc_cnt, out_cnt, _ = _run_cmd(
-                        ["git", "rev-list", "--count", "@{u}..HEAD"],
-                        cwd=wt_p,
-                    )
-                    if rc_cnt == 0:
-                        try:
-                            ahead = int(out_cnt.strip() or "0")
-                        except ValueError:
-                            ahead = 0
-                        if ahead > 0:
-                            has_unpushed = True
-                            unpushed_detail = f"{ahead} unpushed commit(s) ahead of {upstream_ref}"
-                else:
-                    existing_bases: list[str] = []
-                    for candidate in ("origin/main", "main", "master"):
-                        rc_ref, _, _ = _run_cmd(
-                            ["git", "rev-parse", "--verify", candidate],
-                            cwd=wt_p,
-                        )
-                        if rc_ref == 0:
-                            existing_bases.append(candidate)
-                    if existing_bases:
-                        is_ancestor = False
-                        for base_ref in existing_bases:
-                            rc_anc, _, _ = _run_cmd(
-                                ["git", "merge-base", "--is-ancestor", "HEAD", base_ref],
-                                cwd=wt_p,
-                            )
-                            if rc_anc == 0:
-                                is_ancestor = True
-                                break
-                        if not is_ancestor:
-                            has_unpushed = True
-                            unpushed_detail = (
-                                f"HEAD is not merged into any base ref ({', '.join(existing_bases)})"
-                            )
-                if has_unpushed:
-                    return {
-                        "exit_code": 1,
-                        "error": f"refusing to remove worktree with unpushed commits: {unpushed_detail}",
-                        "reason": "unpushed_commits",
-                        "retired_lane": clean_lane_id,
-                        "worktree_cleaned": False,
-                        "dry_run": False,
-                    }
-
-            forced_ephemeral_cleanup = bool(safe_ephemeral or force)
-            remove_cmd = (
-                ["git", "worktree", "remove", "--force", str(wt_p)]
-                if forced_ephemeral_cleanup
-                else ["git", "worktree", "remove", str(wt_p)]
-            )
-            rc_wt, out_wt, err_wt = _run_cmd(remove_cmd, cwd=root)
-            if rc_wt != 0:
-                return {
-                    "exit_code": rc_wt,
-                    "error": err_wt or out_wt,
-                    "retired_lane": clean_lane_id,
-                    "worktree_cleaned": False,
-                    "dry_run": False,
-                }
-            _run_cmd(["git", "worktree", "prune"], cwd=root)
-        wt_cleaned = not wt_p.exists()
-    return {
-        "exit_code": 0 if wt_cleaned else 1,
-        "retired_lane": clean_lane_id,
-        "worktree_cleaned": wt_cleaned,
-        "forced_ephemeral_cleanup": forced_ephemeral_cleanup,
-        "dry_run": False,
-    }
-
-
-_SYS_PATH_MUTATION_TEST = "tests/test_no_sys_path_mutations.py"
-_BARE_SCRIPTS_IMPORT_TEST = "tests/test_no_bare_scripts_import.py"
-_PACKAGING_HYGIENE_TEST = "tests/test_packaging_and_hygiene.py"
-_PRE_PR_INVARIANT_TESTS: tuple[str, ...] = (
-    _SYS_PATH_MUTATION_TEST,
-    _BARE_SCRIPTS_IMPORT_TEST,
-)
-
-
-def _resolve_pre_pr_pytest_targets(
-    root: Path,
-    pytest_targets: list[Any] | None,
-    base_ref: str = "origin/main",
-) -> list[str]:
-    """Build ordered, deduplicated pytest targets including always-on static invariants."""
-    raw_targets = [str(t) for t in (pytest_targets or []) if str(t).strip()]
-    resolved: list[str] = []
-    seen: set[str] = set()
-
-    def _add(target: str) -> None:
-        key = _norm_rel_test_path(target)
-        if key and key not in seen:
-            seen.add(key)
-            resolved.append(target)
-
-    if raw_targets:
-        for inv_test in (*_PRE_PR_INVARIANT_TESTS, _PACKAGING_HYGIENE_TEST):
-            if (root / inv_test).is_file():
-                _add(inv_test)
-        for target in raw_targets:
-            _add(target)
-        return resolved
-
-    for inv_test in _PRE_PR_INVARIANT_TESTS:
-        if (root / inv_test).is_file():
-            _add(inv_test)
-    if (root / _PACKAGING_HYGIENE_TEST).is_file():
-        _add(_PACKAGING_HYGIENE_TEST)
-
-    if (root / ".git").exists():
-        extra_targets: list[str] = []
-        try:
-            from fractalpus.ci_local import resolve_base_ref
-            from fractalpus.incremental_ci import select_pre_pr_impacted_tests
-
-            resolved_base = resolve_base_ref(root, base_ref)
-            sel = select_pre_pr_impacted_tests(root, base_ref=resolved_base)
-            if not sel.get("fallback_full_suite"):
-                extra_targets = [
-                    str(t) for t in (sel.get("selected_tests") or []) if str(t).strip()
-                ]
-            else:
-                for changed in sel.get("changed_files") or []:
-                    norm_changed = _norm_rel_test_path(str(changed))
-                    if _is_changed_test_file(norm_changed) and (root / norm_changed).is_file():
-                        extra_targets.append(norm_changed)
-        except Exception:  # noqa: BLE001
-            extra_targets = []
-
-        current_test_env = os.environ.get("PYTEST_CURRENT_TEST", "")
-        current_test_file = (
-            _norm_rel_test_path(current_test_env.split("::", 1)[0])
-            if current_test_env
-            else ""
-        )
-        for target in extra_targets:
-            if current_test_file and _norm_rel_test_path(target) == current_test_file:
-                continue
-            _add(target)
-
-    return resolved
-
-
-def _build_pytest_command(
-    root: Path,
-    resolved_targets: list[str],
-    *,
-    has_xdist_fn: Callable[[], bool],
-) -> list[str] | None:
-    """Build a spoof-resistant pytest invocation, or ``None`` when no verified runner exists."""
-    abs_root = str(root.resolve())
-    if _has_installed_pytest(root):
-        extra = (
-            ["-n", "auto", "--dist", "worksteal"]
-            if (resolved_targets and has_xdist_fn() and len(resolved_targets) > 1)
-            else []
-        )
-        return [
-            sys.executable,
-            "-I",
-            "-B",
-            "-c",
-            _ISOLATED_PYTEST_RUNNER_CODE,
-            abs_root,
-            *extra,
-            "-p",
-            "no:cacheprovider",
-            "-q",
-            *resolved_targets,
-        ]
-
-    pytest_bin = _resolve_external_pytest_bin(root)
-    if pytest_bin:
-        cmd = [pytest_bin, "-p", "no:cacheprovider"]
-        if not _consumer_configures_pytest_pythonpath(root):
-            cmd.extend(["-o", "pythonpath=."])
-        cmd.extend(["-q", *resolved_targets])
-        return cmd
-
-    # Fail closed: NEVER fall back to bare `python -m pytest` in consumer cwd,
-    # where a local `pytest.py` could spoof imports and exit 0 without running tests.
-    return None
-
-
-def _detect_consumer_test_checks(
-    root: Path,
-    resolved_targets: list[str],
-    *,
-    skip_pytest: bool,
-    has_xdist_fn: Callable[[], bool],
-) -> list[tuple[str, list[str]]]:
-    """Build language/stack-appropriate test checks for Fractalpus or polyglot consumer repos."""
-    test_checks: list[tuple[str, list[str]]] = []
-
-    if not skip_pytest and (resolved_targets or _has_python_tests(root)):
-        pytest_cmd = _build_pytest_command(
-            root,
-            resolved_targets,
-            has_xdist_fn=has_xdist_fn,
-        )
-        # Empty cmd list signals explicitly unavailable pytest runner (fails closed).
-        test_checks.append(("pytest", pytest_cmd if pytest_cmd is not None else []))
-
-    pkg_json = root / "package.json"
-    if pkg_json.is_file():
-        try:
-            pkg_data = json.loads(pkg_json.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            pkg_data = {}
-        scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
-        test_script = scripts.get("test") if isinstance(scripts, dict) else None
-        if isinstance(test_script, str) and test_script.strip() and not re.fullmatch(
-            r"""echo\s+["']?(?:error:\s*)?no test specified["']?(?:\s*&&\s*exit\s+1)?""",
-            test_script.strip(),
-            re.IGNORECASE,
-        ):
-            # A declared test is required even without local dependencies or npm.
-            test_checks.append(("npm_test", [shutil.which("npm") or "npm", "test"]))
-
-    if (root / "Cargo.toml").is_file():
-        cargo_bin = shutil.which("cargo")
-        if cargo_bin:
-            test_checks.append(("cargo_test", [cargo_bin, "test"]))
-
-    if (root / "go.mod").is_file():
-        go_bin = shutil.which("go")
-        if go_bin:
-            test_checks.append(("go_test", [go_bin, "test", "./..."]))
-
-    return test_checks
 
 
 def _list_pre_pr_changed_files(root: Path, base_ref: str) -> list[str]:
-    if not (root / ".git").exists():
-        return []
-    rc, out, _ = _run_cmd(
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
-        cwd=root,
-        timeout_s=30.0,
-    )
-    if rc != 0 or not out.strip():
-        return []
-    return [_norm_rel_test_path(line) for line in out.splitlines() if line.strip()]
-
-
-def _resolve_blood_bin(root: Path) -> str | None:
-    found = shutil.which("blood")
-    if found:
-        return found
-    try:
-        from fractalpus.native_blood_runner import resolve_blood_binary
-
-        resolved = resolve_blood_binary(root)
-        if resolved is not None and resolved.is_file():
-            return str(resolved)
-    except (ImportError, OSError, RuntimeError) as exc:
-        logger.debug("resolve_blood_binary failed for %s: %s", root, exc)
-    for rel in (
-        Path("target") / "release" / ("blood.exe" if os.name == "nt" else "blood"),
-        Path("target") / "debug" / ("blood.exe" if os.name == "nt" else "blood"),
-    ):
-        cand = root / rel
-        if cand.is_file():
-            return str(cand)
-    return None
-
-
-def _build_blood_checks(root: Path, changed_files: Sequence[str]) -> list[tuple[str, list[str], Path | None]]:
-    blood_files = [f for f in changed_files if f.endswith(".blood")]
-    if not blood_files:
-        return []
-
-    targets: list[str] = []
-    seen: set[str] = set()
-    resolved_root = root.resolve()
-    for rel in blood_files:
-        file_path = root / rel
-        cur = file_path.parent
-        target: str | None = None
-        while True:
-            if (cur / "package.blood").is_file():
-                try:
-                    rel_pkg = cur.resolve().relative_to(resolved_root)
-                    target = "." if str(rel_pkg) in ("", ".") else str(rel_pkg).replace("\\", "/")
-                except ValueError:
-                    target = str(cur.relative_to(root)).replace("\\", "/") if cur != root else "."
-                break
-            if cur == root or cur.parent == cur:
-                break
-            cur = cur.parent
-        if target is None:
-            if file_path.is_file():
-                target = rel
-            elif (root / "workspace.blood").is_file():
-                target = "."
-        if target is not None and target not in seen:
-            seen.add(target)
-            targets.append(target)
-
-    if not targets:
-        return []
-
-    blood_bin = _resolve_blood_bin(root)
-    if not blood_bin:
-        return [("blood_check", [], None)]
-
-    blood_checks: list[tuple[str, list[str], Path | None]] = []
-    for target in targets:
-        slug = re.sub(r"[^A-Za-z0-9]+", "_", target).strip("_") or "root"
-        check_db_dir = (resolved_root / ".ops" / "blood_pre_pr_db" / f"{slug}_check").resolve()
-        test_db_dir = (resolved_root / ".ops" / "blood_pre_pr_db" / f"{slug}_test").resolve()
-        target_path = resolved_root if target == "." else (root / target).resolve()
-        if target_path.is_dir():
-            pkg_dir = target_path
-            check_cmd = [blood_bin, "check", "--db", str(check_db_dir)]
-            test_cmd = [blood_bin, "test", "--db", str(test_db_dir)]
-        else:
-            pkg_dir = target_path.parent
-            check_cmd = [blood_bin, "check", "--db", str(check_db_dir), target_path.name]
-            test_cmd = [blood_bin, "test", "--db", str(test_db_dir), target_path.name]
-        blood_checks.append((f"blood_check_{slug}", check_cmd, pkg_dir))
-        blood_checks.append((f"blood_test_{slug}", test_cmd, pkg_dir))
-    return blood_checks
+    return _cell_list_pre_pr_changed_files(root, base_ref, run_cmd_fn=_run_cmd)
 
 
 def _fleet_pre_pr_checks(
@@ -1591,269 +450,18 @@ def _fleet_pre_pr_checks(
     pytest_targets: list[Any] | None = None,
     base_ref: str = "origin/main",
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    from fractalpus.ci_local import (
-        has_xdist,
-        resolve_base_ref,
-        resolve_head_sha,
-        write_pre_pr_receipt,
+    return _cell_fleet_pre_pr_checks(
+        repo_root=repo_root,
+        skip_pytest=skip_pytest,
+        pytest_targets=pytest_targets,
+        base_ref=base_ref,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
     )
-
-    total_t0 = time.monotonic()
-    is_git_repo = (root / ".git").exists()
-    effective_base = base_ref.strip() if isinstance(base_ref, str) and base_ref.strip() else "origin/main"
-    resolved_base = resolve_base_ref(root, effective_base) if is_git_repo else effective_base
-    changed_files = _list_pre_pr_changed_files(root, resolved_base) if is_git_repo else []
-    has_blood_changes = any(f.endswith(".blood") for f in changed_files)
-    has_py_changes = any(_is_python_or_packaging_path(f) for f in changed_files)
-    explicit_pytest_targets = [str(t) for t in (pytest_targets or []) if str(t).strip()]
-    skip_python_scans = bool(changed_files) and (not has_py_changes) and (not explicit_pytest_targets)
-
-    resolved_targets = (
-        []
-        if (skip_pytest or skip_python_scans)
-        else _resolve_pre_pr_pytest_targets(root, pytest_targets, base_ref=resolved_base)
-    )
-
-    checks: list[tuple[str, list[str]] | tuple[str, list[str], Path | None]] = []
-    if (root / "scripts" / "oss_shield_check.py").is_file():
-        checks.append(
-            (
-                "oss_shield",
-                [
-                    sys.executable,
-                    "-B",
-                    "scripts/oss_shield_check.py",
-                    "--base",
-                    resolved_base,
-                    "--head",
-                    "HEAD",
-                    "--json",
-                    "--repo",
-                    str(root),
-                ],
-            )
-        )
-
-    if has_blood_changes:
-        checks.extend(_build_blood_checks(root, changed_files))
-
-    checks.extend(
-        _detect_consumer_test_checks(
-            root,
-            resolved_targets,
-            skip_pytest=skip_pytest or skip_python_scans,
-            has_xdist_fn=has_xdist,
-        )
-    )
-
-    if (root / "scripts" / "check_public_hygiene.py").is_file():
-        checks.append(
-            ("public_hygiene", [sys.executable, "-B", "scripts/check_public_hygiene.py", "--repo", str(root)])
-        )
-    if not skip_python_scans and (root / "scripts" / "borax_stub_audit.py").is_file():
-        checks.append(
-            (
-                "borax_stub_audit",
-                [sys.executable, "-B", "scripts/borax_stub_audit.py", "--repo-root", str(root), "--strict", "--json"],
-            )
-        )
-    if not skip_python_scans and (root / "scripts" / "anti_theater_guard.py").is_file():
-        checks.append(
-            (
-                "anti_theater_guard",
-                [
-                    sys.executable,
-                    "-I",
-                    "-B",
-                    "scripts/anti_theater_guard.py",
-                    "--repo-root",
-                    str(root),
-                    "--strict",
-                    "--format",
-                    "json",
-                ],
-            )
-        )
-
-    checks.append(
-        (
-            "immutable_rails",
-            [sys.executable, "-B", "-m", "fractalpus.rsi.immutable_rails", "--self-check", "--json"],
-        )
-    )
-    if is_git_repo:
-        checks.append(("git_diff_check", ["git", "diff", "--check"]))
-        checks.append(("git_diff_stat", ["git", "diff", "--stat"]))
-
-    dynamic_timeout_s = _compute_pre_pr_timeout_s(len(checks))
-
-    if dry_run:
-        resolved_root = root.resolve()
-        planned_actions: list[str] = []
-        for entry in checks:
-            name = entry[0]
-            cmd = entry[1]
-            check_cwd = entry[2] if len(entry) == 3 else None
-            if not cmd:
-                planned_actions.append(f"{name}:<runner-unavailable>")
-            elif name.startswith("blood_") and check_cwd is not None and check_cwd != resolved_root and len(cmd) >= 2:
-                try:
-                    rel_cwd = str(check_cwd.resolve().relative_to(resolved_root)).replace("\\", "/")
-                except ValueError:
-                    rel_cwd = str(check_cwd)
-                planned_actions.append(f"{cmd[0]} {cmd[1]} {rel_cwd} {' '.join(cmd[2:])}".strip())
-            else:
-                planned_actions.append(" ".join(cmd))
-        return {
-            "exit_code": 0,
-            "checks_passed": True,
-            "all_passed": True,
-            "dry_run": True,
-            "timeout_s": dynamic_timeout_s,
-            "changed_files": changed_files,
-            "skipped_python_scans": skip_python_scans,
-            "planned_actions": planned_actions,
-        }
-
-    def _execute_check(
-        name: str,
-        cmd: list[str],
-        check_cwd: Path | None = None,
-    ) -> tuple[str, list[str], int, str, str, float]:
-        t0 = time.monotonic()
-        if name == "pytest" and not cmd:
-            return (
-                name,
-                [],
-                127,
-                "",
-                (
-                    "pytest_runner_unavailable: Python tests were detected in repository, "
-                    "but no verified pytest executable was found in the active interpreter, "
-                    ".venv/venv, or PATH."
-                ),
-                0.0,
-            )
-        if name.startswith("blood_") and not cmd:
-            return (
-                name,
-                [],
-                127,
-                "",
-                "blood_runner_unavailable: .blood files changed, but no `blood` binary was found on PATH.",
-                0.0,
-            )
-        if name.startswith("blood_") and "--db" in cmd:
-            db_idx = cmd.index("--db")
-            if db_idx + 1 < len(cmd):
-                Path(cmd[db_idx + 1]).mkdir(parents=True, exist_ok=True)
-        if name == "pytest" and cmd and cmd[0] != sys.executable:
-            abs_root = root.resolve()
-            check_env = {
-                k: v
-                for k, v in os.environ.items()
-                if k.upper() != "PYTHONPATH"
-            }
-            check_env["PYTHONDONTWRITEBYTECODE"] = "1"
-            rc, out, err_txt = _run_cmd(cmd, cwd=abs_root, timeout_s=dynamic_timeout_s, env=check_env)
-        else:
-            rc, out, err_txt = _run_cmd(cmd, cwd=check_cwd or root, timeout_s=dynamic_timeout_s)
-        elapsed = round(time.monotonic() - t0, 3)
-        return name, cmd, rc, out, err_txt, elapsed
-
-    results: list[dict[str, Any]] = []
-    first_failure: dict[str, Any] | None = None
-    with ThreadPoolExecutor(max_workers=max(1, len(checks))) as pool:
-        futures = [
-            pool.submit(
-                _execute_check,
-                entry[0],
-                entry[1],
-                entry[2] if len(entry) == 3 else None,
-            )
-            for entry in checks
-        ]
-        for future in futures:
-            name, cmd, rc, out, err_txt, elapsed = future.result()
-            results.append(
-                {
-                    "name": name,
-                    "cmd": cmd,
-                    "exit_code": rc,
-                    "passed": rc == 0,
-                    "duration_seconds": elapsed,
-                }
-            )
-            if rc != 0 and first_failure is None:
-                first_failure = {
-                    "exit_code": rc,
-                    "checks_passed": False,
-                    "all_passed": False,
-                    "failed_cmd": cmd,
-                    "stderr": err_txt,
-                    "stdout": out,
-                    "results": results,
-                    "timeout_s": dynamic_timeout_s,
-                    "changed_files": changed_files,
-                    "skipped_python_scans": skip_python_scans,
-                    "dry_run": False,
-                }
-
-    if first_failure is not None:
-        return first_failure
-
-    wall_ms = max(1.0, round((time.monotonic() - total_t0) * 1000.0, 3))
-    sequential_ms = round(
-        sum(float(r.get("duration_seconds", 0.0)) * 1000.0 for r in results),
-        3,
-    )
-    parallel_saved_ms = round(max(0.0, sequential_ms - wall_ms), 3)
-    passed_checks = sum(1 for r in results if r.get("passed"))
-
-    response: dict[str, Any] = {
-        "exit_code": 0,
-        "checks_passed": True,
-        "all_passed": True,
-        "results": results,
-        "timeout_s": dynamic_timeout_s,
-        "changed_files": changed_files,
-        "skipped_python_scans": skip_python_scans,
-        "dry_run": False,
-    }
-    if passed_checks > 0:
-        response["measured_benefit"] = {
-            "saved_ms": parallel_saved_ms if parallel_saved_ms >= 1.0 else wall_ms,
-            "tokens_saved_est": int(passed_checks * 180),
-        }
-    head_sha = resolve_head_sha(root)
-    if head_sha and len(head_sha) == 40 and all(c in "0123456789abcdef" for c in head_sha):
-        receipt_path = write_pre_pr_receipt(
-            root,
-            head_sha,
-            all_passed=True,
-            base_ref=resolved_base,
-            source="pre-pr-verify",
-            checks=[
-                {
-                    "name": r["name"],
-                    "exit_code": r["exit_code"],
-                    "passed": r["passed"],
-                    "duration_seconds": r["duration_seconds"],
-                }
-                for r in results
-            ],
-            selected_tests=resolved_targets,
-        )
-        response["head_sha"] = head_sha
-        response["receipt_path"] = str(receipt_path)
-    return response
 
 
 def _fleet_shift_validate_handoff(
@@ -1862,74 +470,16 @@ def _fleet_shift_validate_handoff(
     handoff_md_path: str = "SHIFT_HANDOFF.md",
     handoff_json_path: str = "SHIFT_HANDOFF.json",
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    md_path = Path(handoff_md_path)
-    if not md_path.is_absolute():
-        md_path = root / md_path
-    js_path = Path(handoff_json_path)
-    if not js_path.is_absolute():
-        js_path = root / js_path
-
-    if dry_run and not md_path.exists() and not js_path.exists():
-        return {
-            "exit_code": 0,
-            "handoff_valid": True,
-            "dry_run": True,
-            "planned_actions": [f"validate {md_path}", f"validate {js_path}"],
-        }
-
-    if not md_path.is_file():
-        return {"exit_code": 1, "error": f"SHIFT_HANDOFF.md not found: {md_path}"}
-    if not js_path.is_file():
-        return {"exit_code": 1, "error": f"SHIFT_HANDOFF.json not found: {js_path}"}
-    try:
-        json.loads(js_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        return {"exit_code": 1, "error": f"invalid SHIFT_HANDOFF.json: {exc}"}
-
-    return {
-        "exit_code": 0,
-        "handoff_valid": True,
-        "dry_run": bool(dry_run),
-        "planned_actions": [f"validate {md_path}", f"validate {js_path}"] if dry_run else [],
-    }
-
-
-def _has_active_shift_card(root: Path, cid: str) -> bool:
-    from fractalpus.supervisor.cards import _resolve_all_shifts_dirs_for_manifest
-    from fractalpus.supervisor.common import WAITING_PARENT_STATUSES, is_retired_entry
-
-    # Check the same configured and workspace indexes as the supervisor.
-    # A stale active copy must not override a retired or unreadable one.
-    found = False
-    for directory in _resolve_all_shifts_dirs_for_manifest({}, repo_root=str(root)):
-        path = directory / f"{cid}.json"
-        try:
-            card = json.loads(path.read_text(encoding="utf-8-sig"))
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            return False
-        if not isinstance(card, dict) or card.get("conversation_id") != cid:
-            return False
-        if is_retired_entry(card) or card.get("archived_utc") or card.get("successor_cid"):
-            return False
-        if card.get("active", True) is not True:
-            return False
-        states = {str(card[k]).strip().lower() for k in ("status", "state") if k in card}
-        if states - {"active", "running", *WAITING_PARENT_STATUSES}:
-            return False
-        # Newly minted PCP cards have no lifecycle flags until retirement.
-        if not states and "active" not in card and not (card.get("level") and card.get("created_utc")):
-            return False
-        found = True
-    return found
+    return _cell_fleet_shift_validate_handoff(
+        repo_root=repo_root,
+        handoff_md_path=handoff_md_path,
+        handoff_json_path=handoff_json_path,
+        dry_run=dry_run,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_shift_rebind_and_retire(
@@ -1938,82 +488,18 @@ def _fleet_shift_rebind_and_retire(
     old_shift_id: str = "",
     new_shift_id: str = "",
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    old_shift_id = old_shift_id.strip() if isinstance(old_shift_id, str) else ""
-    new_shift_id = new_shift_id.strip() if isinstance(new_shift_id, str) else ""
-    for cid in (old_shift_id, new_shift_id):
-        if not cid or any(char in cid for char in "/\\:\x00") or cid in {".", ".."}:
-            return {"exit_code": 1, "error": "shift IDs must be non-empty conversation IDs"}
-    if old_shift_id.casefold() == new_shift_id.casefold():
-        return {"exit_code": 1, "error": "old and new shift IDs must be distinct"}
-
-    planned = [
-        f"confirm active shift card {new_shift_id}",
-        f"fractalpus bus rebind --from-parent {old_shift_id} --to-parent {new_shift_id}",
-        f"reconfirm active shift card {new_shift_id}",
-        f"fractalpus bus retire --conversation-id {old_shift_id} --archive --no-recursive --no-reap-orphans",
-    ]
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "old_shift_id": old_shift_id,
-            "new_shift_id": new_shift_id,
-            "dry_run": True,
-            "planned_actions": planned,
-        }
-
-    if not _has_active_shift_card(root, new_shift_id):
-        return {"exit_code": 1, "error": f"cannot confirm active successor card for {new_shift_id}"}
-
-    rc1, out1, err1 = _run_cmd(
-        [
-            sys.executable,
-            "-m",
-            "fractalpus",
-            "bus",
-            "rebind",
-            "--from-parent",
-            old_shift_id,
-            "--to-parent",
-            new_shift_id,
-        ],
-        cwd=root,
+    return _cell_fleet_shift_rebind_and_retire(
+        repo_root=repo_root,
+        old_shift_id=old_shift_id,
+        new_shift_id=new_shift_id,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        has_active_shift_card_fn=_has_active_shift_card,
+        **extra,
     )
-    if rc1 != 0:
-        return {"exit_code": rc1, "error": err1 or out1, "dry_run": False}
-    if not _has_active_shift_card(root, new_shift_id):
-        return {"exit_code": 1, "error": f"lost active successor card for {new_shift_id} after rebind"}
-
-    rc2, out2, err2 = _run_cmd(
-        [
-            sys.executable,
-            "-m",
-            "fractalpus",
-            "bus",
-            "retire",
-            "--conversation-id",
-            old_shift_id,
-            "--archive",
-            "--no-recursive",
-            "--no-reap-orphans",
-        ],
-        cwd=root,
-    )
-    if rc2 != 0:
-        return {"exit_code": rc2, "error": err2 or out2, "dry_run": False}
-
-    return {
-        "exit_code": 0,
-        "old_shift_id": old_shift_id,
-        "new_shift_id": new_shift_id,
-        "dry_run": False,
-    }
 
 
 def _fleet_worktree_forge(
@@ -2026,38 +512,20 @@ def _fleet_worktree_forge(
     junction_dirs: list[Any] | None = None,
     existing_branch: bool = False,
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root_path: Path | None = None
-    if repo_root:
-        root_path, err = _validate_repo_root(repo_root)
-        if err:
-            return err
-    clean_branch = str(branch or "").strip()
-    clean_path = str(worktree_path or "").strip()
-    if not clean_branch:
-        return {"exit_code": 2, "error": "branch must be a non-empty string", "dry_run": bool(dry_run)}
-    if not clean_path:
-        return {"exit_code": 2, "error": "worktree_path must be a non-empty string", "dry_run": bool(dry_run)}
-    jdirs = [str(d) for d in (junction_dirs or []) if str(d).strip()] or None
-    try:
-        from fractalpus.worktree_forge import create_worktree
-
-        res = create_worktree(
-            clean_branch,
-            path=clean_path,
-            base=str(base or "origin/main").strip() or "origin/main",
-            reason=str(reason).strip() or None if reason is not None else None,
-            repo_root=root_path,
-            junction_dirs=jdirs,
-            dry_run=bool(dry_run),
-            existing_branch=bool(existing_branch),
-        )
-        return {"exit_code": 0, **res}
-    except (ValueError, TypeError) as exc:
-        return {"exit_code": 2, "ok": False, "error": str(exc), "dry_run": bool(dry_run)}
-    except (RuntimeError, OSError) as exc:
-        return {"exit_code": 1, "ok": False, "error": str(exc), "dry_run": bool(dry_run)}
+    return _cell_fleet_worktree_forge(
+        repo_root=repo_root,
+        branch=branch,
+        worktree_path=worktree_path,
+        base=base,
+        reason=reason,
+        junction_dirs=junction_dirs,
+        existing_branch=existing_branch,
+        dry_run=dry_run,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_issue_and_link(
@@ -2069,107 +537,20 @@ def _fleet_issue_and_link(
     labels: list[Any] | None = None,
     parent_epic: int | str | None = None,
     dry_run: bool = False,
-    **_: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
-
-    clean_title = str(title or "").strip()
-    clean_repo = str(repo or "").strip()
-    clean_body = str(body or "")
-    lbls = [str(lbl).strip() for lbl in (labels or []) if str(lbl).strip()]
-    epic_str = str(parent_epic).strip() if parent_epic not in (None, "", 0) else ""
-
-    if not clean_title:
-        return {"exit_code": 2, "ok": False, "error": "title must be a non-empty string", "dry_run": bool(dry_run)}
-
-    create_cmd = ["gh", "issue", "create"]
-    if clean_repo:
-        create_cmd.extend(["--repo", clean_repo])
-    create_cmd.extend(["--title", clean_title, "--body", clean_body])
-    for lbl in lbls:
-        create_cmd.extend(["--label", lbl])
-
-    planned_commands: list[list[str]] = [create_cmd]
-    if epic_str:
-        link_cmd = [
-            sys.executable,
-            "-m",
-            "fractalpus",
-            "board",
-            "link",
-            "--epic",
-            epic_str,
-            "--issue",
-            "<created_issue>",
-        ]
-        if clean_repo:
-            link_cmd.extend(["--repo", clean_repo])
-        planned_commands.append(link_cmd)
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "ok": True,
-            "dry_run": True,
-            "repo": clean_repo,
-            "title": clean_title,
-            "labels": lbls,
-            "parent_epic": epic_str or None,
-            "linked": False,
-            "planned_commands": planned_commands,
-            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
-        }
-
-    rc, out, err_txt = _run_cmd(create_cmd, cwd=root)
-    if rc != 0:
-        return {"exit_code": rc, "ok": False, "error": err_txt or out, "dry_run": False}
-
-    issue_url = out.strip()
-    issue_ref = issue_url.rstrip("/").split("/")[-1] or issue_url
-    linked = False
-    if epic_str:
-        link_cmd = [
-            sys.executable,
-            "-m",
-            "fractalpus",
-            "board",
-            "link",
-            "--epic",
-            epic_str,
-            "--issue",
-            issue_ref,
-        ]
-        if clean_repo:
-            link_cmd.extend(["--repo", clean_repo])
-        rc_link, out_link, err_link = _run_cmd(link_cmd, cwd=root)
-        if rc_link != 0:
-            return {
-                "exit_code": rc_link,
-                "ok": False,
-                "error": err_link or out_link,
-                "issue_url": issue_url,
-                "issue_ref": issue_ref,
-                "parent_epic": epic_str,
-                "linked": False,
-                "dry_run": False,
-            }
-        linked = True
-
-    return {
-        "exit_code": 0,
-        "ok": True,
-        "dry_run": False,
-        "repo": clean_repo,
-        "title": clean_title,
-        "labels": lbls,
-        "issue_url": issue_url,
-        "issue_ref": issue_ref,
-        "parent_epic": epic_str or None,
-        "linked": linked,
-    }
+    return _cell_fleet_issue_and_link(
+        repo_root=repo_root,
+        repo=repo,
+        title=title,
+        body=body,
+        labels=labels,
+        parent_epic=parent_epic,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_worktree_and_bus_hygiene(
@@ -2178,97 +559,19 @@ def _fleet_worktree_and_bus_hygiene(
     unpin_non_l0: bool = False,
     archive_done: bool = False,
     prune_worktrees: bool = False,
-    **_extra: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
     """Run ``fractalpus bus tidy`` plus safe git worktree audit/prune (``shell=False``)."""
-    root, err = _validate_repo_root(repo_root)
-    if err is not None or root is None:
-        return err or {"exit_code": 1, "ok": False, "error": "invalid repo_root"}
-
-    tidy_cmd = [
-        sys.executable,
-        "-m",
-        "fractalpus",
-        "bus",
-        "tidy",
-        "--repo-root",
-        str(root),
-        "--json",
-    ]
-    if unpin_non_l0:
-        tidy_cmd.append("--unpin-non-l0")
-    if archive_done:
-        tidy_cmd.append("--archive-done")
-    if dry_run:
-        tidy_cmd.append("--dry-run")
-
-    wt_list_cmd = ["git", "worktree", "list", "--porcelain"]
-    wt_prune_cmd = (
-        ["git", "worktree", "prune"]
-        if (prune_worktrees and not dry_run)
-        else ["git", "worktree", "prune", "--dry-run"]
+    return _cell_fleet_worktree_and_bus_hygiene(
+        repo_root=repo_root,
+        dry_run=dry_run,
+        unpin_non_l0=unpin_non_l0,
+        archive_done=archive_done,
+        prune_worktrees=prune_worktrees,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
     )
-    planned_commands: list[list[str]] = [tidy_cmd, wt_list_cmd, wt_prune_cmd]
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "ok": True,
-            "dry_run": True,
-            "repo_root": str(root),
-            "unpin_non_l0": bool(unpin_non_l0),
-            "archive_done": bool(archive_done),
-            "prune_worktrees": bool(prune_worktrees),
-            "planned_commands": planned_commands,
-            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
-        }
-
-    rc_tidy, out_tidy, err_tidy = _run_cmd(tidy_cmd, cwd=root)
-    tidy_result: dict[str, Any] = {"exit_code": rc_tidy}
-    if out_tidy.strip():
-        try:
-            parsed = json.loads(out_tidy)
-            if isinstance(parsed, dict):
-                tidy_result.update(parsed)
-        except json.JSONDecodeError:
-            tidy_result["raw_stdout"] = out_tidy.strip()
-    if err_tidy.strip():
-        tidy_result["stderr"] = err_tidy.strip()
-
-    rc_list, out_list, err_list = _run_cmd(wt_list_cmd, cwd=root)
-    worktrees = [
-        line.split(" ", 1)[1].strip()
-        for line in out_list.splitlines()
-        if line.startswith("worktree ")
-    ]
-
-    rc_prune, out_prune, err_prune = _run_cmd(wt_prune_cmd, cwd=root)
-    ok = (rc_tidy == 0) and (rc_list == 0) and (rc_prune == 0)
-    exit_code = 0 if ok else (rc_tidy or rc_list or rc_prune or 1)
-    result: dict[str, Any] = {
-        "exit_code": exit_code,
-        "ok": ok,
-        "dry_run": False,
-        "repo_root": str(root),
-        "bus_tidy": tidy_result,
-        "worktree_count": len(worktrees),
-        "worktrees": worktrees,
-        "worktree_prune_applied": bool(prune_worktrees),
-        "worktree_prune_output": out_prune.strip(),
-        "commands_run": [" ".join(cmd) for cmd in planned_commands],
-    }
-    if not ok:
-        errors = [
-            msg
-            for msg in (
-                err_tidy.strip() if rc_tidy != 0 else "",
-                err_list.strip() if rc_list != 0 else "",
-                err_prune.strip() if rc_prune != 0 else "",
-            )
-            if msg
-        ]
-        result["error"] = "; ".join(errors) or f"hygiene command failed (exit_code={exit_code})"
-    return result
 
 
 def _fleet_roadmap_replenish(
@@ -2277,173 +580,34 @@ def _fleet_roadmap_replenish(
     limit: int = 20,
     include_reopen_radar: bool = True,
     dry_run: bool = False,
-    **_extra: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
     """Check open issue runway via ``fractalpus board`` and ``reopen-radar`` (``shell=False``)."""
-    root, err = _validate_repo_root(repo_root)
-    if err is not None or root is None:
-        return err or {"exit_code": 1, "ok": False, "error": "invalid repo_root"}
-
-    safe_limit = max(1, int(limit)) if isinstance(limit, int) and not isinstance(limit, bool) else 20
-    board_cmd = [
-        sys.executable,
-        "-m",
-        "fractalpus",
-        "board",
-        "list",
-        "--limit",
-        str(safe_limit),
-        "--json",
-    ]
-    if isinstance(repo, str) and repo.strip():
-        board_cmd.extend(["--repo", repo.strip()])
-
-    planned_commands: list[list[str]] = [board_cmd]
-    radar_cmd: list[str] | None = None
-    if include_reopen_radar:
-        radar_cmd = [
-            sys.executable,
-            "-m",
-            "fractalpus",
-            "reopen-radar",
-            "--repo-root",
-            str(root),
-            "--json",
-        ]
-        planned_commands.append(radar_cmd)
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "ok": True,
-            "dry_run": True,
-            "repo_root": str(root),
-            "repo": repo.strip() if isinstance(repo, str) else "",
-            "limit": safe_limit,
-            "include_reopen_radar": bool(include_reopen_radar),
-            "planned_commands": planned_commands,
-            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
-        }
-
-    rc_board, out_board, err_board = _run_cmd(board_cmd, cwd=root)
-    board_summary: dict[str, Any] = {"exit_code": rc_board}
-    if out_board.strip():
-        try:
-            parsed = json.loads(out_board)
-            board_summary["data"] = parsed
-            if isinstance(parsed, list):
-                board_summary["open_count"] = len(parsed)
-            elif isinstance(parsed, dict):
-                issues = parsed.get("issues") or parsed.get("items")
-                if isinstance(issues, list):
-                    board_summary["open_count"] = len(issues)
-        except json.JSONDecodeError:
-            board_summary["raw_stdout"] = out_board.strip()
-    if err_board.strip():
-        board_summary["stderr"] = err_board.strip()
-
-    radar_summary: dict[str, Any] | None = None
-    rc_radar = 0
-    err_radar = ""
-    if radar_cmd is not None:
-        rc_radar, out_radar, err_radar = _run_cmd(radar_cmd, cwd=root)
-        radar_summary = {"exit_code": rc_radar}
-        if out_radar.strip():
-            try:
-                radar_summary["data"] = json.loads(out_radar)
-            except json.JSONDecodeError:
-                radar_summary["raw_stdout"] = out_radar.strip()
-        if err_radar.strip():
-            radar_summary["stderr"] = err_radar.strip()
-
-    ok = (rc_board == 0) and (rc_radar == 0)
-    exit_code = 0 if ok else (rc_board or rc_radar or 1)
-    result: dict[str, Any] = {
-        "exit_code": exit_code,
-        "ok": ok,
-        "dry_run": False,
-        "repo_root": str(root),
-        "board_summary": board_summary,
-        "reopen_radar": radar_summary,
-        "commands_run": [" ".join(cmd) for cmd in planned_commands],
-    }
-    if not ok:
-        errors = [
-            msg
-            for msg in (
-                err_board.strip() if rc_board != 0 else "",
-                err_radar.strip() if rc_radar != 0 else "",
-            )
-            if msg
-        ]
-        result["error"] = "; ".join(errors) or f"roadmap replenish failed (exit_code={exit_code})"
-    return result
+    return _cell_fleet_roadmap_replenish(
+        repo_root=repo_root,
+        repo=repo,
+        limit=limit,
+        include_reopen_radar=include_reopen_radar,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_live_dogfood_crucible(
     repo_root: str = "",
     dry_run: bool = False,
-    **_extra: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
     """Run the fast core live-verification smoke suite and emit a structured receipt."""
-    root, err = _validate_repo_root(repo_root)
-    if err is not None or root is None:
-        return err or {"exit_code": 1, "ok": False, "error": "invalid repo_root"}
-
-    checks: list[tuple[str, list[str]]] = [
-        ("version", [sys.executable, "-m", "fractalpus", "--version"]),
-        ("doctor", [sys.executable, "-m", "fractalpus", "doctor", "--json"]),
-        ("autopilot_status", [sys.executable, "-m", "fractalpus", "autopilot", "status"]),
-        ("cascade_report", [sys.executable, "-m", "fractalpus", "cascade", "report", "--json"]),
-        ("smartscripts_list", [sys.executable, "-m", "fractalpus", "smartscripts", "list"]),
-    ]
-    planned_commands = [cmd for _, cmd in checks]
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "ok": True,
-            "dry_run": True,
-            "repo_root": str(root),
-            "checks": [name for name, _ in checks],
-            "planned_commands": planned_commands,
-            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
-        }
-
-    results: list[dict[str, Any]] = []
-    first_nonzero = 0
-    for name, cmd in checks:
-        rc, out, err_txt = _run_cmd(cmd, cwd=root)
-        check_ok = rc == 0
-        if not check_ok and first_nonzero == 0:
-            first_nonzero = rc
-        results.append(
-            {
-                "name": name,
-                "command": " ".join(cmd),
-                "exit_code": rc,
-                "ok": check_ok,
-                "stdout_preview": out.strip()[:400],
-                "stderr_preview": err_txt.strip()[:400],
-            }
-        )
-
-    passed = sum(1 for item in results if item["ok"])
-    ok = passed == len(results)
-    result: dict[str, Any] = {
-        "exit_code": 0 if ok else (first_nonzero or 1),
-        "ok": ok,
-        "dry_run": False,
-        "repo_root": str(root),
-        "checks_passed": passed,
-        "checks_total": len(results),
-        "results": results,
-        "commands_run": [" ".join(cmd) for cmd in planned_commands],
-    }
-    if not ok:
-        failed_names = [item["name"] for item in results if not item["ok"]]
-        result["error"] = f"dogfood crucible failed checks: {', '.join(failed_names)}"
-    return result
+    return _cell_fleet_live_dogfood_crucible(
+        repo_root=repo_root,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def _fleet_release_verify_upgrade(
@@ -2452,111 +616,19 @@ def _fleet_release_verify_upgrade(
     repo: str = "",
     run_upgrade: bool = True,
     dry_run: bool = False,
-    **_extra: Any,
+    **extra: Any,
 ) -> dict[str, Any]:
     """Verify GitHub Release tag/assets, run local-main upgrade, and verify zero RuntimeWarnings."""
-    root, err = _validate_repo_root(repo_root)
-    if err is not None or root is None:
-        return err or {"exit_code": 1, "ok": False, "error": "invalid repo_root"}
-
-    tag_str = tag.strip() if isinstance(tag, str) else ""
-    repo_str = repo.strip() if isinstance(repo, str) else ""
-
-    release_cmd = ["gh", "release", "view"]
-    if tag_str:
-        release_cmd.append(tag_str)
-    release_cmd.extend(["--json", "tagName,assets,isDraft,isPrerelease"])
-    if repo_str:
-        release_cmd.extend(["--repo", repo_str])
-
-    upgrade_cmd = [
-        sys.executable,
-        "-m",
-        "fractalpus",
-        "upgrade",
-        "--local-main",
-        "-y",
-        "--non-interactive",
-        "--skip-native",
-    ]
-    verify_cmd = [
-        sys.executable,
-        "-W",
-        "error::RuntimeWarning",
-        "-m",
-        "fractalpus",
-        "--version",
-    ]
-
-    planned_commands: list[list[str]] = [release_cmd]
-    if run_upgrade:
-        planned_commands.append(upgrade_cmd)
-    planned_commands.append(verify_cmd)
-
-    if dry_run:
-        return {
-            "exit_code": 0,
-            "ok": True,
-            "dry_run": True,
-            "repo_root": str(root),
-            "tag": tag_str,
-            "repo": repo_str,
-            "run_upgrade": bool(run_upgrade),
-            "planned_commands": planned_commands,
-            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
-        }
-
-    rc_rel, out_rel, err_rel = _run_cmd(release_cmd, cwd=root)
-    release_info: dict[str, Any] = {"exit_code": rc_rel}
-    if out_rel.strip():
-        try:
-            parsed_rel = json.loads(out_rel)
-            if isinstance(parsed_rel, dict):
-                release_info.update(parsed_rel)
-        except json.JSONDecodeError:
-            release_info["raw_stdout"] = out_rel.strip()
-    if err_rel.strip():
-        release_info["stderr"] = err_rel.strip()
-
-    rc_upg = 0
-    err_upg = ""
-    upgrade_info: dict[str, Any] = {"skipped": not bool(run_upgrade)}
-    if run_upgrade:
-        rc_upg, out_upg, err_upg = _run_cmd(upgrade_cmd, cwd=root)
-        upgrade_info = {
-            "skipped": False,
-            "exit_code": rc_upg,
-            "stdout_preview": out_upg.strip()[:400],
-            "stderr_preview": err_upg.strip()[:400],
-        }
-
-    rc_ver, out_ver, err_ver = _run_cmd(verify_cmd, cwd=root)
-    runtime_warnings_detected = "RuntimeWarning" in err_ver
-    ok = (rc_rel == 0) and (rc_upg == 0) and (rc_ver == 0) and (not runtime_warnings_detected)
-    exit_code = 0 if ok else (rc_rel or rc_upg or rc_ver or 1)
-    result: dict[str, Any] = {
-        "exit_code": exit_code,
-        "ok": ok,
-        "dry_run": False,
-        "repo_root": str(root),
-        "release": release_info,
-        "upgrade": upgrade_info,
-        "post_upgrade_version": out_ver.strip(),
-        "runtime_warnings_detected": runtime_warnings_detected,
-        "commands_run": [" ".join(cmd) for cmd in planned_commands],
-    }
-    if not ok:
-        errors = [
-            msg
-            for msg in (
-                err_rel.strip() if rc_rel != 0 else "",
-                err_upg.strip() if rc_upg != 0 else "",
-                err_ver.strip() if rc_ver != 0 or runtime_warnings_detected else "",
-            )
-            if msg
-        ]
-        result["error"] = "; ".join(errors) or f"release verify upgrade failed (exit_code={exit_code})"
-    return result
+    return _cell_fleet_release_verify_upgrade(
+        repo_root=repo_root,
+        tag=tag,
+        repo=repo,
+        run_upgrade=run_upgrade,
+        dry_run=dry_run,
+        run_cmd_fn=_run_cmd,
+        validate_repo_root_fn=_validate_repo_root,
+        **extra,
+    )
 
 
 def get_fleet_callable_registry() -> dict[str, Callable[..., Any]]:

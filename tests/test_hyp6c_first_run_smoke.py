@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -9,6 +10,9 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
+from fractalpus.commands import discover_commands
 from fractalpus.commands.first_run_smoke_cmd import COMMAND_SPEC
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +76,41 @@ def test_command_spec_registered() -> None:
     assert COMMAND_SPEC.name == "smoke-check"
     assert COMMAND_SPEC.register_parser is not None
     assert COMMAND_SPEC.handler is not None
+
+
+def test_discover_commands_exposes_and_runs_smoke_check(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _init_healthy_repo(tmp_path / "discovered")
+
+    commands = discover_commands()
+    assert "smoke-check" in commands
+    spec = commands["smoke-check"]
+    assert spec.register_parser is not None
+    assert spec.handler is not None
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    spec.register_parser(subparsers)
+
+    args = parser.parse_args(["smoke-check", "--repo", str(repo), "--json"])
+    assert args.func is spec.handler
+    rc = args.func(args)
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["passed_count"] == 5
+    assert payload["failed_count"] == 0
+    assert [c["name"] for c in payload["checks"]] == [
+        "git",
+        "python",
+        "config",
+        "bus",
+        "smartscripts",
+    ]
 
 
 def test_healthy_repo_passes_under_2s_and_is_read_only(tmp_path: Path) -> None:

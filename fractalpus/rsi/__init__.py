@@ -13,6 +13,7 @@ _SUBMODULES: tuple[str, ...] = (
     "consult",
     "harvest",
     "retire",
+    "retire_safety_verifier",
     "adapter",
     "cli",
     "anomaly_and_synthesis",
@@ -73,6 +74,9 @@ _SYMBOL_MAP: dict[str, tuple[str, str]] = {
     "harvest_wave": (".harvest", "harvest_wave"),
     # retire
     "audit_retirements": (".retire", "audit_retirements"),
+    # retire_safety_verifier
+    "verify_retire_candidate": (".retire_safety_verifier", "verify_retire_candidate"),
+    "verify_retire_batch": (".retire_safety_verifier", "verify_retire_batch"),
     # adapter
     "on_launch_brief": (".adapter", "on_launch_brief"),
     "on_retire_closeout": (".adapter", "on_retire_closeout"),

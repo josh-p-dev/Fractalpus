@@ -132,6 +132,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "slot_cutover_s0",
         "hygiene_scan_s0",
         "cards_index_s0",
+        "shift_card_scan_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",
@@ -195,6 +196,97 @@ pub fn smoke_hygiene_scan_s0() -> bool needs {} {
 
 pub fn smoke_cards_index_s0() -> bool needs {} {
     cards_index_s0.smoke_check()
+}
+
+@derive(std.Json)
+priv struct ShiftCardScanSummary {
+    pub ok: bool,
+    pub backend: str,
+    pub engine: str,
+    pub shifts_dir: str,
+    pub dir_exists: bool,
+    pub total_scanned: u64,
+    pub active_count: u64,
+    pub retired_count: u64,
+    pub stale_count: u64,
+    pub corrupt_count: u64,
+    pub ignored_sidecars: u64,
+    pub bom_stripped_count: u64,
+    pub done_present_count: u64,
+    pub scan_ms: f64,
+}
+
+priv fn scan_shift_cards_summary(shifts_dir: str) -> ShiftCardScanSummary needs { std.sys.Fs } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let res = shift_card_scan_s0.scan_shift_cards(shifts_dir, "")
+    let elapsed_ns: u64 = std.perf.now_ns() - t0_ns
+    let scan_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+    match res {
+        .Ok(resp) => {
+            let bom_count: u64 = 0u64
+            let done_count: u64 = 0u64
+            for i in 0u64..resp.cards.len() {
+                if resp.cards[i].bom_stripped {
+                    bom_count += 1u64
+                }
+                if resp.cards[i].done_present {
+                    done_count += 1u64
+                }
+            }
+            ShiftCardScanSummary {
+                ok: true,
+                backend: "native_blood_s0",
+                engine: "shift_card_scan_s0",
+                shifts_dir: shifts_dir.clone(),
+                dir_exists: true,
+                total_scanned: resp.total_scanned,
+                active_count: resp.active_count,
+                retired_count: resp.retired_count,
+                stale_count: resp.stale_count,
+                corrupt_count: resp.corrupt_count,
+                ignored_sidecars: resp.ignored_sidecars,
+                bom_stripped_count: bom_count,
+                done_present_count: done_count,
+                scan_ms,
+            }
+        }
+        .Err(_) => ShiftCardScanSummary {
+            ok: true,
+            backend: "native_blood_s0",
+            engine: "shift_card_scan_s0",
+            shifts_dir: shifts_dir.clone(),
+            dir_exists: false,
+            total_scanned: 0u64,
+            active_count: 0u64,
+            retired_count: 0u64,
+            stale_count: 0u64,
+            corrupt_count: 0u64,
+            ignored_sidecars: 0u64,
+            bom_stripped_count: 0u64,
+            done_present_count: 0u64,
+            scan_ms,
+        },
+    }
+}
+
+priv fn shift_card_scan_json(summary: ShiftCardScanSummary) -> str needs {} {
+    std.json.encode(summary)
+}
+
+priv fn inject_shift_card_scan_json(base_json: str, scan_json: str) -> str needs {} {
+    let trimmed: str = base_json.trim()
+    if trimmed.is_empty() || !trimmed.ends_with("}") {
+        return "{\"shift_card_scan\":$scan_json}"
+    }
+    if trimmed == "{}" {
+        return "{\"shift_card_scan\":$scan_json}"
+    }
+    let prefix: view str = trimmed[0..trimmed.len() - 1u64]
+    let out: str = prefix.to_owned()
+    out.push(",\"shift_card_scan\":")
+    out.push(scan_json)
+    out.push("}")
+    out
 }
 
 priv fn health_json() -> str needs {} {
@@ -273,6 +365,7 @@ priv fn capabilities_json() -> str needs {} {
             "hygiene-scan",
             "cards-index",
             "retire-index",
+            "shift-card-scan",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),

@@ -116,8 +116,7 @@ _COPY_EXCLUDED_DIR_NAMES: tuple[str, ...] = (
     "venv",
     ".venv",
 )
-_COPY_IGNORE_PATTERNS: tuple[str, ...] = (
-    *_COPY_EXCLUDED_DIR_NAMES,
+_COPY_EXCLUDED_FILE_PATTERNS: tuple[str, ...] = (
     "fractalpus-*",
     "~*",
     "*.pyc",
@@ -126,6 +125,83 @@ _COPY_IGNORE_PATTERNS: tuple[str, ...] = (
     "*.tmp",
     "*.egg-info",
 )
+_COPY_IGNORE_PATTERNS: tuple[str, ...] = (
+    *_COPY_EXCLUDED_DIR_NAMES,
+    *_COPY_EXCLUDED_FILE_PATTERNS,
+)
+
+
+def _robocopy_stage_dir(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    exclude_dirs: tuple[str, ...] = _COPY_EXCLUDED_DIR_NAMES,
+    exclude_files: tuple[str, ...] = _COPY_EXCLUDED_FILE_PATTERNS,
+) -> int:
+    """Copy ``src_dir`` into ``dst_dir`` via Windows ``robocopy /E /XJ /MT:16 /R:1 /W:0``.
+
+    Robocopy exit codes ``0..7`` indicate success (no change / copied / extras);
+    exit codes ``>= 8`` indicate a real I/O or copy failure and raise ``OSError``.
+    """
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    xd_args = (*exclude_dirs, "fractalpus-*", "~*", "*.egg-info")
+    cmd = [
+        "robocopy",
+        str(src_dir),
+        str(dst_dir),
+        "/E",
+        "/XJ",
+        "/MT:16",
+        "/R:1",
+        "/W:0",
+        "/NFL",
+        "/NDL",
+        "/NJH",
+        "/NJS",
+        "/NP",
+    ]
+    if xd_args:
+        cmd.append("/XD")
+        cmd.extend(xd_args)
+    if exclude_files:
+        cmd.append("/XF")
+        cmd.extend(exclude_files)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        **headless_subprocess_kwargs(),
+    )
+    if proc.returncode >= 8:
+        detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise OSError(f"robocopy stage copy failed (rc={proc.returncode}): {detail}")
+    return proc.returncode
+
+
+def _stage_copy_tree(src_dir: Path, dst_dir: Path) -> str:
+    """Stage ``src_dir`` into ``dst_dir`` excluding non-runtime debris.
+
+    Uses multi-threaded Windows ``robocopy /E /XJ /MT:16 /R:1 /W:0`` when available,
+    falling back to pure-Python ``shutil.copytree(..., ignore=...)`` on POSIX or
+    when ``robocopy`` is absent. Returns ``"robocopy"`` or ``"copytree"``.
+    """
+    if os.name == "nt" and shutil.which("robocopy"):
+        try:
+            _robocopy_stage_dir(src_dir, dst_dir)
+            return "robocopy"
+        except FileNotFoundError:
+            pass
+    ignore = shutil.ignore_patterns(*_COPY_IGNORE_PATTERNS)
+    shutil.copytree(
+        src_dir,
+        dst_dir,
+        ignore=ignore,
+        dirs_exist_ok=True,
+        copy_function=shutil.copy2,
+    )
+    return "copytree"
 
 
 def _norm_abs_path(path: Path) -> str:
@@ -621,21 +697,14 @@ def _install_plugin_target(
 
     state_dir = plugin_state_dir(dst_abs.parent)
     state_dir.mkdir(parents=True, exist_ok=True)
-    ignore = shutil.ignore_patterns(*_COPY_IGNORE_PATTERNS)
     staged_dir = Path(
         tempfile.mkdtemp(prefix=f"staging-{dst_abs.name}-", dir=str(state_dir))
     )
     backup_dir: Path | None = None
     try:
-        # Stage with fast copy2; the whole staging dir is validated and atomically
-        # swapped into place, avoiding per-file temp + fsync + replace storms on NTFS.
-        shutil.copytree(
-            src_resolved,
-            staged_dir,
-            ignore=ignore,
-            dirs_exist_ok=True,
-            copy_function=shutil.copy2,
-        )
+        # Stage with multi-threaded robocopy (/E /XJ /MT:16) on Windows or fast
+        # copy2 on POSIX / when robocopy is unavailable.
+        _stage_copy_tree(src_resolved, staged_dir)
         manifest_ok, manifest_err = _validate_staged_plugin_manifest(staged_dir, src_resolved)
         if not manifest_ok:
             return False, "error", manifest_err
@@ -788,7 +857,10 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_same_path",
     "_INSTALL_MARKER_FILE",
     "_COPY_EXCLUDED_DIR_NAMES",
+    "_COPY_EXCLUDED_FILE_PATTERNS",
     "_COPY_IGNORE_PATTERNS",
+    "_robocopy_stage_dir",
+    "_stage_copy_tree",
     "_norm_abs_path",
     "_norm_no_follow",
     "_is_same_or_within_norm",

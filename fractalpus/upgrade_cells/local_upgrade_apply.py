@@ -1255,7 +1255,7 @@ def _activate_staged_in_place_fallback(
     staged: Path,
     live: Path,
     verify: Callable[[Path], bool],
-) -> None:
+) -> str:
     """Windows WinError 32 fallback: backup live, atomically overwrite files from staged + prune, verify or roll back."""
     backup = _host().backup_path(live)
     if _host().is_link(live) or _host().is_link(backup) or (backup.exists() and not backup.is_dir()):
@@ -1281,10 +1281,17 @@ def _activate_staged_in_place_fallback(
         rollback_source = backup if (backup.is_dir() and verify(backup)) else temp_quarantine
 
     try:
-        _host()._sync_tree_in_place(staged, live)
+        from fractalpus.plugin_recovery import mirror_tree_in_place
+
+        strategy = mirror_tree_in_place(
+            staged,
+            live,
+            exclude_dirs=tuple(sorted(_host().RUNTIME_STATE_DIRS)),
+        )
         _host()._rmtree_safe(staged)
         if not verify(live):
             raise OSError("post-swap hook canary failed")
+        return strategy
     except BaseException:
         _host()._sync_tree_in_place(rollback_source, live)
         raise

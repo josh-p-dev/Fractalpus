@@ -772,16 +772,165 @@ def evict_shadow_plugin_dirs(
     return evicted
 
 
+def _is_win_lock_error(exc: BaseException) -> bool:
+    """Return True for Windows sharing/access violations (WinError 5/32) or PermissionError."""
+    if isinstance(exc, PermissionError):
+        return True
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in _RETRYABLE_WINDOWS_REPLACE_ERRORS
+
+
+def _robocopy_mirror(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    exclude_dirs: tuple[str, ...] = tuple(sorted(RUNTIME_STATE_DIRS)),
+    timeout_s: float = 30.0,
+) -> int:
+    """Mirror ``src_dir`` into ``dst_dir`` via Windows ``robocopy /MIR /XJ /R:1 /W:0``.
+
+    Robocopy exit codes ``0..7`` indicate success (no change / copied / extras removed);
+    exit codes ``>= 8`` indicate a real I/O or copy failure and raise ``OSError``.
+    """
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "robocopy",
+        str(src_dir),
+        str(dst_dir),
+        "/MIR",
+        "/XJ",
+        "/R:1",
+        "/W:0",
+        "/NFL",
+        "/NDL",
+        "/NJH",
+        "/NJS",
+        "/NP",
+    ]
+    if exclude_dirs:
+        cmd.append("/XD")
+        cmd.extend(exclude_dirs)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=max(1.0, float(timeout_s)),
+        shell=False,
+        creationflags=_NO_WINDOW_FLAGS,
+        check=False,
+    )
+    if proc.returncode >= 8:
+        detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise OSError(f"robocopy mirror failed (rc={proc.returncode}): {detail}")
+    return proc.returncode
+
+
+def _sync_tree_incremental(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    exclude_dirs: frozenset[str] = RUNTIME_STATE_DIRS,
+) -> None:
+    """Incremental file-level mirror from ``src_dir`` into ``dst_dir``, skipping top-level ``exclude_dirs``."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    src_files: set[Path] = set()
+    src_dirs: set[Path] = set()
+
+    for dirpath, dirnames, filenames in os.walk(src_dir, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(src_dir)
+        if rel_dir == Path("."):
+            dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
+        else:
+            src_dirs.add(rel_dir)
+            target_dir = dst_dir / rel_dir
+            if target_dir.exists() and (is_link(target_dir) or not target_dir.is_dir()):
+                target_dir.unlink()
+            target_dir.mkdir(parents=True, exist_ok=True)
+        for dname in dirnames:
+            sub_rel = dname if rel_dir == Path(".") else rel_dir / dname
+            target_sub = dst_dir / sub_rel
+            if target_sub.exists() and (is_link(target_sub) or not target_sub.is_dir()):
+                target_sub.unlink()
+            target_sub.mkdir(parents=True, exist_ok=True)
+            src_dirs.add(Path(sub_rel))
+        for fname in filenames:
+            file_rel = Path(fname) if rel_dir == Path(".") else rel_dir / fname
+            src_files.add(file_rel)
+            src_file = src_dir / file_rel
+            dst_file = dst_dir / file_rel
+            if dst_file.exists() and dst_file.is_dir() and not is_link(dst_file):
+                shutil.rmtree(dst_file)
+            elif is_link(dst_file):
+                dst_file.unlink()
+            tmp_dst = dst_file.with_name(f".{dst_file.name}.{os.getpid()}.tmp")
+            try:
+                shutil.copy2(src_file, tmp_dst)
+                try:
+                    os.replace(tmp_dst, dst_file)
+                except OSError as exc:
+                    if not _is_win_lock_error(exc):
+                        raise
+                    tmp_dst.unlink(missing_ok=True)
+                    shutil.copy2(src_file, dst_file)
+            except BaseException:
+                tmp_dst.unlink(missing_ok=True)
+                raise
+
+    stale_dirs: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(dst_dir)
+        if rel_dir == Path("."):
+            dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
+        for fname in filenames:
+            file_rel = Path(fname) if rel_dir == Path(".") else rel_dir / fname
+            if file_rel not in src_files:
+                try:
+                    (dst_dir / file_rel).unlink()
+                except OSError:
+                    pass
+        for dname in dirnames:
+            sub_rel = Path(dname) if rel_dir == Path(".") else rel_dir / dname
+            if sub_rel not in src_dirs:
+                stale_dirs.append(sub_rel)
+
+    for sub_rel in sorted(stale_dirs, key=lambda p: len(p.parts), reverse=True):
+        sub_path = dst_dir / sub_rel
+        try:
+            if is_link(sub_path):
+                sub_path.unlink()
+            else:
+                sub_path.rmdir()
+        except OSError:
+            pass
+
+
+def mirror_tree_in_place(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    exclude_dirs: tuple[str, ...] = tuple(sorted(RUNTIME_STATE_DIRS)),
+    timeout_s: float = 30.0,
+) -> str:
+    """Fast bounded in-place mirror (``robocopy`` on Windows, incremental sync otherwise).
+
+    Propagates real I/O failures (including ``robocopy`` exit code ``>= 8``) so callers fail closed.
+    """
+    if os.name == "nt" and shutil.which("robocopy"):
+        _robocopy_mirror(src_dir, dst_dir, exclude_dirs=exclude_dirs, timeout_s=timeout_s)
+        return "robocopy_mirror"
+    _sync_tree_incremental(src_dir, dst_dir, exclude_dirs=frozenset(exclude_dirs))
+    return "incremental_sync"
+
+
 def _promote(candidate: Path, live: Path, displaced: Path | None) -> None:
     """Use same-volume atomic renames only. Never merge two plugin trees."""
     if displaced is not None:
         displaced.parent.mkdir(parents=True, exist_ok=True)
-        live.rename(displaced)
+        os.replace(live, displaced)
     try:
-        candidate.rename(live)
+        os.replace(candidate, live)
     except BaseException:
         if displaced is not None:
-            displaced.rename(live)
+            os.replace(displaced, live)
         raise
 
 
@@ -795,8 +944,21 @@ def quarantine_and_restore(live: Path, backup: Path) -> Path:
     return quarantine
 
 
-def activate_staged_plugin(staged: Path, live: Path, verify: Callable[[Path], bool]) -> None:
-    """Activate a preflighted sibling under plugin_lock, undoing failed verification."""
+def activate_staged_plugin(
+    staged: Path,
+    live: Path,
+    verify: Callable[[Path], bool],
+    *,
+    verify_live_before_swap: bool = True,
+    allow_in_place_mirror: bool = True,
+) -> str:
+    """Activate a preflighted sibling under plugin_lock, undoing failed verification.
+
+    Falls back to a bounded in-place mirror (``robocopy /MIR /XJ /R:1 /W:0`` on Windows
+    or incremental file sync) when atomic directory rename fails with a Windows sharing
+    violation / ``PermissionError`` (WinError 5 / 32). Always fails closed on real I/O
+    errors (e.g. ``robocopy`` rc >= 8) or post-swap verification failure.
+    """
     # Never carry canary-created runtime state (e.g. staged/.ops) into the live plugin slot.
     _strip_runtime_state_dirs(staged)
     state_dir = _state_dir_for_live(live)
@@ -808,28 +970,100 @@ def activate_staged_plugin(staged: Path, live: Path, verify: Callable[[Path], bo
     if live.exists():
         # An upgrade may be repairing an already bricked installation. Never
         # sacrifice a good backup to make that copy the new recovery target.
-        if verify(live):
+        if (not verify_live_before_swap) or verify(live):
             displaced = rollback = backup
             if backup.exists():
                 retired = state_dir / f"backup-{time.time_ns()}"
-                backup.rename(retired)
+                try:
+                    os.replace(backup, retired)
+                except OSError as exc:
+                    if not (allow_in_place_mirror and _is_win_lock_error(exc) and staged.is_dir()):
+                        raise
+                    return _activate_with_in_place_mirror(
+                        staged, live, verify, state_dir=state_dir, backup=backup
+                    )
         else:
             displaced = _quarantine_path(live)
             rollback = backup if backup.exists() and verify(backup) else displaced
     try:
-        _promote(staged, live, displaced)
+        try:
+            _promote(staged, live, displaced)
+        except OSError as exc:
+            if not (
+                allow_in_place_mirror
+                and _is_win_lock_error(exc)
+                and live.is_dir()
+                and staged.is_dir()
+            ):
+                raise
+            if retired is not None and not backup.exists():
+                try:
+                    os.replace(retired, backup)
+                except OSError:
+                    pass
+                else:
+                    retired = None
+            return _activate_with_in_place_mirror(
+                staged, live, verify, state_dir=state_dir, backup=backup
+            )
         try:
             if not verify(live):
                 raise OSError("post-swap hook canary failed")
         except BaseException:
             if rollback is None:
-                live.rename(staged)
+                os.replace(live, staged)
             else:
                 _promote(rollback, live, staged)
             raise
     except BaseException:
         if retired is not None and not backup.exists():
-            retired.rename(backup)
+            os.replace(retired, backup)
         raise
     if retired is not None:
         shutil.rmtree(retired, ignore_errors=True)
+    return "atomic_rename"
+
+
+def _activate_with_in_place_mirror(
+    staged: Path,
+    live: Path,
+    verify: Callable[[Path], bool],
+    *,
+    state_dir: Path,
+    backup: Path,
+) -> str:
+    """Snapshot ``live`` for rollback, mirror ``staged`` into ``live`` (skipping ``.ops``), and verify."""
+    exclude = tuple(sorted(RUNTIME_STATE_DIRS))
+    mirror_rollback: Path | None = None
+    if live.is_dir() and not is_link(live):
+        mirror_rollback = state_dir / f"pre-mirror-{time.time_ns()}"
+        mirror_tree_in_place(live, mirror_rollback, exclude_dirs=exclude)
+    try:
+        strategy = mirror_tree_in_place(staged, live, exclude_dirs=exclude)
+        shutil.rmtree(staged, ignore_errors=True)
+        if not verify(live):
+            raise OSError("post-swap hook canary failed")
+    except BaseException:
+        if mirror_rollback is not None and mirror_rollback.is_dir():
+            try:
+                mirror_tree_in_place(mirror_rollback, live, exclude_dirs=exclude)
+            except OSError as rb_exc:
+                _LOGGER.warning("in-place mirror rollback failed: %s", rb_exc)
+            finally:
+                shutil.rmtree(mirror_rollback, ignore_errors=True)
+        raise
+    if mirror_rollback is not None and mirror_rollback.is_dir():
+        try:
+            if backup.exists():
+                retired = state_dir / f"backup-{time.time_ns()}"
+                try:
+                    os.replace(backup, retired)
+                    os.replace(mirror_rollback, backup)
+                    shutil.rmtree(retired, ignore_errors=True)
+                except OSError:
+                    shutil.rmtree(mirror_rollback, ignore_errors=True)
+            else:
+                os.replace(mirror_rollback, backup)
+        except OSError:
+            shutil.rmtree(mirror_rollback, ignore_errors=True)
+    return strategy

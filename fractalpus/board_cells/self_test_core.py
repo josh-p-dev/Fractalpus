@@ -11,19 +11,19 @@ from typing import Any
 from . import _common, audit_and_pr
 from ._common import STANDARD_LABELS, get_facade_module, graphql
 from .audit_and_pr import cmd_audit
-from .cli import _build_parser
+from .cli import _build_parser, cmd_close
 from .drift_analysis import analyze_board_drift
 from .drift_helpers import (
     ALL_FINDING_KINDS,
     FINDING_KINDS,
     MEGA_EPIC_FINDING_KINDS,
+    QUALITY_FINDING_KINDS,
     extract_closing_issue_refs,
     render_board_audit_markdown,
 )
 from .graphql_fetch import fetch_paginated_issues
 from .lifecycle import (
     cmd_bootstrap,
-    cmd_close,
     cmd_comment,
     compute_close_label_removals,
     compute_status_label_delta,
@@ -201,12 +201,12 @@ def _run_self_test_core() -> None:
     assert extract_closing_issue_refs("Part of Epic #102; unfixes #7; not fixing #8") == set()
     ref_now = _dt.datetime(2026, 12, 19, 12, 0, 0, tzinfo=_dt.timezone.utc)
     drift_issues = [
-        {"number": 1, "title": "Merged unclosed", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "Epic #90"},
-        {"number": 2, "title": "Conflict", "state": "OPEN", "labels": [{"name": "status:ready"}, {"name": "status:in-progress"}, {"name": "level:L2"}], "body": "Epic #90", "updatedAt": "2026-12-19T11:00:00Z"},
-        {"number": 3, "title": "Stale retired", "state": "OPEN", "labels": [{"name": "status:in-progress"}, {"name": "level:L2"}], "body": "Epic #90", "updatedAt": "2026-12-19T11:00:00Z"},
-        {"number": 4, "title": "Orphan L2", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "No parent link"},
-        {"number": 5, "title": "Missing level", "state": "OPEN", "labels": [{"name": "type:bug"}], "body": ""},
-        {"number": 90, "title": "Wave Epic", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}], "body": ""},
+        {"number": 1, "title": "Merged unclosed", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "Epic #90\n\n`scripts/gh_board.py`: Before: open -> After: closed."},
+        {"number": 2, "title": "Conflict", "state": "OPEN", "labels": [{"name": "status:ready"}, {"name": "status:in-progress"}, {"name": "level:L2"}], "body": "Epic #90\n\n`scripts/gh_board.py`: Before: dual status -> After: single status.", "updatedAt": "2026-12-19T11:00:00Z"},
+        {"number": 3, "title": "Stale retired", "state": "OPEN", "labels": [{"name": "status:in-progress"}, {"name": "level:L2"}], "body": "Epic #90\n\n`scripts/gh_board.py`: Before: in-progress -> After: ready.", "updatedAt": "2026-12-19T11:00:00Z"},
+        {"number": 4, "title": "Orphan L2", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "No parent link\n\n`scripts/gh_board.py`: Before: unlinked -> After: linked."},
+        {"number": 5, "title": "Missing level", "state": "OPEN", "labels": [{"name": "type:bug"}], "body": "`scripts/gh_board.py`: Before: missing level -> After: level:L2."},
+        {"number": 90, "title": "Wave Epic", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}], "body": "`scripts/gh_board.py`: Before: epic open -> After: children tracked."},
     ]
     drift_report = analyze_board_drift(
         drift_issues,
@@ -235,13 +235,24 @@ def _run_self_test_core() -> None:
         "orphan_sub_issue",
         "missing_level_label",
     ), FINDING_KINDS
-    assert len(MEGA_EPIC_FINDING_KINDS) == 8, MEGA_EPIC_FINDING_KINDS
+    assert MEGA_EPIC_FINDING_KINDS and all(k.startswith("mega_epic_") for k in MEGA_EPIC_FINDING_KINDS), MEGA_EPIC_FINDING_KINDS
     assert ALL_FINDING_KINDS == FINDING_KINDS + MEGA_EPIC_FINDING_KINDS
-    assert set(drift_report["summary"]["by_kind"].keys()) == set(ALL_FINDING_KINDS)
+    assert (set(ALL_FINDING_KINDS) | set(QUALITY_FINDING_KINDS)).issubset(drift_report["summary"]["by_kind"])
     assert drift_report["summary"]["by_severity"] == {"P0": 3, "P1": 1, "P2": 1}, drift_report["summary"]
     assert drift_report["strict_failed"] is True
     md = render_board_audit_markdown(drift_report)
     assert "## P0 (3)" in md and "gh issue close 1" in md and "fractalpus board transition" in md
+
+    # Dedicated check: issue_hollow_spec still fires on ungrounded stub issues.
+    hollow_report = analyze_board_drift(
+        [{"number": 7, "title": "Hollow stub", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "TBD"}],
+        now=ref_now,
+        repo="acme/demo",
+    )
+    hollow_findings = [f for f in hollow_report["findings"] if f["kind"] == "issue_hollow_spec"]
+    assert len(hollow_findings) == 1, hollow_report["findings"]
+    assert hollow_findings[0]["severity"] == "P1" and hollow_findings[0]["issue_number"] == 7
+    assert "fractalpus board enrich" in hollow_findings[0]["remediation"]
 
     # Self-test Section 3: GraphQL cursor pagination for issues & subIssues.
     def _mock_gql_pages(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:

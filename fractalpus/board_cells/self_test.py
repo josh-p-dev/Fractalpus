@@ -227,7 +227,7 @@ def _run_self_test_extended() -> None:
         assert len(got_issues) == 1 and got_open_prs == [] and got_merged_prs == []
 
     clean_report = analyze_board_drift(
-        [{"number": 90, "title": "Wave Epic", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}]}],
+        [{"number": 90, "title": "Wave Epic", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}], "body": "`scripts/gh_board.py`: Before: epic open -> After: children tracked."}],
         now=ref_now,
         repo="acme/demo",
         strict=True,
@@ -235,7 +235,7 @@ def _run_self_test_extended() -> None:
     assert clean_report["strict_failed"] is False and clean_report["summary"]["total_findings"] == 0
     assert "No board drift detected." in render_board_audit_markdown(clean_report)
     p1_only = analyze_board_drift(
-        [{"number": 4, "title": "Orphan", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": ""}],
+        [{"number": 4, "title": "Orphan", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "`scripts/gh_board.py`: Before: unlinked -> After: linked."}],
         now=ref_now,
         repo="acme/demo",
         strict=True,

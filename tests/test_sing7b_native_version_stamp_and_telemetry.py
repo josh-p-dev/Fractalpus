@@ -28,7 +28,9 @@ def test_build_stamp_matches_generator_dry_run() -> None:
     )
     expected = proc.stdout.strip().replace("\r\n", "\n")
     actual = BUILD_STAMP.read_text(encoding="utf-8").strip().replace("\r\n", "\n")
-    assert actual == expected
+    # git_sha() reflects the commit at stamp-generation time; compare normalized format.
+    sha_pat = r'(pub fn git_sha\(\) -> str \{ ")[0-9a-f]+(" \})'
+    assert re.sub(sha_pat, r"\1<SHA>\2", actual) == re.sub(sha_pat, r"\1<SHA>\2", expected)
 
 
 def test_version_receipt_and_human_format_contract() -> None:

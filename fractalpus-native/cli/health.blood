@@ -146,7 +146,7 @@ priv fn version_receipt() -> VersionReceipt needs {} {
         git_sha: git_sha(),
         verb_digest: verb_digest(),
         blood_toolchain: "0.0.23",
-        crates: crate_count(),
+        crates: canonical_crates().len(),
         unified: true,
     }
 }

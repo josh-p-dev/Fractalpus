@@ -342,8 +342,20 @@ def test_trajectory_cerebellum_facade_crystallize_workflows(tmp_path: Path) -> N
         f'{_PY_BIN} -c "print(84)"',
     )
     trajectories = [
-        {"trajectory_id": "c-1", "session_id": "s1", "steps": list(steps), "verified": True},
-        {"trajectory_id": "c-2", "session_id": "s2", "steps": list(steps), "verified": True},
+        {
+            "trajectory_id": "c-1",
+            "session_id": "s1",
+            "steps": list(steps),
+            "verified": True,
+            "exit_codes": [0, 0],
+        },
+        {
+            "trajectory_id": "c-2",
+            "session_id": "s2",
+            "steps": list(steps),
+            "verified": True,
+            "exit_codes": [0, 0],
+        },
     ]
 
     report = tc.crystallize_cerebellum_workflows(

@@ -55,14 +55,20 @@ def test_windows_memory_probe_live_and_status() -> None:
 
 def test_resolve_pool_headroom_fills_missing_ram_on_windows() -> None:
     fake_base = {"cpu_count": 8, "effective_concurrency": 2, "concurrency": 2, "headroom": {}}
+
+    def _fake_global_memory_status_ex(status_ptr: object) -> int:
+        status = status_ptr._obj  # type: ignore[attr-defined]
+        status.ullAvailPhys = 1024 * 1024 * 1024
+        status.ullTotalPhys = 16 * 1024 * 1024 * 1024
+        return 1
+
+    fake_windll = SimpleNamespace(
+        kernel32=SimpleNamespace(GlobalMemoryStatusEx=_fake_global_memory_status_ex)
+    )
     with (
         patch.object(pool_dispatcher, "os", SimpleNamespace(name="nt", cpu_count=lambda: 8)),
         patch.object(pool_dispatcher, "resolve_adaptive_concurrency", return_value=fake_base),
-        patch.object(
-            pool_dispatcher,
-            "_probe_windows_memory_bytes",
-            return_value=(1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024),
-        ),
+        patch.object(pool_dispatcher.ctypes, "windll", fake_windll, create=True),
     ):
         resolved = _resolve_pool_headroom()
     assert resolved["ram_available_bytes"] == 1024 * 1024 * 1024
@@ -76,10 +82,13 @@ def test_resolve_pool_headroom_fills_missing_ram_on_windows() -> None:
 
 def test_resolve_pool_headroom_fallback_when_probe_returns_none() -> None:
     fake_base = {"cpu_count": 4, "concurrency": 2, "headroom": {}}
+    fake_windll = SimpleNamespace(
+        kernel32=SimpleNamespace(GlobalMemoryStatusEx=lambda _status_ptr: 0)
+    )
     with (
         patch.object(pool_dispatcher, "os", SimpleNamespace(name="nt", cpu_count=lambda: 4)),
         patch.object(pool_dispatcher, "resolve_adaptive_concurrency", return_value=fake_base),
-        patch.object(pool_dispatcher, "_probe_windows_memory_bytes", return_value=None),
+        patch.object(pool_dispatcher.ctypes, "windll", fake_windll, create=True),
     ):
         resolved = _resolve_pool_headroom()
     assert resolved["concurrency"] == 2

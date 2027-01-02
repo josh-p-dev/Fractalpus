@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -236,6 +237,7 @@ _REEXPORTED_SYMBOLS = (
     _try_native_cone_assembly,
     _try_native_memory_ppr,
     normalize_bitemporal_record,
+    subprocess,
 )
 
 

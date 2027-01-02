@@ -30,8 +30,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from fractalpus.auto_transmission import select_transmission_gear_and_model
 from fractalpus.bus_cells import role_routing_cell
 from fractalpus.smartscripts.compiler import SmartScriptManifest, SmartScriptStep
@@ -551,14 +549,6 @@ def test_stage_b_real_smartscript_and_depot_execution_telemetry(tmp_path: Path) 
     assert isinstance(result["cockpit"]["tier_mix"], dict)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Unmocked gap: record_execution_outcome/emit_capability_ledger_event do not "
-        "emit top-level gear/tier (S0/S1/S2) fields consumed by "
-        "generate_smartscript_adoption_cockpit, so cockpit stays UNMEASURED."
-    ),
-)
 def test_stage_b_cockpit_measures_tier_mix_from_ledger(tmp_path: Path) -> None:
     repo_root, ops_dir = _init_pure_python_repo(tmp_path)
     result = _run_stage_b(repo_root, ops_dir)

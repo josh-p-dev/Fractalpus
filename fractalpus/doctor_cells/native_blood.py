@@ -331,6 +331,7 @@ def audit_split_brain_parity(
     native_binary: Path | str | None = None,
     mcp_status: dict[str, Any] | None = None,
     min_mcp_tools: int = _DEFAULT_MIN_UNIFIED_MCP_TOOLS,
+    fast_mode: bool = False,
 ) -> dict[str, Any]:
     """Read-only Full Parity Receipt checking Pythons, plugin, native binary, MCP, SmartScripts, and legacy config."""
     root = Path(repo_root).resolve()
@@ -389,17 +390,25 @@ def audit_split_brain_parity(
         mcp_info.setdefault("live_verified", True)
     else:
         mcp_info = {"tool_count": None, "repo_root": None, "source": "local_registry_unverified", "live_verified": False}
-        try:
-            from fractalpus.mcp_server import tools as _mcp_tools  # type: ignore[import-not-found]
+        # Avoid cold-importing mcp_server.tools (190+ modules, including smartscripts
+        # and openrouter_client) during fast default doctor runs to prevent importlib
+        # lock contention with concurrent doctor checks; read it only when already
+        # loaded in sys.modules or when explicitly requested (non-fast mode).
+        _loaded_mcp_tools = sys.modules.get("fractalpus.mcp_server.tools")
+        if _loaded_mcp_tools is not None or not fast_mode:
+            try:
+                _mcp_tools = _loaded_mcp_tools
+                if _mcp_tools is None:
+                    from fractalpus.mcp_server import tools as _mcp_tools  # type: ignore[import-not-found]
 
-            # Count the same stage-filtered tools without importing every organ
-            # just to populate the description of the fractalpus_do schema.
-            _mcp_tools._ensure_default_tools_registered()
-            tools = [{"name": name} for name in _mcp_tools._TOOL_REGISTRY]
-            stage = _mcp_tools.get_active_do_stage(root)
-            mcp_info["local_registry_tool_count"] = len(_mcp_tools.filter_tools_for_stage(tools, stage))
-        except Exception:
-            pass
+                # Count the same stage-filtered tools without importing every organ
+                # just to populate the description of the fractalpus_do schema.
+                _mcp_tools._ensure_default_tools_registered()
+                tools = [{"name": name} for name in _mcp_tools._TOOL_REGISTRY]
+                stage = _mcp_tools.get_active_do_stage(root)
+                mcp_info["local_registry_tool_count"] = len(_mcp_tools.filter_tools_for_stage(tools, stage))
+            except Exception:
+                pass
 
     ss_info = _lazy_inspect_smartscripts_summary(root)
     ops_dir_fn = _resolve_attr("_resolve_ops_dir", _resolve_ops_dir)
@@ -506,12 +515,14 @@ def audit_split_brain_parity(
 def _check_parity_split_brain(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "parity.split_brain"
     audit_fn = _resolve_attr("audit_split_brain_parity", audit_split_brain_parity)
-    receipt = audit_fn(
-        repo_root,
-        plugins_dir=ctx.get("plugins_dir"),
-        native_binary=ctx.get("native_bin"),
-        mcp_status=ctx.get("mcp_status"),
-    )
+    audit_kwargs: dict[str, Any] = {
+        "plugins_dir": ctx.get("plugins_dir"),
+        "native_binary": ctx.get("native_bin"),
+        "mcp_status": ctx.get("mcp_status"),
+    }
+    if audit_fn is audit_split_brain_parity:
+        audit_kwargs["fast_mode"] = bool(ctx.get("fast_default_run"))
+    receipt = audit_fn(repo_root, **audit_kwargs)
     if receipt["ok"] and not receipt.get("warnings"):
         return _make_check(
             cid,

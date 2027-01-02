@@ -8,7 +8,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -233,59 +232,65 @@ def test_status_reader_valid_native_json_succeeds(
 
 
 def test_install_status_cell_surfaces_native_telemetry_json_and_human(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = _seed_minimal_repo(tmp_path)
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
-    fake_view = _valid_status_payload(repo)
-    fake_telemetry = {
-        "used_native": True,
-        "latency_ms": 4.25,
-        "fallback_reason": None,
-    }
-    fake_sr_mod = SimpleNamespace(
-        format_dad=lambda _v: "[OK] Mission: Native Status Test",
-        read_status=lambda _r: fake_view,
-        dispatch_status_native=lambda _r, shifts_dir=None: (fake_view, fake_telemetry),
-    )
-    fake_info = {
-        "plugin_root": str(repo),
-        "upstream_version": "1.0.0",
-        "installed_path": str(plugins_dir / "fractalpus"),
-        "install_mode": "not_installed",
-        "install_target": None,
-        "installed_version": None,
-        "up_to_date": False,
-        "repo": {
-            "path": str(repo),
-            "repo_config_path": None,
-            "repo_schema_version": None,
-            "has_legacy_org_config": False,
-            "has_local_override": False,
-        },
-        "legacy_plugins": [],
-        "role_overrides": {},
-    }
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
 
-    with (
-        patch.object(install_status_cell, "_import_fractalpus_module", return_value=fake_sr_mod),
-        patch.object(install_status_cell, "_collect_status", return_value=dict(fake_info)),
+    # 1. Missing native binary -> honest python_fallback telemetry in --json output
+    with patch(
+        "fractalpus.cli_native_portal.resolve_native_binary",
+        return_value=(None, "", "binary_not_found"),
     ):
         rc_json = install_status_cell.cmd_status(
-            argparse.Namespace(repo=str(repo), plugins_dir=str(plugins_dir), json=True, shifts_dir=None)
+            argparse.Namespace(
+                repo=str(repo),
+                plugins_dir=str(plugins_dir),
+                json=True,
+                shifts_dir=None,
+            )
         )
-        out_json = capsys.readouterr().out
-        parsed = json.loads(out_json)
-        assert rc_json == 0
-        assert parsed["native_dispatch"] == fake_telemetry
+    out_json = capsys.readouterr().out
+    parsed = json.loads(out_json)
+    assert rc_json == 0
+    assert parsed["native_dispatch"]["used_native"] is False
+    assert parsed["native_dispatch"]["fallback_reason"] == "binary_not_found"
+    assert isinstance(parsed["native_dispatch"]["latency_ms"], float)
+    assert parsed["native_dispatch"]["latency_ms"] >= 0.0
+    assert parsed["status_reader"]["mission"]["title"] == "Fallback Mission"
 
+    # 2. Valid native binary response -> native dispatch telemetry in human output
+    fake_exe = _make_fake_native_script(tmp_path, "# stub")
+    fake_view = _valid_status_payload(repo)
+    proc = subprocess.CompletedProcess(
+        args=[str(fake_exe), "status", "--json"],
+        returncode=0,
+        stdout=json.dumps(fake_view),
+        stderr="",
+    )
+    with (
+        patch(
+            "fractalpus.cli_native_portal.resolve_native_binary",
+            return_value=(fake_exe, "a" * 64, "verified_sha256sums"),
+        ),
+        patch("subprocess.run", return_value=proc),
+    ):
         rc_human = install_status_cell.cmd_status(
-            argparse.Namespace(repo=str(repo), plugins_dir=str(plugins_dir), json=False, shifts_dir=None)
+            argparse.Namespace(
+                repo=str(repo),
+                plugins_dir=str(plugins_dir),
+                json=False,
+                shifts_dir=None,
+            )
         )
-        out_human = capsys.readouterr().out
-        assert rc_human == 0
-        assert "native_dispatch   : native (4.25ms)" in out_human
+    out_human = capsys.readouterr().out
+    assert rc_human == 0
+    assert "native_dispatch   : native (" in out_human
+    assert "Native Status Test" in out_human
 
 
 def test_org_bus_readonly_native_routing_success_and_fallback(
@@ -357,14 +362,29 @@ def test_org_bus_readonly_native_routing_success_and_fallback(
 def test_org_bus_main_dispatches_readonly_native_without_python_bootstrap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    fake_exe = _make_fake_native_script(tmp_path, "# stub")
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
     monkeypatch.setattr(sys, "argv", ["org_bus.py", "status", "--json"])
+    proc_ok = subprocess.CompletedProcess(
+        args=[str(fake_exe), "bus", "status", "--json"],
+        returncode=0,
+        stdout=json.dumps({"ok": True, "lanes": [], "source": "native"}),
+        stderr="",
+    )
     with (
-        patch.object(org_bus, "_try_native_readonly_bus", return_value=0) as mock_native,
-        patch.object(org_bus, "_ensure_bootstrapped") as mock_bootstrap,
+        patch(
+            "fractalpus.cli_native_portal.resolve_native_binary",
+            return_value=(fake_exe, "a" * 64, "verified_sha256sums"),
+        ),
+        patch("subprocess.run", return_value=proc_ok) as mock_run,
     ):
         rc = org_bus.main()
 
     assert rc == 0
-    mock_native.assert_called_once_with(["status", "--json"])
-    mock_bootstrap.assert_not_called()
-    assert capsys.readouterr().out == ""
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": True,
+        "lanes": [],
+        "source": "native",
+    }
+    mock_run.assert_called_once()
+    assert mock_run.call_args.args[0] == [str(fake_exe), "bus", "status", "--json"]

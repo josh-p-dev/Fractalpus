@@ -29,6 +29,9 @@ from fractalpus.commands.cli_cells._upgrade_helpers import (
     _resolve_upgrade_mode,
     _sync_repo_lockfile,
     _try_prune_cards,
+    build_upgrade_check_offline_payload,
+    build_upgrade_check_payload,
+    format_upgrade_check_text,
 )
 from fractalpus.commands.cli_cells.upgrade_github_cell import _cmd_upgrade_from_github
 from fractalpus.fs_atomic import atomic_replace_with_retry
@@ -73,32 +76,27 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         installed_version = get_ver_fn(find_root_fn().resolve())
         try:
             release = fetch_rel_fn()
-            latest_tag = str(release.get("tag_name") or "").strip()
-            release_url = str(release.get("html_url") or "")
-            update_available = bool(
-                latest_tag and parse_ver_fn(latest_tag) > parse_ver_fn(installed_version)
+            payload = build_upgrade_check_payload(
+                installed_version=installed_version,
+                release=release,
+                parse_ver_fn=parse_ver_fn,
+                auto_upgrade_hook_enabled=auto_hook_fn(),
             )
-            payload = {
-                "installed_version": installed_version,
-                "latest_release": latest_tag,
-                "update_available": update_available,
-                "upgrade_command": "fractalpus upgrade --latest",
-                "auto_upgrade_hook_enabled": auto_hook_fn(),
-                "release_url": release_url,
-            }
             if getattr(args, "json", False):
                 print(json.dumps(payload, indent=2))
             else:
-                print(
-                    f"installed={installed_version} latest={latest_tag} "
-                    f"update_available={update_available} cmd={payload['upgrade_command']}"
-                )
+                print(format_upgrade_check_text(payload))
             return 0
         except Exception as exc:
+            offline_payload = build_upgrade_check_offline_payload(
+                installed_version,
+                str(exc),
+                auto_upgrade_hook_enabled=auto_hook_fn(),
+            )
             if getattr(args, "json", False):
-                print(json.dumps({"ok": False, "error": str(exc), "installed_version": installed_version}, indent=2))
+                print(json.dumps(offline_payload, indent=2))
             else:
-                print(f"error: failed to check latest release: {exc}", file=sys.stderr)
+                print(format_upgrade_check_text(offline_payload), file=sys.stderr)
             return 1
 
     if getattr(args, "latest", False):

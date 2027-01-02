@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
+import fractalpus.rsi as rsi_pkg
 from fractalpus.rsi.harvest_evidence_verifier import (
     compute_record_digest,
     compute_stream_sha384,
@@ -33,7 +36,7 @@ def test_sha384_canonical_json_is_key_order_invariant() -> None:
     da = sha384_canonical_json(a)
     db = sha384_canonical_json(b)
     assert da == db
-    assert len(da) == 96
+    assert len(da) == hashlib.sha384().digest_size * 2
     assert is_valid_sha384_digest(da)
     assert is_valid_sha384_digest(format_sha384_digest(da))
 
@@ -103,3 +106,17 @@ def test_verify_harvest_evidence_clean_stream_passes() -> None:
     assert report["ordering_violation_count"] == 0
     assert report["stream_sha384"] == compute_stream_sha384(records)
     assert is_valid_sha384_digest(report["stream_sha384"])
+
+
+def test_rsi_package_entrypoint_verifies_harvest_evidence() -> None:
+    records = [
+        _signed_record("snap-01", "2027-01-01T00:00:01Z", 1),
+        _signed_record("snap-02", "2027-01-01T00:00:02Z", 2),
+    ]
+    mod = rsi_pkg.harvest_evidence_verifier
+    report = rsi_pkg.verify_harvest_evidence(records)
+    assert report["ok"] is True
+    assert report["stream_sha384"] == mod.compute_stream_sha384(records)
+    assert report["duplicate_count"] == 0
+    assert report["digest_issue_count"] == 0
+    assert report["ordering_violation_count"] == 0

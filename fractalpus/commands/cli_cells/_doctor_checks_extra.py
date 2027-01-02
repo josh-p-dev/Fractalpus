@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from contextvars import ContextVar
 import os
-import threading
-import time
 import re
 import shutil
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from fractalpus.commands.cli_cells._shared import (
     _VALID_L2_ENFORCE_MODES,
@@ -20,9 +22,10 @@ from fractalpus.commands.cli_cells._shared import (
     _load_effective_config,
     _load_script_module,
     _with_l3_model_defaults,
-    get_plugin_version,
     find_plugin_root,
+    get_plugin_version,
 )
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 AddCheckFn = Callable[[str, str, str], None]
 
@@ -560,6 +563,160 @@ def _check_claude_p_sniper(repo_dir: Path, eff_cfg: dict[str, Any] | None, add_c
         add_check("claude_p_sniper", "WARN", f"claude_p_sniper check error ({type(exc).__name__}: {exc})")
 
 
+_DUAL_CLI_FIX_HINTS: dict[str, str] = {
+    "claude": "npm install -g @anthropic-ai/claude-code (or ensure claude is in PATH)",
+    "codex": "npm install -g @openai/codex (or ensure codex is in PATH)",
+}
+
+
+def _standard_cli_candidate_paths(name: str) -> list[Path]:
+    """Return safe OS standard candidate paths for ``name`` without network access."""
+    home = Path.home()
+    dirs: list[Path] = [
+        home / ".local" / "bin",
+        home / ".npm-global" / "bin",
+        Path("/usr/local/bin"),
+        Path("/opt/homebrew/bin"),
+    ]
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        dirs.append(Path(appdata) / "npm")
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        programs = Path(local_appdata) / "Programs"
+        dirs.extend((programs / name, programs / "nodejs"))
+
+    suffixes = ("", ".cmd", ".exe", ".bat") if os.name == "nt" else ("",)
+    candidates: list[Path] = []
+    for base in dirs:
+        for suf in suffixes:
+            candidates.append(base / f"{name}{suf}")
+    return candidates
+
+
+def _discover_cli_binary(name: str) -> str | None:
+    """Auto-discover ``claude`` or ``codex`` offline across PATH and standard OS locations."""
+    found = shutil.which(name)
+    if found:
+        return found
+
+    try:
+        from fractalpus.capability_discovery import _discover_harness_binary_extra
+
+        extra = _discover_harness_binary_extra(name)
+        if extra:
+            return str(extra)
+    except Exception:  # noqa: BLE001
+        pass
+
+    if name == "claude":
+        try:
+            from fractalpus.onboarding.consent_discovery import discover_local_claude_cli
+
+            local_claude = discover_local_claude_cli()
+            if local_claude:
+                return str(local_claude)
+        except Exception:  # noqa: BLE001
+            pass
+
+    for cand in _standard_cli_candidate_paths(name):
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
+def _probe_cli_version(binary_path: str) -> tuple[bool, str, str]:
+    """Probe ``binary_path --version`` offline with bounded timeout and graceful fallback."""
+    try:
+        proc = subprocess.run(
+            [binary_path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **headless_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False, "", "timeout after 5s"
+    except OSError as exc:
+        return False, "", str(exc)
+
+    if proc.returncode == 0:
+        raw = (proc.stdout or proc.stderr or "").strip()
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        version = lines[0] if lines else "unknown"
+        return True, version, "ok"
+    return False, "", f"exit {proc.returncode}"
+
+
+def _check_dual_cli_diagnostics(
+    repo_dir: Path,
+    eff_cfg: dict[str, Any] | None,
+    add_check: AddCheckFn,
+) -> dict[str, dict[str, Any]]:
+    """Strictly offline dual-CLI (``claude`` + ``codex``) discovery and readiness check."""
+    del repo_dir, eff_cfg
+    results: dict[str, dict[str, Any]] = {}
+    ready_names: list[str] = []
+    missing_or_unready: list[str] = []
+
+    for cli_name in ("claude", "codex"):
+        fix_hint = _DUAL_CLI_FIX_HINTS[cli_name]
+        binary_path = _discover_cli_binary(cli_name)
+        if not binary_path:
+            results[cli_name] = {
+                "name": cli_name,
+                "found": False,
+                "path": None,
+                "ready": False,
+                "version": "",
+                "status": "missing",
+                "detail": f"{cli_name} binary not found; fix: {fix_hint}",
+                "fix_hint": fix_hint,
+                "offline": True,
+            }
+            missing_or_unready.append(f"{cli_name}=missing (fix: {fix_hint})")
+            continue
+
+        ok, version, reason = _probe_cli_version(binary_path)
+        if ok:
+            results[cli_name] = {
+                "name": cli_name,
+                "found": True,
+                "path": binary_path,
+                "ready": True,
+                "version": version,
+                "status": "ready",
+                "detail": f"{cli_name} ready ({version})",
+                "fix_hint": "",
+                "offline": True,
+            }
+            ready_names.append(f"{cli_name}={version}")
+        else:
+            results[cli_name] = {
+                "name": cli_name,
+                "found": True,
+                "path": binary_path,
+                "ready": False,
+                "version": "",
+                "status": "not_ready",
+                "detail": f"{cli_name} found at {binary_path} but --version failed ({reason}); fix: {fix_hint}",
+                "fix_hint": fix_hint,
+                "offline": True,
+            }
+            missing_or_unready.append(f"{cli_name}=not_ready({reason}; fix: {fix_hint})")
+
+    if not missing_or_unready:
+        add_check("dual_cli", "PASS", f"both CLIs ready ({', '.join(ready_names)}; offline)")
+    else:
+        parts = ready_names + missing_or_unready
+        add_check("dual_cli", "WARN", f"{'; '.join(parts)} (offline)")
+    return results
+
+
 class _ExtraCheck:
     """A single invocation, with results published only after the worker finishes."""
 
@@ -617,12 +774,13 @@ def _run_doctor_extra_checks(
     plugins_dir: Path,
     eff_cfg_for_checks: dict[str, Any] | None,
     add_check: AddCheckFn,
-) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
+) -> tuple[dict[str, list[str]], dict[str, dict[str, str]], dict[str, dict[str, Any]]]:
     """Run second-half doctor checks concurrently with daemon-thread per-check timeouts."""
     timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S", "5.0"))
     specs = (
         ("repo_toolchains", _check_repo_toolchains, (repo_dir, eff_cfg_for_checks)),
         ("accelerators", _check_accelerators, (plugin_root,)),
+        ("dual_cli", _check_dual_cli_diagnostics, (repo_dir, eff_cfg_for_checks)),
         ("wheel_plugin_parity", _check_wheel_plugin_parity, (plugin_root, plugins_dir)),
         ("vitals", _check_vitals_and_hygiene, (repo_dir,)),
         ("peer_reviewers", _check_peer_reviewers, (repo_dir, plugin_root)),
@@ -657,4 +815,7 @@ def _run_doctor_extra_checks(
     accelerators = completed.get("accelerators")
     if not isinstance(accelerators, dict):
         accelerators = {}
-    return repo_toolchains, accelerators
+    dual_cli = completed.get("dual_cli")
+    if not isinstance(dual_cli, dict):
+        dual_cli = {}
+    return repo_toolchains, accelerators, dual_cli

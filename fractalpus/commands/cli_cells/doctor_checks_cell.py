@@ -510,8 +510,8 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         else:
             add_check(rel, "WARN", f"missing ({p})")
 
-    # 8, 9, wheel parity, vitals, hygiene, peer reviewers
-    repo_toolchains_summary, accelerators_summary = _run_doctor_extra_checks(
+    # 8, 9, wheel parity, vitals, hygiene, peer reviewers, dual CLI
+    repo_toolchains_summary, accelerators_summary, dual_cli_summary = _run_doctor_extra_checks(
         repo_dir, plugin_root, plugins_dir, eff_cfg_for_checks, add_check
     )
     extra_receipt = _emit_doctor_extra_receipt(repo_dir, len(checks))
@@ -522,6 +522,7 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         "checks": checks,
         "repo_toolchains": repo_toolchains_summary,
         "accelerators": accelerators_summary,
+        "dual_cli": dual_cli_summary,
     }
 
 

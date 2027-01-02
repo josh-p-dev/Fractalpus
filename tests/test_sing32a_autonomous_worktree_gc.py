@@ -128,8 +128,15 @@ def test_sweeper_reaps_merged_retired_detached_and_preserves_active_and_dirty(
     _add_branch_worktree(repo, wt_dirty, "sniper/dirty-1", filename="dirty.txt", merge_to_main=True)
     (wt_dirty / "uncommitted.txt").write_text("do not delete\n", encoding="utf-8")
 
-    # Sanity: 5 worktrees registered before GC (main + 4 sniper).
-    assert len(_list_worktree_paths(repo)) == 5
+    # Sanity: all expected worktrees registered before GC (main + 4 sniper).
+    expected_pre_gc = {
+        _norm(repo),
+        _norm(wt_active),
+        _norm(wt_retired),
+        _norm(wt_detached),
+        _norm(wt_dirty),
+    }
+    assert set(_list_worktree_paths(repo)) == expected_pre_gc
 
     # Dry-run must make zero mutations.
     dry_receipt = sweep_stale_and_locked_worktrees(
@@ -140,7 +147,7 @@ def test_sweeper_reaps_merged_retired_detached_and_preserves_active_and_dirty(
     )
     assert dry_receipt.errors == []
     assert len(dry_receipt.planned_actions) == 2
-    assert len(_list_worktree_paths(repo)) == 5
+    assert set(_list_worktree_paths(repo)) == expected_pre_gc
     assert "sniper/retired-1" in _list_local_branches(repo)
 
     # Execute sweep.
@@ -199,7 +206,14 @@ def test_reap_merged_or_closed_worktrees_prunes_branches_and_detached_orphans(
     _add_branch_worktree(repo, wt_dirty, "sniper/dirty-2", filename="dirty2.txt", merge_to_main=True)
     (wt_dirty / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
 
-    assert len(_list_worktree_paths(repo)) == 5
+    expected_pre_gc = {
+        _norm(repo),
+        _norm(wt_active),
+        _norm(wt_merged),
+        _norm(wt_detached),
+        _norm(wt_dirty),
+    }
+    assert set(_list_worktree_paths(repo)) == expected_pre_gc
 
     res = reap_merged_or_closed_worktrees(
         repo,

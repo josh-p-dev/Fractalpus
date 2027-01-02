@@ -78,18 +78,22 @@ def _assert_matches_calibrated(mapping: dict[str, Any], label: str) -> None:
 
 
 def test_all_four_sources_match_calibrated_shift_budgets() -> None:
-    shipped_cfg = _load_shipped_config()
-    shipped_sb = shipped_cfg["shift_budgets"]
     defaults_sb = _FALLBACK_DEFAULT_CONFIG["shift_budgets"]
     onboard_sb = DEFAULT_SHIFT_BUDGETS_CONFIG
     watchdog_sb = _FALLBACK_SHIFT_BUDGETS
 
-    _assert_matches_calibrated(shipped_sb, "fractalpus.config.json")
+    from scripts import config_loader
+
+    loader_sb = config_loader._FALLBACK_DEFAULTS["shift_budgets"]
+
     _assert_matches_calibrated(defaults_sb, "_config_defaults._FALLBACK_DEFAULT_CONFIG")
     _assert_matches_calibrated(onboard_sb, "polyglot_onboard.DEFAULT_SHIFT_BUDGETS_CONFIG")
     _assert_matches_calibrated(watchdog_sb, "shift_staleness_watchdog._FALLBACK_SHIFT_BUDGETS")
+    _assert_matches_calibrated(loader_sb, "config_loader._FALLBACK_DEFAULTS")
 
-    loaded = load_shift_budget_thresholds(REPO_ROOT)
+
+def test_watchdog_fallback_thresholds_without_config_file(tmp_path: Path) -> None:
+    loaded = load_shift_budget_thresholds(tmp_path)
     for key in WATCHDOG_KEYS:
         assert loaded[key] == CALIBRATED_SHIFT_BUDGETS[key], (
             f"load_shift_budget_thresholds.{key}={loaded[key]!r} "

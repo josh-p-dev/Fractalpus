@@ -23,17 +23,17 @@ def _load_shipped_config() -> dict[str, Any]:
 def test_ssot_shift_budgets_75_85_defaults() -> None:
     shipped = _load_shipped_config()
     sb = shipped["shift_budgets"]
-    assert sb["yellow_context_pct"] == 0.55
-    assert sb["red_context_pct"] == 0.70
-    assert sb["context_first_when_tokens_present"] is False
-    assert sb["yellow_turns"] == 180
-    assert sb["red_turns"] == 280
-    assert sb["yellow_steps"] == 450
-    assert sb["red_steps"] == 700
-    assert sb["yellow_transcript_mb"] == 1.2
-    assert sb["red_transcript_mb"] == 2.0
-    assert sb["pcp_rotation_compactions"] == 1
-    assert sb["red_compactions"] == 1
+    assert sb["yellow_context_pct"] == 0.75
+    assert sb["red_context_pct"] == 0.85
+    assert sb["context_first_when_tokens_present"] is True
+    assert sb["yellow_turns"] == 600
+    assert sb["red_turns"] == 800
+    assert sb["yellow_steps"] == 3500
+    assert sb["red_steps"] == 4500
+    assert sb["yellow_transcript_mb"] == 16.0
+    assert sb["red_transcript_mb"] == 24.0
+    assert sb["pcp_rotation_compactions"] == 2
+    assert sb["red_compactions"] == 3
     assert sb["max_pcp_chars"] == 32768
     assert sb["max_current_chars"] == 16384
     assert sb["max_pins_block_chars"] == 6400
@@ -57,8 +57,8 @@ def test_ssot_shift_budgets_75_85_defaults() -> None:
     assert cli_sb["context_first_when_tokens_present"] is False
 
     facts_sb = s0_facts._read_config_defaults(REPO_ROOT)["shift_budgets"]
-    assert facts_sb["yellow_context_pct"] == 0.55
-    assert facts_sb["red_context_pct"] == 0.70
+    assert facts_sb["yellow_context_pct"] == 0.75
+    assert facts_sb["red_context_pct"] == 0.85
 
 
 def test_fresh_downstream_onboarding_defaults() -> None:
@@ -125,7 +125,7 @@ def test_migrate_repo_config_upgrades_legacy_defaults_and_is_idempotent(tmp_path
     sb = migrated["shift_budgets"]
     assert sb["yellow_context_pct"] == 0.75
     assert sb["red_context_pct"] == 0.85
-    assert sb["context_first_when_tokens_present"] is False
+    assert sb["context_first_when_tokens_present"] is True
     assert sb["yellow_turns"] == 600
     assert sb["red_turns"] == 800
     assert sb["yellow_steps"] == 3500
@@ -197,14 +197,14 @@ def test_context_first_and_non_sticky_zone_reeval() -> None:
     )
     assert zone == "green", f"expected green, got {zone} ({reasons})"
 
-    # 55% context -> yellow
+    # 75% context -> yellow
     zone_y, _ = shift_staleness_guard.evaluate_staleness(
         initial_num_steps=100,
         transcript_stats={
             "has_transcript": 1.0,
             "has_token_total": 1.0,
             "real_turns": 50.0,
-            "approx_tokens": 550_000.0,
+            "approx_tokens": 750_000.0,
             "size_mb": 1.0,
             "compactions": 0.0,
         },
@@ -212,14 +212,14 @@ def test_context_first_and_non_sticky_zone_reeval() -> None:
     )
     assert zone_y == "yellow"
 
-    # 70% context -> red
+    # 85% context -> red
     zone_r, _ = shift_staleness_guard.evaluate_staleness(
         initial_num_steps=100,
         transcript_stats={
             "has_transcript": 1.0,
             "has_token_total": 1.0,
             "real_turns": 50.0,
-            "approx_tokens": 700_000.0,
+            "approx_tokens": 850_000.0,
             "size_mb": 1.0,
             "compactions": 0.0,
         },

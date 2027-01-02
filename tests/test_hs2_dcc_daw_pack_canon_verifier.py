@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 from fractalpus.ghost_hands.closed_loop_agent import (
@@ -139,7 +141,7 @@ def test_manifest_digest_determinism_and_mismatch_detection() -> None:
     d1 = compute_pack_manifest_sha384(pack)
     d2 = compute_pack_manifest_sha384(pack)
     assert d1 == d2
-    assert len(d1) == 96
+    assert len(d1) == hashlib.sha384().digest_size * 2
 
     ok_receipt = verify_studio_pack_canon(pack, expected_manifest_sha384=d1)
     assert ok_receipt.passed is True

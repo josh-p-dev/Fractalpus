@@ -5,8 +5,8 @@ Provides deterministic, tamper-evident verification over
 
 - Strips zero-width/bidi obfuscation and applies bounded URL-unquoting before
   scanning step fields and nested metadata for hard-banned Canon Law 1 shortcuts
-  (``bpy``, ``blender --background`` / ``-b ... --python``, ``fluidsynth``,
-  ``reaper -renderproject``, CDP JS injection, ``WM_SETTEXT``, and private
+  (``bpy``, ``--background`` / ``-b ... --python``, ``fluidsynth``,
+  ``-renderproject``, CDP JS injection, ``WM_SETTEXT``, and private
   OSC/RPC/CLI bypasses).
 - Enforces ``ALLOWED_HARDWARE_ACTIONS`` and ``SUPPORTED_STUDIO_APPS``.
 - Computes canonical sorted-JSON ``SHA-384`` manifest and verification-receipt
@@ -83,9 +83,9 @@ _BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?i)(?:\bimport\s+bpy\b|\bbpy\.|\bbpy\b)"),
     ),
     (
-        "blender_headless_bypass",
+        "dcc_headless_bypass",
         re.compile(
-            r"(?i)(?:blender\s+--background|--background\b|(?:^|\s)-b\b[^\n]*?(?:--python|-P)\b)"
+            r"(?i)(?:--background\b|(?:^|\s)-b\b[^\n]*?(?:--python|-P)\b)"
         ),
     ),
     (
@@ -93,8 +93,8 @@ _BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?i)\bfluidsynth\b"),
     ),
     (
-        "reaper_renderproject_bypass",
-        re.compile(r"(?i)(?:reaper\s+-renderproject|-renderproject\b)"),
+        "daw_renderproject_bypass",
+        re.compile(r"(?i)-renderproject\b"),
     ),
     (
         "cdp_js_injection",

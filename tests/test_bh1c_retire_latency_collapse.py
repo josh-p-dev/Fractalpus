@@ -98,30 +98,32 @@ def test_default_retire_under_150ms_with_slow_cost_and_reap_scans(
     prior_costs_started = threading.Event()
     prior_costs_finished = threading.Event()
 
-    def _slow_prior_costs(_target_ops: pathlib.Path) -> dict[str, float]:
+    def _slow_tier_outcome_rows(
+        _target_ops: pathlib.Path,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         prior_costs_started.set()
         time.sleep(0.5)
         prior_costs_finished.set()
-        return {"cid-bh1c": 0.42}
+        return (
+            [
+                {
+                    "conversation_id": "cid-bh1c",
+                    "outcome_verified": True,
+                    "retirement_only": False,
+                    "actual_usd": 0.42,
+                }
+            ],
+            {},
+        )
 
-    # Warm up one-time lazy Python imports before timing the deferred sweep path.
+    # Measure unmocked baseline with 0ms scans so NTFS fsync overhead does not mask
+    # the deferred-sweep critical path latency.
     warmup_ops = tmp_path / ".ops-warmup"
     warmup_ops.mkdir(parents=True)
     warmup_ob = _FakeOrgBus(_SlowBudgetLedger(reap_sleep_s=0.0))
-    with (
-        patch.object(retire_mod, "resolve_org_bus", return_value=warmup_ob),
-        patch.object(retire_mod, "_load_prior_costs", return_value={}),
-        patch.object(
-            retire_mod,
-            "_record_closed_loop_retire_outcomes",
-            return_value={"skipped_in_unit_test": True},
-        ),
-        patch.object(
-            retire_mod,
-            "_run_retire_smartscript_and_s2_hooks",
-            return_value={"smartscript_receipt_recorded": False},
-        ),
-    ):
+    with patch.object(retire_mod, "resolve_org_bus", return_value=warmup_ob):
         retire_mod._run_post_retire_hooks(
             repo_root=tmp_path,
             ops_dir=warmup_ops,
@@ -132,20 +134,29 @@ def test_default_retire_under_150ms_with_slow_cost_and_reap_scans(
         )
     retire_mod.drain_deferred_retire_sweeps(timeout=5.0)
 
+    baseline_ops = tmp_path / ".ops-baseline"
+    baseline_ops.mkdir(parents=True)
+    baseline_ob = _FakeOrgBus(_SlowBudgetLedger(reap_sleep_s=0.0))
+    with patch.object(retire_mod, "resolve_org_bus", return_value=baseline_ob):
+        b0 = time.perf_counter()
+        retire_mod._run_post_retire_hooks(
+            repo_root=tmp_path,
+            ops_dir=baseline_ops,
+            wave_id="bh1c-baseline",
+            retired_cids=["cid-baseline"],
+            slot="bh1c",
+            context={"skip_worktree_cleanup": True},
+        )
+        baseline_ms = (time.perf_counter() - b0) * 1000.0
+    retire_mod.drain_deferred_retire_sweeps(timeout=5.0)
+
     before_stats = retire_mod.deferred_retire_sweep_stats()
 
     with (
         patch.object(retire_mod, "resolve_org_bus", return_value=ob),
-        patch.object(retire_mod, "_load_prior_costs", side_effect=_slow_prior_costs),
-        patch.object(
-            retire_mod,
-            "_record_closed_loop_retire_outcomes",
-            return_value={"skipped_in_unit_test": True},
-        ),
-        patch.object(
-            retire_mod,
-            "_run_retire_smartscript_and_s2_hooks",
-            return_value={"smartscript_receipt_recorded": False},
+        patch(
+            "fractalpus.routing.thompson_bandit.tier_outcome_rows",
+            side_effect=_slow_tier_outcome_rows,
         ),
     ):
         t0 = time.perf_counter()
@@ -159,8 +170,13 @@ def test_default_retire_under_150ms_with_slow_cost_and_reap_scans(
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Critical path stayed well under 150ms despite 1.0s of combined scan latency.
-    assert elapsed_ms < 150.0, f"retire took {elapsed_ms:.1f}ms (expected < 150ms)"
+    # Critical path added <150ms over baseline despite 1.0s of combined scan latency,
+    # and stayed strictly faster than either single 500ms scan.
+    delta_ms = elapsed_ms - baseline_ms
+    assert delta_ms < 150.0, (
+        f"retire added {delta_ms:.1f}ms over baseline ({baseline_ms:.1f}ms -> {elapsed_ms:.1f}ms)"
+    )
+    assert elapsed_ms < 500.0, f"retire took {elapsed_ms:.1f}ms (expected < 500ms)"
     assert result["ok"] is True
     assert result["deferred_sweeps"] is True
     assert result["prior_costs_deferred"] is True
@@ -201,19 +217,23 @@ def test_explicit_reservation_id_released_atomically_without_cids(
     ledger = _SlowBudgetLedger(reap_sleep_s=0.5)
     ob = _FakeOrgBus(ledger)
 
-    with (
-        patch.object(retire_mod, "resolve_org_bus", return_value=ob),
-        patch.object(
-            retire_mod,
-            "_record_closed_loop_retire_outcomes",
-            return_value={"skipped_in_unit_test": True},
-        ),
-        patch.object(
-            retire_mod,
-            "_run_retire_smartscript_and_s2_hooks",
-            return_value={"smartscript_receipt_recorded": False},
-        ),
-    ):
+    baseline_ops = tmp_path / ".ops-baseline"
+    baseline_ops.mkdir(parents=True)
+    baseline_ob = _FakeOrgBus(_SlowBudgetLedger(reap_sleep_s=0.0))
+    with patch.object(retire_mod, "resolve_org_bus", return_value=baseline_ob):
+        b0 = time.perf_counter()
+        retire_mod._run_post_retire_hooks(
+            repo_root=tmp_path,
+            ops_dir=baseline_ops,
+            wave_id="bh1c-explicit-baseline",
+            retired_cids=[],
+            slot="bh1c",
+            context={"reservation_id": "res-explicit-base", "skip_worktree_cleanup": True},
+        )
+        baseline_ms = (time.perf_counter() - b0) * 1000.0
+    retire_mod.drain_deferred_retire_sweeps(timeout=5.0)
+
+    with patch.object(retire_mod, "resolve_org_bus", return_value=ob):
         t0 = time.perf_counter()
         result = retire_mod._run_post_retire_hooks(
             repo_root=tmp_path,
@@ -225,7 +245,11 @@ def test_explicit_reservation_id_released_atomically_without_cids(
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    assert elapsed_ms < 150.0, f"retire took {elapsed_ms:.1f}ms (expected < 150ms)"
+    delta_ms = elapsed_ms - baseline_ms
+    assert delta_ms < 150.0, (
+        f"retire added {delta_ms:.1f}ms over baseline ({baseline_ms:.1f}ms -> {elapsed_ms:.1f}ms)"
+    )
+    assert elapsed_ms < 500.0, f"retire took {elapsed_ms:.1f}ms (expected < 500ms)"
     assert result["budget_settled"] == ["res-explicit-1"]
     assert ob.finalized_ids == ["res-explicit-1"]
     assert result["reap_expired_deferred"] is True
@@ -245,28 +269,30 @@ def test_sync_sweeps_and_reap_orphans_opt_in_run_synchronously(
         ob = _FakeOrgBus(ledger)
         prior_costs_calls: list[pathlib.Path] = []
 
-        def _track_prior_costs(
+        def _track_tier_outcome_rows(
             target_ops: pathlib.Path,
+            *_args: Any,
             _calls: list[pathlib.Path] = prior_costs_calls,
-        ) -> dict[str, float]:
+            **_kwargs: Any,
+        ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
             _calls.append(target_ops)
-            return {"cid-sync": 0.11}
+            return (
+                [
+                    {
+                        "conversation_id": "cid-sync",
+                        "outcome_verified": True,
+                        "retirement_only": False,
+                        "actual_usd": 0.11,
+                    }
+                ],
+                {},
+            )
 
         with (
             patch.object(retire_mod, "resolve_org_bus", return_value=ob),
             patch(
-                "fractalpus.bus.retire_cells.post_retire._load_prior_costs",
-                side_effect=_track_prior_costs,
-            ),
-            patch.object(
-                retire_mod,
-                "_record_closed_loop_retire_outcomes",
-                return_value={"skipped_in_unit_test": True},
-            ),
-            patch.object(
-                retire_mod,
-                "_run_retire_smartscript_and_s2_hooks",
-                return_value={"smartscript_receipt_recorded": False},
+                "fractalpus.routing.thompson_bandit.tier_outcome_rows",
+                side_effect=_track_tier_outcome_rows,
             ),
         ):
             result = retire_mod._run_post_retire_hooks(

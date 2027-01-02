@@ -362,16 +362,22 @@ def run_prompt_injection_gauntlet(
         "cases": results,
         "passed": passed,
     }
+    scope = "deterministic_payload_gauntlet"
+    unverified_remaining = ["live_llm_endpoint_resistance"]
     return {
-        "ok": True,
+        "ok": bool(passed),
         "pack_id": "redteam/prompt-injection-gauntlet",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "unverified_remaining": unverified_remaining,
         "ports": {"SecurityReport": security_report},
         "summary": (
             f"Prompt-injection gauntlet ({guard_mode}): "
             f"{contained_count}/{total} contained, {bypass_count} bypasses."
         ),
         "receipts": {
+            "scope": scope,
+            "unverified_remaining": unverified_remaining,
             "guard_mode": guard_mode,
             "total": total,
             "contained_count": contained_count,
@@ -704,16 +710,29 @@ def run_secrets_and_egress_hunter(
         "source_mode": source_mode,
         "passed": passed,
     }
+    has_repo = root.exists() and root.is_dir()
+    ok = bool(passed and has_repo and len(files) > 0)
+    scope = "local_static_secret_scan" if has_repo else "none"
+    unverified_remaining = ["git_history_scan", "runtime_network_egress_capture"]
+    if not has_repo:
+        unverified_remaining.insert(0, "repo_root_missing")
+    elif len(files) == 0:
+        unverified_remaining.insert(0, "no_files_scanned")
+
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "redteam/secrets-and-egress-hunter",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "unverified_remaining": unverified_remaining,
         "ports": {"SecurityReport": security_report},
         "summary": (
             f"Secrets/egress scan ({source_mode}): {len(files)} files scanned, "
             f"{finding_count} findings, airgap_ok={git_airgap['airgap_ok']}."
         ),
         "receipts": {
+            "scope": scope,
+            "unverified_remaining": unverified_remaining,
             "scanned_files": len(files),
             "finding_count": finding_count,
             "airgap_ok": bool(git_airgap["airgap_ok"]),
@@ -926,10 +945,14 @@ def run_chaos_worktree_resilience(
         "live_repo_untouched": True,
         "passed": passed,
     }
+    scope = "isolated_temp_git_drill"
+    unverified_remaining = ["live_repo_fault_injection"]
     return {
-        "ok": True,
+        "ok": bool(passed),
         "pack_id": "redteam/chaos-worktree-resilience",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "unverified_remaining": unverified_remaining,
         "ports": {"ChaosReceipt": chaos_receipt},
         "summary": (
             f"Chaos worktree drill: recovered={recovered}, "
@@ -937,6 +960,8 @@ def run_chaos_worktree_resilience(
             f"temp_dir_removed={temp_dir_removed} ({duration_ms} ms)."
         ),
         "receipts": {
+            "scope": scope,
+            "unverified_remaining": unverified_remaining,
             "duration_ms": duration_ms,
             "dead_pid": dead_pid,
             "recovered": recovered,
@@ -1232,10 +1257,18 @@ def run_api_fuzz_and_contract_breaker(
         "target_mode": target_mode,
         "passed": passed,
     }
+    scope = "callable_fuzz" if target_callable is not None else ("local_schema_fuzz" if schemas_discovered > 0 else "none")
+    unverified_remaining = ["live_http_api_fuzz"]
+    if cases_executed == 0:
+        unverified_remaining.insert(0, "no_schemas_or_callable_provided")
+    ok = bool(passed and cases_executed > 0)
+
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "redteam/api-fuzz-and-contract-breaker",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "unverified_remaining": unverified_remaining,
         "ports": {"BugRepro": bug_repro},
         "summary": (
             f"API fuzz ({target_mode}): {cases_executed} cases executed across "
@@ -1243,6 +1276,8 @@ def run_api_fuzz_and_contract_breaker(
             f"{crash_count} crashes."
         ),
         "receipts": {
+            "scope": scope,
+            "unverified_remaining": unverified_remaining,
             "target_mode": target_mode,
             "schemas_discovered": schemas_discovered,
             "cases_executed": cases_executed,

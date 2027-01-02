@@ -898,10 +898,22 @@ def run_morning_ceo_briefing(
         script_file.write_text(audio_script + "\n", encoding="utf-8")
         written_files = [str(md_file), str(html_file), str(script_file)]
 
+    has_repo = root.exists() and root.is_dir()
+    ok = has_repo
+    scope = "local_repo_snapshot" if has_repo else "none"
+    unverified_remaining = [
+        "audio_waveform_rendering",
+        "live_github_pr_status",
+    ]
+    if not has_repo:
+        unverified_remaining.insert(0, "repo_root_missing")
+
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "founder/morning-ceo-briefing",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "unverified_remaining": unverified_remaining,
         "composed_stages": composed_stages,
         "audio_script": audio_script,
         "ports": {
@@ -915,6 +927,8 @@ def run_morning_ceo_briefing(
         ),
         "receipts": {
             "repo_root": str(root),
+            "scope": scope,
+            "unverified_remaining": unverified_remaining,
             "generated_at": generated_at,
             "commit_count": len(commits),
             "open_pr_count": len(resolved_prs),
@@ -1341,10 +1355,21 @@ def run_release_day_autopilot(
         html_file.write_text(html_artifact, encoding="utf-8")
         written_files = [str(bundle_file), str(changelog_file), str(html_file)]
 
+    has_repo = root.exists() and root.is_dir()
+    ok = bool(has_repo and secret_scan["finding_count"] == 0)
+    scope = "local_release_bundle" if has_repo else "none"
+    unverified_remaining = ["remote_ci_status", "remote_release_publication"]
+    if not has_repo:
+        unverified_remaining.insert(0, "repo_root_missing")
+    if secret_scan["finding_count"] > 0:
+        unverified_remaining.append("secret_findings_present")
+
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "founder/release-day-autopilot",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "unverified_remaining": unverified_remaining,
         "composed_stages": composed_stages,
         "ports": {
             "ReleaseBundle": release_bundle,
@@ -1357,6 +1382,8 @@ def run_release_day_autopilot(
         ),
         "receipts": {
             "repo_root": str(root),
+            "scope": scope,
+            "unverified_remaining": unverified_remaining,
             "version": version,
             "tag": resolved_tag,
             "since_ref": effective_since,
@@ -1564,10 +1591,20 @@ def run_user_friction_miner(
     else:
         md_lines.append("No friction signals were detected across the inspected sources.")
 
+    has_repo = root.exists() and root.is_dir()
+    has_inputs = bool(events or issues or "HistoricalContext" in ports_in or has_repo)
+    ok = has_inputs
+    scope = "local_signal_mining" if has_inputs else "none"
+    unverified_remaining = ["live_github_issues_fetch", "user_interview_validation"]
+    if not has_inputs:
+        unverified_remaining.insert(0, "no_repo_or_signal_sources")
+
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "founder/user-friction-miner",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "unverified_remaining": unverified_remaining,
         "ports": {
             "DecisionList": decision_list,
             "MarkdownBrief": "\n".join(md_lines) + "\n",
@@ -1578,6 +1615,8 @@ def run_user_friction_miner(
         ),
         "receipts": {
             "repo_root": str(root),
+            "scope": scope,
+            "unverified_remaining": unverified_remaining,
             "signal_count": len(raw_signals),
             "cluster_count": len(clusters),
             "epic_count": len(decision_list),
@@ -1756,10 +1795,19 @@ def run_demo_magic_generator(
             "",
         ])
 
+    has_repo = root.exists() and root.is_dir()
+    ok = has_repo
+    scope = "script_plan_only" if has_repo else "none"
+    unverified_remaining = ["live_command_execution", "video_recording"]
+    if not has_repo:
+        unverified_remaining.insert(0, "repo_root_missing")
+
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "founder/demo-magic-generator",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "unverified_remaining": unverified_remaining,
         "ports": {
             "MarkdownBrief": "\n".join(md_lines).rstrip() + "\n",
         },
@@ -1769,6 +1817,8 @@ def run_demo_magic_generator(
         ),
         "receipts": {
             "repo_root": str(root),
+            "scope": scope,
+            "unverified_remaining": unverified_remaining,
             "repo_name": repo_name,
             "duration_seconds": total_seconds,
             "pyproject_scripts": sorted(pyproject_scripts.keys()),

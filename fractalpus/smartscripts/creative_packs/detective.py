@@ -349,6 +349,8 @@ def run_git_archaeologist(
         "ok": True,
         "pack_id": pack_id,
         "cost_tier": "s0_deterministic",
+        "scope": "local_git_history",
+        "unverified_remaining": ["remote_git_history_beyond_clone"],
         "ports": {
             "HistoricalContext": {
                 "commits": commits,
@@ -371,6 +373,8 @@ def run_git_archaeologist(
             f"{len(sorted_refs)} issue/PR ref(s)."
         ),
         "receipts": {
+            "scope": "local_git_history",
+            "unverified_remaining": ["remote_git_history_beyond_clone"],
             "repo_root": str(root),
             "command": cmd,
             "exit_code": proc.returncode,
@@ -575,6 +579,8 @@ def run_flaky_test_exorcist(
         "ok": True,
         "pack_id": pack_id,
         "cost_tier": "s0_deterministic",
+        "scope": "local_repeated_test_execution",
+        "unverified_remaining": ["ci_matrix_variance"],
         "ports": {
             "BugRepro": {
                 "target": effective_target or "self_probe",
@@ -878,6 +884,8 @@ def run_dead_code_and_bloat_reaper(
         "ok": True,
         "pack_id": pack_id,
         "cost_tier": "s0_deterministic",
+        "scope": "static_ast_scan",
+        "unverified_remaining": ["dynamic_reflection_callers", "runtime_test_suite"],
         "ports": {
             "RefactorPlan": {
                 "dead_code_candidates": {
@@ -1193,6 +1201,8 @@ def run_perf_flamegraph_hunter(
         "ok": True,
         "pack_id": pack_id,
         "cost_tier": "s0_deterministic",
+        "scope": "local_profile_run",
+        "unverified_remaining": ["production_load_profile"],
         "ports": {
             "PerfReport": {
                 "mode": mode,
@@ -1210,6 +1220,8 @@ def run_perf_flamegraph_hunter(
             f"top {len(hot_functions)} hot function(s), {len(import_timings)} import timing(s)."
         ),
         "receipts": {
+            "scope": "local_profile_run",
+            "unverified_remaining": ["production_load_profile"],
             "repo_root": str(root),
             "mode": mode,
             "top_n": top_n,
@@ -1576,6 +1588,8 @@ def run_dependency_time_bomb(
         "ok": True,
         "pack_id": pack_id,
         "cost_tier": "s0_deterministic",
+        "scope": "local_manifest_static_audit",
+        "unverified_remaining": ["remote_cve_advisory_lookup", "transitive_lockfile_resolution"],
         "ports": {
             "SecurityReport": {
                 "files_scanned": files_scanned,
@@ -1593,6 +1607,8 @@ def run_dependency_time_bomb(
             f"risk_score={risk_score}/100, {len(findings)} finding(s)."
         ),
         "receipts": {
+            "scope": "local_manifest_static_audit",
+            "unverified_remaining": ["remote_cve_advisory_lookup", "transitive_lockfile_resolution"],
             "repo_root": str(root),
             "files_scanned_count": len(files_scanned),
             "tomllib_available": tomllib is not None,

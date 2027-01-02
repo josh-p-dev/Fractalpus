@@ -115,6 +115,7 @@ try {
 
     if ($DryRun) {
         Write-Output ("DRY_RUN: would download and verify {0}/{1} (sha256={2})" -f $assetBase, $assetName, $sums[$assetName])
+        Write-Output ("Sums manifest: {0}/{1}" -f $assetBase, $manifest)
         exit 0
     }
 

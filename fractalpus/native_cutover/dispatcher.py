@@ -951,6 +951,7 @@ class NativeHotPathDispatcher:
             )
             proc: subprocess.CompletedProcess[bytes] | None = None
             timed_out = False
+            timeout_stderr: str | bytes | None = None
             os_error_msg: str | None = None
             try:
                 proc = subprocess.run(
@@ -962,8 +963,9 @@ class NativeHotPathDispatcher:
                     cwd=str(self.repo_root),
                     **windows_silent_subprocess_kwargs(),
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 timed_out = True
+                timeout_stderr = exc.stderr
             except OSError as exc:
                 os_error_msg = str(exc)
 
@@ -972,9 +974,8 @@ class NativeHotPathDispatcher:
                 timed_out=timed_out,
                 os_error=os_error_msg,
                 fallback_on_nonzero=True,
-                stderr=proc.stderr if proc is not None else None,
+                stderr=proc.stderr if proc is not None else timeout_stderr,
             )
-            proc_stderr_tail = proc_outcome.stderr_tail
             if proc_outcome.should_fallback or proc is None:
                 res = self._run_fallback(
                     domain=domain,
@@ -983,7 +984,7 @@ class NativeHotPathDispatcher:
                     t0=t0,
                     binary_path=str(exe),
                     binary_sha256=actual_sha256,
-                    stderr_tail=proc_stderr_tail,
+                    stderr_tail=proc_outcome.stderr_tail,
                     python_baseline_ms=python_baseline_ms,
                     trip_breaker=proc_outcome.trip_breaker,
                     record_cb_failure=proc_outcome.record_cb_failure,
@@ -992,7 +993,14 @@ class NativeHotPathDispatcher:
                 probe_completed = True
                 return res
 
-            proc_stderr_tail = redact_bucket_a_stderr(proc.stderr)
+            proc_stderr_tail_cache: str | None = None
+
+            def _lazy_stderr_tail() -> str:
+                nonlocal proc_stderr_tail_cache
+                if proc_stderr_tail_cache is None:
+                    proc_stderr_tail_cache = redact_bucket_a_stderr(proc.stderr)
+                return proc_stderr_tail_cache
+
             try:
                 stdout_text = proc.stdout.decode("utf-8")
             except UnicodeDecodeError as exc:
@@ -1003,7 +1011,7 @@ class NativeHotPathDispatcher:
                     t0=t0,
                     binary_path=str(exe),
                     binary_sha256=actual_sha256,
-                    stderr_tail=proc_stderr_tail,
+                    stderr_tail=_lazy_stderr_tail(),
                     python_baseline_ms=python_baseline_ms,
                     record_cb_failure=True,
                     probe_acquired=probe_acquired,
@@ -1019,7 +1027,7 @@ class NativeHotPathDispatcher:
                     t0=t0,
                     binary_path=str(exe),
                     binary_sha256=actual_sha256,
-                    stderr_tail=proc_stderr_tail,
+                    stderr_tail=_lazy_stderr_tail(),
                     python_baseline_ms=python_baseline_ms,
                     record_cb_failure=True,
                     probe_acquired=probe_acquired,
@@ -1041,7 +1049,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
-                        stderr_tail=proc_stderr_tail,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1057,7 +1065,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
-                        stderr_tail=proc_stderr_tail,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1073,7 +1081,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
-                        stderr_tail=proc_stderr_tail,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1089,7 +1097,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
-                        stderr_tail=proc_stderr_tail,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1107,7 +1115,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
-                        stderr_tail=proc_stderr_tail,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1351,7 +1359,7 @@ def dispatch_front_door_cli(
         binary_sha256: str = "",
         returncode: int | None = None,
         stdout: str = "",
-        stderr: str = "",
+        stderr: str | bytes | None = "",
     ) -> dict[str, Any]:
         _FRONT_DOOR_COUNTS["fallback"] += 1
         eff_sha = (binary_sha256 or "").strip().lower() or compute_binary_sha256_safe(
@@ -1441,8 +1449,14 @@ def dispatch_front_door_cli(
             cwd=str(eff_repo),
             **windows_silent_subprocess_kwargs(),
         )
-    except subprocess.TimeoutExpired:
-        return _finish_fallback(domain, "native_timeout", binary_path=str(exe), binary_sha256=sha)
+    except subprocess.TimeoutExpired as exc:
+        return _finish_fallback(
+            domain,
+            "native_timeout",
+            binary_path=str(exe),
+            binary_sha256=sha,
+            stderr=exc.stderr,
+        )
     except OSError as exc:
         return _finish_fallback(
             domain, f"native_os_error:{exc}", binary_path=str(exe), binary_sha256=sha

@@ -11,6 +11,7 @@ from fractalpus.bus.retire_cells.outcome_hooks import (
     _record_active_bai_and_specialist_memory_on_retire,
 )
 from fractalpus.routing_economy import RoutingEconomy, record_routing_economy_outcome
+from scripts.config_loader import MODEL_SLUG_GEMINI_HELIUM_MEDIUM
 
 
 def _init_temp_git_repo(repo_dir: pathlib.Path) -> str:
@@ -65,10 +66,10 @@ def test_missing_done_json_degrades_gracefully_without_fake_reward(tmp_path: pat
         specialist_id="builder",
         evidence={"outcome_verified": True},
         five_state="VERIFIED_PASS",
-        card={"model": "gemini-2.5-pro"},
+        card={"model": MODEL_SLUG_GEMINI_HELIUM_MEDIUM},
         worktree_path=repo_dir,
     )
-    assert res["model"] == "gemini-2.5-pro"
+    assert res["model"] == MODEL_SLUG_GEMINI_HELIUM_MEDIUM
     assert res["candidate_sha"] == head_sha
     assert res["done_present"] is False
     assert res["ci_bounced"] is False
@@ -77,7 +78,7 @@ def test_missing_done_json_degrades_gracefully_without_fake_reward(tmp_path: pat
     ledger_lines = (ops_dir / "routing_ledger.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(ledger_lines) == 1
     row = json.loads(ledger_lines[0])
-    assert row["model"] == "gemini-2.5-pro"
+    assert row["model"] == MODEL_SLUG_GEMINI_HELIUM_MEDIUM
     assert row["candidate_sha"] == head_sha
     assert row["done_present"] is False
     assert row["reward_scalar"] is None

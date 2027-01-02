@@ -181,6 +181,32 @@ def _clean_stale_build_lib(repo_root: Path) -> None:
             shutil.rmtree(candidate)
 
 
+def _iter_package_py_files(repo_root: Path) -> list[tuple[str, Path]]:
+    """Return sorted ``(rel_posix, abs_path)`` pairs for all ``fractalpus/**/*.py`` files.
+
+    Guarantees that every nested Python package (including all ``fractalpus.*_cells``
+    subpackages) is present in built wheels even if setuptools cache or discovery lags.
+    """
+    pkg_dir = repo_root / "fractalpus"
+    if not pkg_dir.is_dir():
+        return []
+    collected: dict[str, Path] = {}
+    for current_root, dirnames, filenames in os.walk(pkg_dir):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not _is_excluded_dir(d) and d != "_plugin_root"
+        )
+        current_path = Path(current_root)
+        for fname in sorted(filenames):
+            if not fname.endswith(".py") or _is_excluded_file(fname):
+                continue
+            abs_file = current_path / fname
+            rel_posix = abs_file.relative_to(repo_root).as_posix()
+            collected[rel_posix] = abs_file
+    return sorted(collected.items(), key=lambda item: item[0])
+
+
 def _iter_plugin_files(repo_root: Path) -> list[tuple[str, Path]]:
     """Return sorted `(rel_posix, abs_path)` pairs for the canonical plugin bundle."""
     collected: dict[str, Path] = {}
@@ -328,6 +354,15 @@ def build_wheel(
                 dst_zf.writestr(_make_zip_info(tl_name), tl_payload)
                 written_names.add(tl_name)
                 recorded_entries.append((tl_name, tl_payload))
+
+            for rel_posix, abs_path in _iter_package_py_files(repo_root):
+                if rel_posix in written_names:
+                    continue
+                payload = abs_path.read_bytes()
+                out_info = _make_zip_info(rel_posix)
+                dst_zf.writestr(out_info, payload)
+                written_names.add(rel_posix)
+                recorded_entries.append((rel_posix, payload))
 
             for rel_posix, abs_path in plugin_files:
                 arcname = f"{_BUNDLE_PREFIX}{rel_posix}"

@@ -237,6 +237,7 @@ class QuotaLane:
     priority: int = 1
     merge_critical: bool = False
     demand: int = 1
+    tenant_id: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "lane_id", str(self.lane_id).strip())
@@ -244,6 +245,12 @@ class QuotaLane:
         object.__setattr__(self, "priority", max(1, int(self.priority)))
         object.__setattr__(self, "merge_critical", bool(self.merge_critical))
         object.__setattr__(self, "demand", max(1, int(self.demand)))
+        object.__setattr__(self, "tenant_id", str(self.tenant_id).strip())
+
+    @property
+    def effective_tenant_id(self) -> str:
+        """Return explicit ``tenant_id`` when set, otherwise fall back to ``lane_id``."""
+        return self.tenant_id or self.lane_id
 
 
 @dataclass(frozen=True)
@@ -288,6 +295,7 @@ def _coerce_lane(item: QuotaLane | Mapping[str, Any]) -> QuotaLane:
         priority=int(item.get("priority", 1)),
         merge_critical=bool(item.get("merge_critical", False)),
         demand=int(raw_demand),
+        tenant_id=str(item.get("tenant_id", "")),
     )
 
 
@@ -334,6 +342,95 @@ def _proportional_split(budget: int, weights: Sequence[float]) -> list[int]:
     return floors
 
 
+def _weighted_fair_tenant_split(
+    budget: int,
+    lanes: Sequence[QuotaLane],
+    indices: Sequence[int],
+) -> dict[int, int]:
+    """Allocate ``budget`` across ``indices`` via weighted max-min tenant water-filling.
+
+    Groups lanes by ``effective_tenant_id`` so multi-lane fan-out (Sybil inflation)
+    cannot multiply a tenant's share. Tenant weight is the maximum priority across
+    the tenant's lanes in the group.
+    """
+    result = {idx: 0 for idx in indices}
+    if not indices or budget <= 0:
+        return result
+
+    tenant_groups: dict[str, list[int]] = {}
+    for idx in indices:
+        tid = lanes[idx].effective_tenant_id
+        tenant_groups.setdefault(tid, []).append(idx)
+
+    tenant_order = list(tenant_groups.keys())
+    tenant_weight = {
+        tid: float(max(lanes[i].priority for i in group))
+        for tid, group in tenant_groups.items()
+    }
+    tenant_demand = {
+        tid: sum(lanes[i].demand for i in group)
+        for tid, group in tenant_groups.items()
+    }
+    tenant_allocs = {tid: 0 for tid in tenant_order}
+
+    hungry = [tid for tid in tenant_order if tenant_demand[tid] > 0]
+    remaining = int(budget)
+    while remaining > 0 and hungry:
+        weights_sub = [tenant_weight[tid] for tid in hungry]
+        shares = _proportional_split(remaining, weights_sub)
+        satisfied_any = False
+        still_hungry: list[str] = []
+        for tid, share in zip(hungry, shares):
+            need = tenant_demand[tid] - tenant_allocs[tid]
+            if share >= need:
+                tenant_allocs[tid] += need
+                remaining -= need
+                satisfied_any = True
+            else:
+                still_hungry.append(tid)
+        if not satisfied_any:
+            for tid, share in zip(hungry, shares):
+                tenant_allocs[tid] += share
+            remaining = 0
+            break
+        hungry = still_hungry
+
+    # Starvation-free guarantee across tenants with positive demand.
+    positive_tenants = [tid for tid in tenant_order if tenant_demand[tid] > 0]
+    if budget >= len(positive_tenants):
+        for tid in positive_tenants:
+            if tenant_allocs[tid] > 0:
+                continue
+            donors = [d for d in positive_tenants if tenant_allocs[d] > 1]
+            if not donors:
+                break
+            donor = max(donors, key=lambda d: (tenant_allocs[d], -tenant_order.index(d)))
+            tenant_allocs[donor] -= 1
+            tenant_allocs[tid] += 1
+
+    # Split each tenant's grant proportionally across its own lanes.
+    for tid, group in tenant_groups.items():
+        grant = tenant_allocs[tid]
+        if grant <= 0:
+            continue
+        lane_weights = [float(lanes[i].demand) for i in group]
+        lane_allocs = _proportional_split(grant, lane_weights)
+        if grant >= len(group):
+            for pos in range(len(group)):
+                if lane_allocs[pos] > 0:
+                    continue
+                donor_positions = [p for p in range(len(group)) if lane_allocs[p] > 1]
+                if not donor_positions:
+                    break
+                donor_pos = max(donor_positions, key=lambda p: (lane_allocs[p], -p))
+                lane_allocs[donor_pos] -= 1
+                lane_allocs[pos] += 1
+        for idx, alloc in zip(group, lane_allocs):
+            result[idx] = alloc
+
+    return result
+
+
 def _allocate_group(
     snapshot: GitHubQuotaSnapshot,
     lanes: list[QuotaLane],
@@ -341,6 +438,7 @@ def _allocate_group(
     now_epoch: float,
     retry_after_override_seconds: float,
     secondary_throttled_override: bool,
+    tenant_fair: bool = False,
 ) -> dict[int, QuotaAllocationDecision]:
     reset_delta = max(0.0, snapshot.reset_epoch - now_epoch)
     effective_retry_after = max(
@@ -383,11 +481,19 @@ def _allocate_group(
     #    prioritize merge-critical lanes while pacing non-critical lanes.
     if effective_retry_after > 0.0 or throttled:
         if critical_indices:
-            crit_weights = [
-                float(lanes[idx].demand * lanes[idx].priority)
-                for idx in critical_indices
-            ]
-            crit_allocs = _proportional_split(snapshot.remaining, crit_weights)
+            if tenant_fair:
+                crit_alloc_map = _weighted_fair_tenant_split(
+                    snapshot.remaining,
+                    lanes,
+                    critical_indices,
+                )
+                crit_allocs = [crit_alloc_map[idx] for idx in critical_indices]
+            else:
+                crit_weights = [
+                    float(lanes[idx].demand * lanes[idx].priority)
+                    for idx in critical_indices
+                ]
+                crit_allocs = _proportional_split(snapshot.remaining, crit_weights)
             for idx, alloc in zip(critical_indices, crit_allocs):
                 lane = lanes[idx]
                 decisions[idx] = QuotaAllocationDecision(
@@ -437,11 +543,19 @@ def _allocate_group(
         if critical_indices:
             crit_demand = sum(lanes[idx].demand for idx in critical_indices)
             crit_budget = min(snapshot.remaining, max(crit_demand, len(critical_indices)))
-            crit_weights = [
-                float(lanes[idx].demand * lanes[idx].priority)
-                for idx in critical_indices
-            ]
-            crit_allocs = _proportional_split(crit_budget, crit_weights)
+            if tenant_fair:
+                crit_alloc_map = _weighted_fair_tenant_split(
+                    crit_budget,
+                    lanes,
+                    critical_indices,
+                )
+                crit_allocs = [crit_alloc_map[idx] for idx in critical_indices]
+            else:
+                crit_weights = [
+                    float(lanes[idx].demand * lanes[idx].priority)
+                    for idx in critical_indices
+                ]
+                crit_allocs = _proportional_split(crit_budget, crit_weights)
             remaining_after_critical = max(0, snapshot.remaining - sum(crit_allocs))
             for idx, alloc in zip(critical_indices, crit_allocs):
                 lane = lanes[idx]
@@ -488,14 +602,24 @@ def _allocate_group(
                         retry_after_seconds=0.0,
                     )
             else:
-                non_crit_weights = [
-                    float(lanes[idx].demand * lanes[idx].priority)
-                    for idx in non_critical_indices
-                ]
-                non_crit_allocs = _proportional_split(
-                    remaining_after_critical,
-                    non_crit_weights,
-                )
+                if tenant_fair:
+                    non_crit_alloc_map = _weighted_fair_tenant_split(
+                        remaining_after_critical,
+                        lanes,
+                        non_critical_indices,
+                    )
+                    non_crit_allocs = [
+                        non_crit_alloc_map[idx] for idx in non_critical_indices
+                    ]
+                else:
+                    non_crit_weights = [
+                        float(lanes[idx].demand * lanes[idx].priority)
+                        for idx in non_critical_indices
+                    ]
+                    non_crit_allocs = _proportional_split(
+                        remaining_after_critical,
+                        non_crit_weights,
+                    )
                 for idx, alloc in zip(non_critical_indices, non_crit_allocs):
                     lane = lanes[idx]
                     allowed = alloc > 0
@@ -519,9 +643,19 @@ def _allocate_group(
                     )
         return decisions
 
-    # 4. Ample remaining quota: immediate proportional allocation with 0.0 delay.
-    weights = [float(lane.demand * lane.priority) for lane in lanes]
-    allocs = _proportional_split(snapshot.remaining, weights)
+    # 4. Ample remaining quota: immediate allocation with 0.0 delay.
+    if tenant_fair:
+        fair_map = _weighted_fair_tenant_split(
+            snapshot.remaining,
+            lanes,
+            list(range(len(lanes))),
+        )
+        allocs = [fair_map[idx] for idx in range(len(lanes))]
+        ample_reason = "ample_quota_weighted_fair"
+    else:
+        weights = [float(lane.demand * lane.priority) for lane in lanes]
+        allocs = _proportional_split(snapshot.remaining, weights)
+        ample_reason = "ample_quota_proportional"
     for idx, (lane, alloc) in enumerate(zip(lanes, allocs)):
         decisions[idx] = QuotaAllocationDecision(
             lane_id=lane.lane_id,
@@ -531,7 +665,7 @@ def _allocate_group(
             allowed=alloc > 0,
             allocated_requests=alloc,
             pacing_delay_seconds=0.0,
-            reason="ample_quota_proportional",
+            reason=ample_reason,
             reset_utc=reset_utc,
             retry_after_seconds=0.0,
         )
@@ -549,6 +683,7 @@ def allocate_github_quota(
     now_epoch: float | None = None,
     retry_after_override_seconds: float = 0.0,
     secondary_throttled: bool = False,
+    tenant_fair: bool = False,
 ) -> list[QuotaAllocationDecision]:
     """Allocate REST/GraphQL GitHub API budgets proportionally across active lanes."""
     coerced_lanes = [_coerce_lane(item) for item in lanes]
@@ -588,6 +723,7 @@ def allocate_github_quota(
             now_epoch=now,
             retry_after_override_seconds=retry_after_override_seconds,
             secondary_throttled_override=secondary_throttled,
+            tenant_fair=tenant_fair,
         )
         for local_idx, decision in group_decisions.items():
             results[indices[local_idx]] = decision

@@ -1279,12 +1279,18 @@ def _base_advance_is_disjoint(
     resolved_cwd: str,
     base: _PrBase,
     pr_files: list[str] | tuple[str, ...] | None,
+    rec_base: str = "",
 ) -> bool:
-    """Return True iff base.merge_sha..base.sha modifies no files in pr_files (fail-closed)."""
+    """Return True iff rec_base is in base.merge_sha..base.sha and advance is disjoint from pr_files."""
     if not resolved_cwd or not base.merge_sha or not base.sha or pr_files is None:
         return False
     if base.merge_sha == base.sha:
-        return True
+        return False
+    if rec_base and rec_base != base.merge_sha and not (
+        _is_git_ancestor(resolved_cwd, base.merge_sha, rec_base)
+        and _is_git_ancestor(resolved_cwd, rec_base, base.sha)
+    ):
+        return False
     try:
         proc = subprocess.run(
             ["git", "-C", resolved_cwd, "diff", "--name-only", "-z", f"{base.merge_sha}..{base.sha}"],
@@ -1356,7 +1362,7 @@ def _has_valid_shift_left_astra_receipt(
                 if rec_base != base.sha:
                     if not (
                         base.merge_sha
-                        and _base_advance_is_disjoint(resolved_cwd, base, pr_files)
+                        and _base_advance_is_disjoint(resolved_cwd, base, pr_files, rec_base=rec_base)
                     ):
                         detail = "mismatched base_sha"
                         continue

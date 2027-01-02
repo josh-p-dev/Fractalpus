@@ -754,3 +754,20 @@ def test_astra_dispatcher_audit_refs_returns_origin_main_head_not_merge_base(
     assert head == feature_sha
     assert base_sha == new_main_sha
     assert base_sha != merge_base_sha
+
+
+def test_explicit_base_main_denies_forged_base_sha_outside_base_history(
+    tmp_path: Path,
+) -> None:
+    repo, merge_base_sha, _new_main_sha, feature_sha = _setup_moving_main_repo(
+        tmp_path, main_file="unrelated.py"
+    )
+    # Receipt claims base_sha=feature_sha (not in merge_base..origin/main) despite disjoint advance.
+    _write_astra_receipt(
+        repo, head_sha=feature_sha, base_sha=feature_sha, merge_base_sha=merge_base_sha
+    )
+    res = guard_universal_safety.evaluate_command(
+        'gh pr create --base main --title "forged base sha"', cwd=str(repo)
+    )
+    assert res["decision"] == "deny", res
+    assert "mismatched base_sha" in res["reason"]

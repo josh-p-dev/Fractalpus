@@ -1063,8 +1063,15 @@ def _default_s1_jev_gate(candidate: Mapping[str, Any], model_slug: str) -> dict[
     if getattr(decision, "status", "") != "ok":
         detail = getattr(decision, "fallback_reason", None) or getattr(decision, "error_code", None) or ""
         raise RuntimeError(f"jev_s1_status:{getattr(decision, 'status', 'unknown')}:{detail}")
-    answers = getattr(decision, "answer", None)
-    if not isinstance(answers, Mapping):
+    per_q = getattr(decision, "per_question_answers", None)
+    raw_answer = getattr(decision, "answer", None)
+    if isinstance(per_q, Mapping) and per_q:
+        answers: Mapping[str, Any] = per_q
+    elif isinstance(raw_answer, Mapping) and isinstance(raw_answer.get("answers"), Mapping):
+        answers = raw_answer["answers"]
+    elif isinstance(raw_answer, Mapping):
+        answers = raw_answer
+    else:
         answers = {}
 
     raw_noul = answers.get("is_genuine_scar")
@@ -1072,7 +1079,10 @@ def _default_s1_jev_gate(candidate: Mapping[str, Any], model_slug: str) -> dict[
         is_genuine = raw_noul
         p_yes = float(getattr(decision, "confidence", 0.9 if raw_noul else 0.1) or (0.9 if raw_noul else 0.1))
     elif isinstance(raw_noul, Mapping):
-        p_yes = float(raw_noul.get("probability", raw_noul.get("p_yes", raw_noul.get("score", 0.5))) or 0.5)
+        raw_prob = raw_noul.get("noul")
+        if raw_prob is None:
+            raw_prob = raw_noul.get("probability", raw_noul.get("p_yes", raw_noul.get("score")))
+        p_yes = float(0.5 if raw_prob is None else raw_prob)
         ans_val = str(raw_noul.get("answer", raw_noul.get("value", ""))).strip().lower()
         is_genuine = ans_val in ("yes", "true", "1") if ans_val else p_yes >= 0.5
     else:
@@ -1544,7 +1554,7 @@ def compile_scars_from_findings(
     emit_tablets: bool = True,
     tablet_expiry_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
     emit_ledger: bool = True,
-    offline: bool = False,
+    offline: bool = True,
     use_3gear: bool = True,
     jev_fn: Any = None,
     s2_fn: Any = None,
@@ -1711,7 +1721,7 @@ def compile_scars_from_astra_report(
     emit_tablets: bool = True,
     tablet_expiry_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
     emit_ledger: bool = True,
-    offline: bool = False,
+    offline: bool = True,
     use_3gear: bool = True,
     jev_fn: Any = None,
     s2_fn: Any = None,

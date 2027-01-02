@@ -61,13 +61,19 @@ def _fake_completed(
     returncode: int = 0,
     stdout: str = "",
     stderr: str = "",
-) -> subprocess.CompletedProcess[str]:
+    text: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    out: str | bytes = stdout if text else stdout.encode("utf-8")
+    err: str | bytes = stderr if text else stderr.encode("utf-8")
     return subprocess.CompletedProcess(
         args=cmd,
         returncode=returncode,
-        stdout=stdout,
-        stderr=stderr,
+        stdout=out,
+        stderr=err,
     )
+
+
+_FAKE_PROVIDER_PATHS: frozenset[str] = frozenset({"/bin/claude", "/bin/codex"})
 
 
 def test_parallel_fanout_corroborates_consensus_and_records_receipts(
@@ -80,13 +86,13 @@ def test_parallel_fanout_corroborates_consensus_and_records_receipts(
     monkeypatch.setattr(
         arena.shutil,
         "which",
-        lambda name: f"/bin/{name}",
+        lambda name: f"/bin/{name}" if name in {"claude", "codex"} else None,
     )
 
     real_run = subprocess.run
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if not cmd or not str(cmd[0]).startswith("/bin/"):
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if not cmd or str(cmd[0]) not in _FAKE_PROVIDER_PATHS:
             return real_run(cmd, **kwargs)
         with lock:
             calls.append({"cmd": list(cmd), "kwargs": dict(kwargs)})
@@ -96,7 +102,13 @@ def test_parallel_fanout_corroborates_consensus_and_records_receipts(
             if "claude" in cmd[0]
             else _SAMPLE_P0_REPORT_CORROBORATED
         )
-        return _fake_completed(cmd, returncode=0, stdout=stdout, stderr="ok-stderr")
+        return _fake_completed(
+            cmd,
+            returncode=0,
+            stdout=stdout,
+            stderr="ok-stderr",
+            text=bool(kwargs.get("text")),
+        )
 
     monkeypatch.setattr(arena.subprocess, "run", fake_run)
 
@@ -159,11 +171,23 @@ def test_empty_prompt_uses_stdin_devnull(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: list[dict[str, Any]] = []
-    monkeypatch.setattr(arena.shutil, "which", lambda name: f"/bin/{name}")
+    real_run = subprocess.run
+    monkeypatch.setattr(
+        arena.shutil,
+        "which",
+        lambda name: f"/bin/{name}" if name in {"claude", "codex"} else None,
+    )
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if not cmd or str(cmd[0]) not in _FAKE_PROVIDER_PATHS:
+            return real_run(cmd, **kwargs)
         seen.append(dict(kwargs))
-        return _fake_completed(cmd, returncode=0, stdout="Verdict: PASS\n")
+        return _fake_completed(
+            cmd,
+            returncode=0,
+            stdout="Verdict: PASS\n",
+            text=bool(kwargs.get("text")),
+        )
 
     monkeypatch.setattr(arena.subprocess, "run", fake_run)
 
@@ -185,18 +209,29 @@ def test_graceful_single_provider_fallback(
     monkeypatch: pytest.MonkeyPatch,
     failure_mode: str,
 ) -> None:
+    real_run = subprocess.run
+
     def fake_which(name: str) -> str | None:
+        if name not in {"claude", "codex"}:
+            return None
         if failure_mode == "missing" and name == "codex":
             return None
         return f"/bin/{name}"
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if not cmd or str(cmd[0]) not in _FAKE_PROVIDER_PATHS:
+            return real_run(cmd, **kwargs)
+        text_mode = bool(kwargs.get("text"))
         if "codex" in cmd[0]:
             if failure_mode == "timeout":
                 raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
             if failure_mode == "nonzero":
-                return _fake_completed(cmd, returncode=2, stdout="", stderr="boom")
-        return _fake_completed(cmd, returncode=0, stdout=_SAMPLE_P1_UNIQUE, stderr="")
+                return _fake_completed(
+                    cmd, returncode=2, stdout="", stderr="boom", text=text_mode
+                )
+        return _fake_completed(
+            cmd, returncode=0, stdout=_SAMPLE_P1_UNIQUE, stderr="", text=text_mode
+        )
 
     monkeypatch.setattr(arena.shutil, "which", fake_which)
     monkeypatch.setattr(arena.subprocess, "run", fake_run)
@@ -328,13 +363,22 @@ def test_arena_command_spec_and_cli_json_dry_run(
 
     real_run = subprocess.run
 
-    monkeypatch.setattr(arena.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(
+        arena.shutil,
+        "which",
+        lambda name: f"/bin/{name}" if name in {"claude", "codex"} else None,
+    )
     monkeypatch.setattr(
         arena.subprocess,
         "run",
         lambda cmd, **kwargs: (
-            _fake_completed(cmd, returncode=0, stdout=_SAMPLE_P0_REPORT)
-            if cmd and str(cmd[0]).startswith("/bin/")
+            _fake_completed(
+                cmd,
+                returncode=0,
+                stdout=_SAMPLE_P0_REPORT,
+                text=bool(kwargs.get("text")),
+            )
+            if cmd and str(cmd[0]) in _FAKE_PROVIDER_PATHS
             else real_run(cmd, **kwargs)
         ),
     )

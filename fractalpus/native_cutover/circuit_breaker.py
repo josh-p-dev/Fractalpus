@@ -661,7 +661,8 @@ class NativeCircuitBreaker:
                     "reason": str(reason),
                     "error_category": normalized_category,
                     "fatal": True,
-                    "engine": engine,
+                    "engine": "python_fallback",
+                    "breaker_eval_engine": engine,
                     "receipt_sha256": receipt_sha256,
                 },
             }
@@ -864,7 +865,8 @@ class NativeCircuitBreaker:
                                 "previous_state": "CLOSED",
                                 "new_state": "CLOSED",
                                 "outcome": "noop",
-                                "engine": engine,
+                                "engine": "native",
+                                "breaker_eval_engine": engine,
                                 "receipt_sha256": receipt_sha256,
                             },
                         }
@@ -935,7 +937,8 @@ class NativeCircuitBreaker:
                                 "previous_state": "CLOSED",
                                 "new_state": "CLOSED",
                                 "outcome": "noop",
-                                "engine": "python_fallback",
+                                "engine": "native",
+                                "breaker_eval_engine": "python_fallback",
                             },
                         }
                     else:
@@ -1049,7 +1052,8 @@ class NativeCircuitBreaker:
                     "subject": target,
                     "previous_state": prev_state.value,
                     "new_state": "CLOSED",
-                    "engine": self.last_engine,
+                    "engine": "native",
+                    "breaker_eval_engine": self.last_engine,
                     **({"outcome": "noop"} if is_noop else {}),
                 },
             }

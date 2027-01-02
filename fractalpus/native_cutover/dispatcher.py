@@ -198,6 +198,7 @@ def emit_native_dispatch_ledger(
         "crate": norm_key,
         "phase": phase,
         "used_native": is_native,
+        "engine": "native" if is_native else "python_fallback",
         "execution_mode": "native" if is_native else "python_fallback",
         "fallback_used": not is_native,
         "fallback_reason": eff_fallback_reason,
@@ -667,6 +668,7 @@ class NativeHotPathDispatcher:
         fallback_detail: dict[str, Any] = {
             "domain": domain,
             "used_native": False,
+            "engine": "python_fallback",
             "fallback_reason": reason,
             "binary_sha256": eff_sha,
             "stderr_tail": safe_stderr_tail,
@@ -1206,6 +1208,7 @@ class NativeHotPathDispatcher:
             success_detail: dict[str, Any] = {
                 "domain": domain,
                 "used_native": True,
+                "engine": "native",
                 "binary_sha256": actual_sha256,
                 "verdict_verified_parity": verdict_verified_parity,
             }

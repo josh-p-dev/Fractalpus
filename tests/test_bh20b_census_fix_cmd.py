@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from fractalpus.commands import get_command_spec
 from fractalpus.commands.census_fix_cmd import (
     COMMAND_SPEC,
     cmd_census_fix,
@@ -167,3 +171,40 @@ def test_read_only_subpackage_parity_reports_missing_init(tmp_path: Path) -> Non
 
     res_no_fail = _run_cli(["census-fix", "--repo-root", str(tmp_path), "--no-fail"])
     assert res_no_fail.returncode == 0
+
+
+def test_live_entrypoint_discovery_and_dispatch(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fractalpus.commands discovers census-fix and dispatches dry-run BOM detection."""
+    _make_clean_pkg(tmp_path)
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    bom_file = ops_dir / "sample.json"
+    raw_bytes = UTF8_BOM + b'{"hello": "world"}\n'
+    bom_file.write_bytes(raw_bytes)
+
+    spec = get_command_spec("census-fix")
+    assert spec is not None
+    assert spec.name == "census-fix"
+    assert spec.group == "vitals"
+    assert spec.register_parser is register_parser
+    assert spec.handler is cmd_census_fix
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    spec.register_parser(subparsers)
+    args = parser.parse_args(
+        ["census-fix", "--repo-root", str(tmp_path), "--dry-run", "--json"]
+    )
+    rc = args.func(args)
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["dry_run"] is True
+    assert payload["bom"]["bom_found"] == 1
+    assert payload["bom"]["stripped"] == 1
+    assert bom_file.read_bytes() == raw_bytes

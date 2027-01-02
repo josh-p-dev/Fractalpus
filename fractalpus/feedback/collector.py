@@ -897,22 +897,45 @@ def gather_feedback_evidence(
 
 
 def redact_and_verify_feedback(
-    text: str,
+    text: str | None = None,
     *,
     tier: str = "standard",
     custom_terms: list[str] | None = None,
     repo_identifiers: list[str] | None = None,
+    evidence: dict[str, Any] | None = None,
+    notes: str | None = None,
+    redaction_tier: str | None = None,
 ) -> dict[str, Any]:
-    """Deterministically redact feedback text and verify zero leaks remain."""
+    """Deterministically redact feedback text and verify zero leaks remain.
+
+    When invoked via a SmartScript pack without an explicit ``text`` argument,
+    falls back to serializing ``evidence`` and/or ``notes`` so Stage 3 never
+    raises ``TypeError`` on missing ``text``.
+    """
+    effective_tier = (
+        str(redaction_tier).strip()
+        if redaction_tier and tier == "standard"
+        else tier
+    )
+    if text is None:
+        parts: list[str] = []
+        if isinstance(notes, str) and notes.strip():
+            parts.append(notes.strip())
+        if isinstance(evidence, dict) and evidence:
+            parts.append(json.dumps(evidence, indent=2, default=str))
+        resolved_text = "\n\n".join(parts)
+    else:
+        resolved_text = str(text)
+
     redacted = redact_text(
-        text,
-        tier=tier,
+        resolved_text,
+        tier=effective_tier,
         custom_terms=custom_terms,
         repo_identifiers=repo_identifiers,
     )
     verification = verify_redacted(
         redacted.redacted_text,
-        tier=tier,
+        tier=effective_tier,
         custom_terms=custom_terms,
         repo_identifiers=repo_identifiers,
     )

@@ -760,7 +760,7 @@ test "integration: post_tool_use DONE push preserves normal inbox marks legacy a
 }
 
 test "integration: pre_invocation antigravity injectSteps and codex hookSpecificOutput" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text("{\"conversationId\":\"cid-0\",\"invocationNum\":0,\"level\":\"L0\"}")
         let rc = run_pre_invocation()
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -768,7 +768,7 @@ test "integration: pre_invocation antigravity injectSteps and codex hookSpecific
         assert out.contains("injectSteps")
     }
 
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
         std.sys.write_text("/repo/.ops/shifts/cid-l2.json", "{\"level\":\"L2\"}")?
         std.sys.Stdio.Capture.feed_text("{\"hook_event_name\":\"PreInvocation\",\"cwd\":\"/repo\",\"session_id\":\"cid-l2\",\"invocation_num\":0}")

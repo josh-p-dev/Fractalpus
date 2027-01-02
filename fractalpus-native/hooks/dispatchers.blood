@@ -1491,7 +1491,7 @@ priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
 }
 
 test "PreInvocation: broken stdout keeps the pending L2 nudge for one successful retry" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         let path = "/art/scratch/.topology_l2_state.json"
         let payload = "{\"conversationId\":\"c2\",\"cwd\":\"/repo\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L2\",\"invocationNum\":2}"
         std.sys.Fs.make_dir_all("/repo")?

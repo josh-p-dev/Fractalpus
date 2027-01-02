@@ -356,7 +356,7 @@ priv fn evaluate_prompt_vault_pre_invocation(
 }
 
 test "prompt vault: lastUserInput on invocationNum 0 expands builtin AmbitionMaxx with strict injectSteps" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         let payload = "{\"cwd\":\"/repo\",\"conversationId\":\"c1\",\"invocationNum\":0,\"lastUserInput\":\"Please use @prompt:AmbitionMaxx\"}"
         let out = finish_delivery(prepare_pre_invocation_payload_with_global(payload, ""), true)
         let parsed = parse_json_object_secure(out)?
@@ -370,15 +370,17 @@ test "prompt vault: lastUserInput on invocationNum 0 expands builtin AmbitionMax
 }
 
 test "prompt vault: debounces on invocationNum 1" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
-        let payload = "{\"cwd\":\"/repo\",\"conversationId\":\"c1\",\"invocationNum\":1,\"lastUserInput\":\"Please use @prompt:AmbitionMaxx\"}"
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/tr.jsonl", "{\"role\":\"user\",\"content\":\"ok\"}\n")?
+        let payload = "{\"cwd\":\"/repo\",\"conversationId\":\"c1\",\"invocationNum\":1,\"lastUserInput\":\"Please use @prompt:AmbitionMaxx\",\"transcriptPath\":\"/repo/tr.jsonl\"}"
         let out = finish_delivery(prepare_pre_invocation_payload_with_global(payload, ""), true)
         assert out == "{}"
     }
 }
 
 test "prompt vault: precedence repo > global > builtin and frontmatter stripping" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/prompts")?
         std.sys.Fs.make_dir_all("/global")?
         std.sys.write_text("/global/AmbitionMaxx.md", "---\nsummary: g\n---\nGLOBAL_BODY\n")?
@@ -398,7 +400,7 @@ test "prompt vault: precedence repo > global > builtin and frontmatter stripping
 }
 
 test "prompt vault: unknown prompt suggests close builtin" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         let p0 = "{\"cwd\":\"/repo\",\"conversationId\":\"c1\",\"invocationNum\":0,\"lastUserInput\":\"@prompt:Ambition\"}"
         let out = finish_delivery(prepare_pre_invocation_payload_with_global(p0, ""), true)
         assert out.contains("Did you mean: AmbitionMaxx")
@@ -406,7 +408,7 @@ test "prompt vault: unknown prompt suggests close builtin" {
 }
 
 test "prompt vault: strips trailing sentence punctuation from prompt tokens" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         let cases = [
             "Use @prompt:AmbitionMaxx.",
             "Use @prompt:AmbitionMaxx...",
@@ -423,7 +425,7 @@ test "prompt vault: strips trailing sentence punctuation from prompt tokens" {
 }
 
 test "prompt vault: deduplicates unchanged lastUserInput per conversation unless changed or postCompact" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops")?
         let p1 = "{\"cwd\":\"/repo\",\"conversationId\":\"c_dedup\",\"invocationNum\":0,\"lastUserInput\":\"Please use @prompt:AmbitionMaxx\"}"
         let out1 = finish_delivery(prepare_pre_invocation_payload_with_global(p1, ""), true)

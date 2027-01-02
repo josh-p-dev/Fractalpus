@@ -21,8 +21,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -840,6 +843,613 @@ def format_human_report(report: ParityMirrorReport) -> str:
         lines.append("Failures:")
         for fail in report.failures:
             lines.append(f"  - [{fail['check']}] {fail['message']}")
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class LocalParityReport:
+    """Structured receipt from the fail-closed Post-Release Local-Parity Gate (3-surface check)."""
+
+    schema_version: str
+    tag: str
+    expected_version: str
+    repo_root: str
+    plugin_json_path: str
+    native_binary_path: str
+    sha256sums_path: str
+    skipped: bool
+    skip_reason: str
+    ok: bool
+    status: str
+    exit_code: int
+    elapsed_ms: float
+    checks: list[dict[str, Any]] = field(default_factory=list)
+    skews: list[dict[str, Any]] = field(default_factory=list)
+    failures: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _is_ci_environment() -> bool:
+    for key in ("CI", "GITHUB_ACTIONS", "BUILD_NUMBER", "GITLAB_CI", "CIRCLECI"):
+        val = str(os.environ.get(key) or "").strip().lower()
+        if val and val not in {"0", "false", "no"}:
+            return True
+    return False
+
+
+def _default_installed_plugin_json() -> Path:
+    return Path.home() / ".gemini" / "config" / "plugins" / "fractalpus" / "plugin.json"
+
+
+def _compute_file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def _read_expected_native_sha256(
+    sha256sums_path: Path,
+    binary_name: str,
+) -> tuple[str | None, str | None]:
+    """Parse SHA256SUMS.txt and return ``(hex_sha256_lower, entry_name)`` for the native binary."""
+    try:
+        text = sha256sums_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None, None
+    target_names = {
+        binary_name.lower(),
+        "fractalpus-native",
+        "fractalpus-native.exe",
+    }
+    exact_match: tuple[str, str] | None = None
+    fallback_match: tuple[str, str] | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        hex_hash, entry = parts[0].strip().lower(), parts[1].strip().lstrip("*")
+        if not re.fullmatch(r"[0-9a-f]{64}", hex_hash):
+            continue
+        entry_base = Path(entry.replace("\\", "/")).name.lower()
+        if entry_base == binary_name.lower():
+            exact_match = (hex_hash, entry)
+            break
+        if entry_base in target_names and fallback_match is None:
+            fallback_match = (hex_hash, entry)
+    return exact_match or fallback_match or (None, None)
+
+
+def _discover_python_interpreters(
+    explicit: Sequence[str | Path] | None = None,
+) -> list[str]:
+    """Discover unique Python interpreters to probe with ``-I``."""
+    if explicit is not None:
+        seen_exp: set[str] = set()
+        out_exp: list[str] = []
+        for item in explicit:
+            s = str(item).strip()
+            if not s:
+                continue
+            norm = os.path.normcase(os.path.abspath(s))
+            if norm not in seen_exp:
+                seen_exp.add(norm)
+                out_exp.append(s)
+        return out_exp
+
+    candidates: list[str] = [sys.executable]
+    for cmd in ("python3", "python"):
+        found = shutil.which(cmd)
+        if found:
+            candidates.append(found)
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for cand in candidates:
+        if not cand:
+            continue
+        lower = cand.lower()
+        if "windowsapps" in lower and lower.endswith(("python.exe", "python3.exe")):
+            continue
+        norm = os.path.normcase(os.path.realpath(cand))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        unique.append(cand)
+    return unique
+
+
+def _probe_interpreter_version(python_exe: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
+    """Run ``python -I`` to read installed ``fractalpus.__version__``."""
+    try:
+        proc = subprocess.run(
+            [
+                python_exe,
+                "-I",
+                "-c",
+                "import fractalpus; print(getattr(fractalpus, '__version__', ''))",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "python": python_exe,
+            "ok": False,
+            "version": None,
+            "returncode": -1,
+            "error": str(exc),
+        }
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout).strip().splitlines()
+        return {
+            "python": python_exe,
+            "ok": False,
+            "version": None,
+            "returncode": proc.returncode,
+            "error": err_tail[-1] if err_tail else f"exit={proc.returncode}",
+        }
+    ver = _normalize_version(proc.stdout.strip())
+    return {
+        "python": python_exe,
+        "ok": True,
+        "version": ver,
+        "returncode": 0,
+        "error": "",
+    }
+
+
+def _find_installed_native_binary(
+    repo_root: Path,
+    explicit: str | Path | None = None,
+) -> Path | None:
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    for name in ("fractalpus-native.exe", "fractalpus-native"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    for name in ("fractalpus-native.exe", "fractalpus-native"):
+        cand = repo_root / "dist" / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _find_sha256sums_file(
+    repo_root: Path,
+    explicit: str | Path | None = None,
+) -> Path | None:
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    for cand in (repo_root / "dist" / "SHA256SUMS.txt", repo_root / "SHA256SUMS.txt"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def run_post_release_local_parity_gate(
+    *,
+    tag: str | None = None,
+    repo_root: str | Path | None = None,
+    python_interpreters: Sequence[str | Path] | None = None,
+    plugin_json_path: str | Path | None = None,
+    native_binary_path: str | Path | None = None,
+    sha256sums_path: str | Path | None = None,
+    force: bool = False,
+) -> LocalParityReport:
+    """Fail-closed 3-surface Post-Release Local-Parity Gate.
+
+    Verifies ALL THREE surfaces against ``tag`` (normalized without leading ``v``)
+    and repo ``pyproject.toml``:
+      1. Every detected Python interpreter (``python -I``) reports
+         ``fractalpus.__version__ == tag``.
+      2. Installed ``~/.gemini/config/plugins/fractalpus/plugin.json`` matches ``tag``.
+      3. Installed ``fractalpus-native`` / ``fractalpus-native.exe`` binary SHA-256
+         matches release ``SHA256SUMS.txt`` (when present).
+
+    When running in non-forced headless CI where the local plugin directory does
+    not exist, gracefully skips (``ok=True, skipped=True, exit_code=0``) so PR CI
+    runners never false-fail.
+    """
+    t0 = time.perf_counter()
+    root = _resolve_repo_root(repo_root)
+    resolved_plugin_json = (
+        Path(plugin_json_path).expanduser()
+        if plugin_json_path is not None
+        else _default_installed_plugin_json()
+    )
+    resolved_native_bin = _find_installed_native_binary(root, explicit=native_binary_path)
+    resolved_sums = _find_sha256sums_file(root, explicit=sha256sums_path)
+
+    pyproject, py_err = _load_pyproject(root)
+    pyproject_version: str | None = None
+    if isinstance(pyproject, dict):
+        proj = pyproject.get("project") if isinstance(pyproject.get("project"), dict) else {}
+        raw_pv = proj.get("version")
+        pyproject_version = _normalize_version(raw_pv) if isinstance(raw_pv, str) else None
+
+    expected_version = _normalize_version(tag) or pyproject_version or ""
+    norm_tag = str(tag or "").strip() or (f"v{expected_version}" if expected_version else "")
+
+    # Graceful CI runner safety: skip only when NOT forced, no explicit plugin path override
+    # was supplied, and the default host plugin.json does not exist in CI / headless Linux.
+    if (
+        not force
+        and plugin_json_path is None
+        and not resolved_plugin_json.is_file()
+        and (_is_ci_environment() or sys.platform.startswith("linux"))
+    ):
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return LocalParityReport(
+            schema_version=SCHEMA_VERSION,
+            tag=norm_tag,
+            expected_version=expected_version,
+            repo_root=str(root),
+            plugin_json_path=str(resolved_plugin_json),
+            native_binary_path=str(resolved_native_bin) if resolved_native_bin else "",
+            sha256sums_path=str(resolved_sums) if resolved_sums else "",
+            skipped=True,
+            skip_reason="local_plugin_dir_absent_in_ci_or_headless_runner",
+            ok=True,
+            status="skipped",
+            exit_code=0,
+            elapsed_ms=elapsed_ms,
+            checks=[],
+            skews=[],
+            failures=[],
+            warnings=[
+                {
+                    "check": "local_parity_gate",
+                    "message": (
+                        f"Skipped: local plugin manifest not found at {resolved_plugin_json} "
+                        "(pass force=True / --force-local-parity to fail closed)."
+                    ),
+                }
+            ],
+        )
+
+    checks: list[dict[str, Any]] = []
+    skews: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    # Check 0: repo pyproject.toml parity with tag (when tag supplied).
+    if py_err is not None:
+        skews.append(
+            {
+                "surface": "repo_pyproject",
+                "target": str(root / "pyproject.toml"),
+                "expected": expected_version,
+                "actual": None,
+                "reason": py_err,
+            }
+        )
+        failures.append({"check": "repo_pyproject_parity", "message": py_err})
+    elif expected_version and pyproject_version and pyproject_version != expected_version:
+        msg = (
+            f"Repo pyproject.toml version {pyproject_version!r} != expected {expected_version!r}"
+        )
+        skews.append(
+            {
+                "surface": "repo_pyproject",
+                "target": str(root / "pyproject.toml"),
+                "expected": expected_version,
+                "actual": pyproject_version,
+                "reason": "version_mismatch",
+            }
+        )
+        failures.append({"check": "repo_pyproject_parity", "message": msg})
+
+    # Surface 1: Every detected Python interpreter (`python -I`).
+    t1 = time.perf_counter()
+    py_errors: list[str] = []
+    py_evidence: list[dict[str, Any]] = []
+    interpreters = _discover_python_interpreters(python_interpreters)
+    if not interpreters:
+        msg = "No Python interpreters detected for local-parity probe"
+        py_errors.append(msg)
+        skews.append(
+            {
+                "surface": "python_interpreter",
+                "target": "",
+                "expected": expected_version,
+                "actual": None,
+                "reason": "no_interpreters",
+            }
+        )
+    for exe in interpreters:
+        probe = _probe_interpreter_version(exe)
+        py_evidence.append(probe)
+        if not probe["ok"]:
+            msg = f"Interpreter {exe} failed `python -I` version probe: {probe['error']}"
+            py_errors.append(msg)
+            skews.append(
+                {
+                    "surface": "python_interpreter",
+                    "target": exe,
+                    "expected": expected_version,
+                    "actual": None,
+                    "reason": probe["error"] or "probe_failed",
+                }
+            )
+        elif expected_version and probe["version"] != expected_version:
+            msg = (
+                f"Interpreter {exe} reports fractalpus.__version__={probe['version']!r} "
+                f"!= expected {expected_version!r}"
+            )
+            py_errors.append(msg)
+            skews.append(
+                {
+                    "surface": "python_interpreter",
+                    "target": exe,
+                    "expected": expected_version,
+                    "actual": probe["version"],
+                    "reason": "version_mismatch",
+                }
+            )
+    py_res = ParityCheckResult(
+        name="python_interpreters_version_parity",
+        ok=not py_errors,
+        elapsed_ms=round((time.perf_counter() - t1) * 1000.0, 2),
+        detail=(
+            f"All {len(interpreters)} Python interpreter(s) match {expected_version}."
+            if not py_errors
+            else "; ".join(py_errors)
+        ),
+        errors=py_errors,
+        evidence={"interpreters": py_evidence},
+    )
+    checks.append(py_res.to_dict())
+    for err in py_errors:
+        failures.append({"check": py_res.name, "message": err})
+
+    # Surface 2: Installed plugin.json matches tag.
+    t2 = time.perf_counter()
+    pl_errors: list[str] = []
+    actual_plugin_ver: str | None = None
+    if not resolved_plugin_json.is_file():
+        msg = f"Missing installed plugin.json at {resolved_plugin_json}"
+        pl_errors.append(msg)
+        skews.append(
+            {
+                "surface": "plugin_json",
+                "target": str(resolved_plugin_json),
+                "expected": expected_version,
+                "actual": None,
+                "reason": "missing_file",
+            }
+        )
+    else:
+        try:
+            pl_data = json.loads(resolved_plugin_json.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            msg = f"Invalid installed plugin.json at {resolved_plugin_json}: {exc}"
+            pl_errors.append(msg)
+            skews.append(
+                {
+                    "surface": "plugin_json",
+                    "target": str(resolved_plugin_json),
+                    "expected": expected_version,
+                    "actual": None,
+                    "reason": f"invalid_json: {exc}",
+                }
+            )
+        else:
+            raw_pv = pl_data.get("version") if isinstance(pl_data, dict) else None
+            actual_plugin_ver = _normalize_version(raw_pv) if isinstance(raw_pv, str) else None
+            if not actual_plugin_ver:
+                msg = f"Installed plugin.json missing 'version' at {resolved_plugin_json}"
+                pl_errors.append(msg)
+                skews.append(
+                    {
+                        "surface": "plugin_json",
+                        "target": str(resolved_plugin_json),
+                        "expected": expected_version,
+                        "actual": None,
+                        "reason": "missing_version",
+                    }
+                )
+            elif expected_version and actual_plugin_ver != expected_version:
+                msg = (
+                    f"Installed plugin.json version {actual_plugin_ver!r} "
+                    f"!= expected {expected_version!r} ({resolved_plugin_json})"
+                )
+                pl_errors.append(msg)
+                skews.append(
+                    {
+                        "surface": "plugin_json",
+                        "target": str(resolved_plugin_json),
+                        "expected": expected_version,
+                        "actual": actual_plugin_ver,
+                        "reason": "version_mismatch",
+                    }
+                )
+    pl_res = ParityCheckResult(
+        name="installed_plugin_json_parity",
+        ok=not pl_errors,
+        elapsed_ms=round((time.perf_counter() - t2) * 1000.0, 2),
+        detail=(
+            f"Installed plugin.json matches {expected_version}."
+            if not pl_errors
+            else "; ".join(pl_errors)
+        ),
+        errors=pl_errors,
+        evidence={
+            "plugin_json_path": str(resolved_plugin_json),
+            "actual_version": actual_plugin_ver,
+            "expected_version": expected_version,
+        },
+    )
+    checks.append(pl_res.to_dict())
+    for err in pl_errors:
+        failures.append({"check": pl_res.name, "message": err})
+
+    # Surface 3: Installed fractalpus-native binary SHA-256 matches SHA256SUMS.txt (when present).
+    t3 = time.perf_counter()
+    nb_errors: list[str] = []
+    nb_warnings: list[str] = []
+    expected_sha: str | None = None
+    actual_sha: str | None = None
+    matched_entry: str | None = None
+
+    if resolved_sums is not None and not resolved_sums.is_file():
+        msg = f"Specified SHA256SUMS.txt not found: {resolved_sums}"
+        nb_errors.append(msg)
+        skews.append(
+            {
+                "surface": "native_binary_sha256",
+                "target": str(resolved_sums),
+                "expected": None,
+                "actual": None,
+                "reason": "missing_sha256sums",
+            }
+        )
+    elif resolved_sums is not None and resolved_sums.is_file():
+        bin_name = (
+            resolved_native_bin.name
+            if resolved_native_bin is not None
+            else ("fractalpus-native.exe" if sys.platform == "win32" else "fractalpus-native")
+        )
+        expected_sha, matched_entry = _read_expected_native_sha256(resolved_sums, bin_name)
+        if expected_sha is None:
+            nb_warnings.append(
+                f"No fractalpus-native entry found in {resolved_sums}; binary hash check skipped."
+            )
+        elif resolved_native_bin is None or not resolved_native_bin.is_file():
+            msg = (
+                f"SHA256SUMS.txt specifies {matched_entry!r} ({expected_sha[:12]}...) "
+                f"but native binary was not found ({resolved_native_bin or '<none>'})"
+            )
+            nb_errors.append(msg)
+            skews.append(
+                {
+                    "surface": "native_binary_sha256",
+                    "target": str(resolved_native_bin or ""),
+                    "expected": expected_sha,
+                    "actual": None,
+                    "reason": "missing_binary",
+                }
+            )
+        else:
+            try:
+                actual_sha = _compute_file_sha256(resolved_native_bin)
+            except OSError as exc:
+                msg = f"Failed to hash native binary {resolved_native_bin}: {exc}"
+                nb_errors.append(msg)
+                skews.append(
+                    {
+                        "surface": "native_binary_sha256",
+                        "target": str(resolved_native_bin),
+                        "expected": expected_sha,
+                        "actual": None,
+                        "reason": f"hash_error: {exc}",
+                    }
+                )
+            else:
+                if actual_sha != expected_sha:
+                    msg = (
+                        f"Native binary SHA-256 mismatch for {resolved_native_bin}: "
+                        f"actual={actual_sha} != expected={expected_sha}"
+                    )
+                    nb_errors.append(msg)
+                    skews.append(
+                        {
+                            "surface": "native_binary_sha256",
+                            "target": str(resolved_native_bin),
+                            "expected": expected_sha,
+                            "actual": actual_sha,
+                            "reason": "sha256_mismatch",
+                        }
+                    )
+    else:
+        nb_warnings.append("SHA256SUMS.txt not present; native binary SHA-256 check skipped.")
+
+    nb_res = ParityCheckResult(
+        name="native_binary_sha256_parity",
+        ok=not nb_errors,
+        elapsed_ms=round((time.perf_counter() - t3) * 1000.0, 2),
+        detail=(
+            f"Native binary SHA-256 verified ({matched_entry})."
+            if (not nb_errors and expected_sha and actual_sha)
+            else (nb_warnings[0] if (not nb_errors and nb_warnings) else "; ".join(nb_errors))
+        ),
+        errors=nb_errors,
+        warnings=nb_warnings,
+        evidence={
+            "sha256sums_path": str(resolved_sums) if resolved_sums else "",
+            "native_binary_path": str(resolved_native_bin) if resolved_native_bin else "",
+            "matched_entry": matched_entry,
+            "expected_sha256": expected_sha,
+            "actual_sha256": actual_sha,
+        },
+    )
+    checks.append(nb_res.to_dict())
+    for err in nb_errors:
+        failures.append({"check": nb_res.name, "message": err})
+    for warn in nb_warnings:
+        warnings.append({"check": nb_res.name, "message": warn})
+
+    ok = not failures and not skews
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return LocalParityReport(
+        schema_version=SCHEMA_VERSION,
+        tag=norm_tag,
+        expected_version=expected_version,
+        repo_root=str(root),
+        plugin_json_path=str(resolved_plugin_json),
+        native_binary_path=str(resolved_native_bin) if resolved_native_bin else "",
+        sha256sums_path=str(resolved_sums) if resolved_sums else "",
+        skipped=False,
+        skip_reason="",
+        ok=ok,
+        status="ok" if ok else "failed",
+        exit_code=0 if ok else 1,
+        elapsed_ms=elapsed_ms,
+        checks=checks,
+        skews=skews,
+        failures=failures,
+        warnings=warnings,
+    )
+
+
+def format_local_parity_human_report(report: LocalParityReport) -> str:
+    """Render a concise human-readable summary of *report*."""
+    status = "SKIP" if report.skipped else ("PASS" if report.ok else "FAIL")
+    lines = [
+        (
+            f"Post-Release Local-Parity Gate: {status} "
+            f"(tag={report.tag or '<none>'}, expected={report.expected_version or '<none>'}, "
+            f"elapsed={report.elapsed_ms:.1f}ms, skews={len(report.skews)})"
+        )
+    ]
+    if report.skipped:
+        lines.append(f"  [SKIP] {report.skip_reason}")
+        return "\n".join(lines)
+    for chk in report.checks:
+        mark = "PASS" if chk.get("ok") else "FAIL"
+        lines.append(
+            f"  [{mark}] {chk.get('name')} ({chk.get('elapsed_ms', 0):.1f}ms): {chk.get('detail')}"
+        )
+    if report.skews:
+        lines.append("Skews:")
+        for skew in report.skews:
+            lines.append(
+                f"  - [{skew['surface']}] {skew['target']}: "
+                f"actual={skew['actual']!r} expected={skew['expected']!r} ({skew['reason']})"
+            )
     return "\n".join(lines)
 
 

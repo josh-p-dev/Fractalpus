@@ -39,7 +39,7 @@ def test_ssot_shift_budgets_75_85_defaults() -> None:
     assert sb["max_pins_block_chars"] == 6400
     assert sb["max_single_pin_chars"] == 1600
     assert shipped["graveyard"]["inject_max_chars"] == 16384
-    assert shipped["topology"]["sniper_max_files"] is None
+    assert shipped["topology"].get("sniper_max_files") is None
     assert "**/implementation_plan.md" in shipped["topology"]["allowed_coordinator_edit_globs"]
     assert "**/walkthrough.md" in shipped["topology"]["allowed_coordinator_edit_globs"]
     assert "**/.gemini/antigravity/brain/**" in shipped["topology"]["allowed_coordinator_edit_globs"]

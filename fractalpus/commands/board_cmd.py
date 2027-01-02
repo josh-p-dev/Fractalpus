@@ -3,12 +3,256 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 from fractalpus.commands import CommandSpec
 from fractalpus.commands._shared import get_cli_module
 
+_CHECK_TIMEOUT_SEC = 5
+_REMEDIATION_ADD_ORIGIN = "git remote add origin https://github.com/<owner>/<repo>.git"
+_REMEDIATION_SET_ORIGIN = "git remote set-url origin https://github.com/<owner>/<repo>.git"
+_REMEDIATION_AUTH_LOGIN = "gh auth login"
+_REMEDIATION_OFFLINE = "gh auth status"
+_OFFLINE_MARKERS = (
+    "could not connect",
+    "no such host",
+    "network is unreachable",
+    "connection timed out",
+    "connection refused",
+    "temporary failure in name resolution",
+    "tls handshake timeout",
+    "error connecting to api.github.com",
+    "failed to connect",
+)
+
+
+def _gh_install_command() -> str:
+    if os.name == "nt" or sys.platform == "win32":
+        return "winget install --id GitHub.cli"
+    if sys.platform == "darwin":
+        return "brew install gh"
+    return "https://cli.github.com/"
+
+
+def _is_github_remote(origin_url: str) -> bool:
+    url = origin_url.strip()
+    if not url:
+        return False
+    lower = url.lower()
+    if "://" in url:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        return host == "github.com"
+    if "@" in url and ":" in url:
+        after_at = lower.split("@", 1)[1]
+        host = after_at.split(":", 1)[0].strip()
+        return host == "github.com"
+    return False
+
+
+def _looks_offline(output: str) -> bool:
+    low = output.lower()
+    return any(marker in low for marker in _OFFLINE_MARKERS)
+
+
+def _silent_subprocess_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": 0x08000000}
+    return {}
+
+
+def _detect_origin(cwd: Path | None = None) -> tuple[str | None, bool, str | None]:
+    """Return ``(origin_url, is_github_origin, error_reason)``."""
+    try:
+        proc = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=_CHECK_TIMEOUT_SEC,
+            check=False,
+            **_silent_subprocess_kwargs(),
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError, subprocess.SubprocessError):
+        return None, False, "offline"
+
+    if proc.returncode != 0:
+        return None, False, "missing_origin"
+
+    origin_url = (proc.stdout or "").strip()
+    if not origin_url:
+        return None, False, "missing_origin"
+
+    if not _is_github_remote(origin_url):
+        return origin_url, False, "non_github_origin"
+
+    return origin_url, True, None
+
+
+def detect_github_board_readiness(cwd: Path | None = None) -> dict[str, Any]:
+    """Inspect git ``origin`` and ``gh`` CLI readiness without crashing offline."""
+    origin_url, _is_github_origin, origin_err = _detect_origin(cwd=cwd)
+    gh_path = shutil.which("gh")
+    gh_installed = bool(gh_path)
+
+    if origin_err == "offline":
+        return {
+            "ok": False,
+            "reason": "offline",
+            "origin_url": origin_url,
+            "is_github_origin": False,
+            "gh_installed": gh_installed,
+            "gh_authenticated": None,
+            "message": (
+                "Could not check your git remote right now (offline or timed out). "
+                "Check your connection or git availability and retry."
+            ),
+            "remediation_command": "git remote get-url origin",
+        }
+
+    if origin_err == "missing_origin":
+        return {
+            "ok": False,
+            "reason": "missing_origin",
+            "origin_url": None,
+            "is_github_origin": False,
+            "gh_installed": gh_installed,
+            "gh_authenticated": None,
+            "message": (
+                "No git 'origin' remote is configured yet. "
+                "Connect a GitHub repository to enable the living roadmap board."
+            ),
+            "remediation_command": _REMEDIATION_ADD_ORIGIN,
+        }
+
+    if origin_err == "non_github_origin":
+        return {
+            "ok": False,
+            "reason": "non_github_origin",
+            "origin_url": origin_url,
+            "is_github_origin": False,
+            "gh_installed": gh_installed,
+            "gh_authenticated": None,
+            "message": (
+                f"Git 'origin' ({origin_url}) does not point to GitHub. "
+                "Update 'origin' to a github.com repository to use the living roadmap board."
+            ),
+            "remediation_command": _REMEDIATION_SET_ORIGIN,
+        }
+
+    if not gh_installed:
+        install_cmd = _gh_install_command()
+        return {
+            "ok": False,
+            "reason": "missing_gh",
+            "origin_url": origin_url,
+            "is_github_origin": True,
+            "gh_installed": False,
+            "gh_authenticated": False,
+            "message": (
+                "The GitHub CLI ('gh') is not installed. "
+                "Install it to manage your GitHub living roadmap from the terminal "
+                "(Windows: winget install --id GitHub.cli | macOS: brew install gh | https://cli.github.com/)."
+            ),
+            "remediation_command": install_cmd,
+        }
+
+    try:
+        auth_proc = subprocess.run(
+            ["gh", "auth", "status"],
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=_CHECK_TIMEOUT_SEC,
+            check=False,
+            **_silent_subprocess_kwargs(),
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError, subprocess.SubprocessError):
+        return {
+            "ok": False,
+            "reason": "offline",
+            "origin_url": origin_url,
+            "is_github_origin": True,
+            "gh_installed": True,
+            "gh_authenticated": None,
+            "message": (
+                "Could not reach GitHub CLI auth status right now (offline or timed out). "
+                "Reconnect to the network and retry."
+            ),
+            "remediation_command": _REMEDIATION_OFFLINE,
+        }
+
+    if auth_proc.returncode != 0:
+        combined = f"{auth_proc.stdout or ''}\n{auth_proc.stderr or ''}"
+        if _looks_offline(combined):
+            return {
+                "ok": False,
+                "reason": "offline",
+                "origin_url": origin_url,
+                "is_github_origin": True,
+                "gh_installed": True,
+                "gh_authenticated": None,
+                "message": (
+                    "GitHub appears unreachable right now (offline or network error). "
+                    "Reconnect to the network and retry."
+                ),
+                "remediation_command": _REMEDIATION_OFFLINE,
+            }
+        return {
+            "ok": False,
+            "reason": "unauthenticated_gh",
+            "origin_url": origin_url,
+            "is_github_origin": True,
+            "gh_installed": True,
+            "gh_authenticated": False,
+            "message": (
+                "The GitHub CLI ('gh') is installed but not signed in. "
+                "Authenticate with GitHub to use the living roadmap board."
+            ),
+            "remediation_command": _REMEDIATION_AUTH_LOGIN,
+        }
+
+    return {
+        "ok": True,
+        "reason": "ok",
+        "origin_url": origin_url,
+        "is_github_origin": True,
+        "gh_installed": True,
+        "gh_authenticated": True,
+        "message": "GitHub origin and gh CLI are ready.",
+        "remediation_command": "",
+    }
+
+
+def _should_skip_preflight(forwarded: list[str]) -> bool:
+    return any(tok in {"-h", "--help"} for tok in forwarded)
+
+
+def _format_guidance(status: dict[str, Any]) -> str:
+    lines = [
+        f"fractalpus board: {status['message']}",
+        f"Fix: {status['remediation_command']}",
+    ]
+    return "\n".join(lines) + "\n"
+
 
 def _dispatch_board(forwarded: list[str]) -> int:
+    if not _should_skip_preflight(forwarded):
+        status = detect_github_board_readiness()
+        if not status["ok"]:
+            if "--json" in forwarded:
+                sys.stdout.write(json.dumps(status, indent=2) + "\n")
+            else:
+                sys.stderr.write(_format_guidance(status))
+            return 1
+
     cli = get_cli_module()
     return cli._dispatch_script_main("gh_board", forwarded, prog_label="fractalpus board", pass_argv=True)
 

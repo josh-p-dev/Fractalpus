@@ -243,3 +243,75 @@ def test_scar_pattern_cell_helpers_remain_intact() -> None:
         affected_globs=["src/*.py"],
     )
     assert validate_scar_pattern(ns)["ok"] is True
+
+
+def test_post_wave_orchestrator_runs_scar_pattern_integrity_live(tmp_path) -> None:
+    import json
+    import subprocess
+
+    from fractalpus.consolidation.sleep_engine_cells.post_wave_orchestrator import (
+        run_post_wave_consolidation,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    ops_rsi = repo / ".ops" / "rsi"
+    ops_rsi.mkdir(parents=True)
+    rules_path = ops_rsi / "compiled_scar_rules.json"
+
+    # Case 1: clean rule set
+    rules_path.write_text(
+        json.dumps({"rules": [_valid_record(scar_id="s1", expiry="2099-01-01T00:00:00Z")]}),
+        encoding="utf-8",
+    )
+    clean_receipt = run_post_wave_consolidation(
+        repo,
+        wave_id="id3-clean",
+        dry_run=True,
+        enable_octopus_cycle=False,
+    )
+    clean_check = clean_receipt["scar_pattern_integrity"]
+    assert clean_check["status"] == "ok"
+    assert clean_check["ok"] is True
+    assert clean_check["total_records"] == 1
+    assert clean_check["unique_records"] == 1
+    assert clean_check["duplicate_count"] == 0
+    assert clean_check["ttl_violation_count"] == 0
+    assert clean_check["pattern_issue_count"] == 0
+
+    # Case 2: dirty rule set (duplicate + expired + invalid AST predicate) stays fail-open
+    rules_path.write_text(
+        json.dumps(
+            {
+                "rules": [
+                    _valid_record(scar_id="s1", expiry="2099-01-01T00:00:00Z"),
+                    _valid_record(
+                        scar_id="s2",
+                        pattern_or_ast_predicate="ast:call:OS.SYSTEM",
+                        expiry="2020-01-01T00:00:00Z",
+                    ),
+                    _valid_record(
+                        scar_id="s3",
+                        pattern_or_ast_predicate="ast:invalid:nope",
+                        reason="",
+                        expiry="2099-01-01T00:00:00Z",
+                    ),
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    dirty_receipt = run_post_wave_consolidation(
+        repo,
+        wave_id="id3-dirty",
+        dry_run=True,
+        enable_octopus_cycle=False,
+    )
+    dirty_check = dirty_receipt["scar_pattern_integrity"]
+    assert dirty_check["status"] == "issues_found"
+    assert dirty_check["ok"] is False
+    assert dirty_check["total_records"] == 3
+    assert dirty_check["duplicate_count"] == 1
+    assert dirty_check["ttl_violation_count"] == 2
+    assert dirty_check["pattern_issue_count"] == 1

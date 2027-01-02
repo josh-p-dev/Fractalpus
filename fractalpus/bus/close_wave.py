@@ -258,6 +258,37 @@ def _verify_synthesized_gates_determinism(
         return {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}", "wave_id": wave, "dry_run": is_dry}
 
 
+def _verify_causal_chains(
+    args: argparse.Namespace, *, repo_root: pathlib.Path | str | None = None,
+    ops_dir: pathlib.Path | str | None = None, wave_id: str | None = None,
+) -> dict[str, Any]:
+    """Verify wave causal-chain records for broken links, cycles, and SHA-384 digests (fail-open)."""
+    wave = str((wave_id if wave_id is not None else getattr(args, "wave", "")) or "").strip() or "wave-current"
+    try:
+        from fractalpus.rsi.causal_chain_collector_verifier import (
+            DEFAULT_DIGEST_FIELD,
+            verify_causal_chain_integrity,
+        )
+
+        _, ops = _resolve_repo_and_ops(args, repo_root=repo_root, ops_dir=ops_dir)
+        chains_path = ops / "rsi" / "causal_chains.jsonl"
+        if not chains_path.is_file():
+            return {"ok": True, "skipped": True, "reason": "no_causal_chains", "wave_id": wave}
+        records: list[dict[str, Any]] = []
+        for raw_line in chains_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if isinstance(item, dict):
+                records.append(item)
+        require_digests = any(isinstance(r.get(DEFAULT_DIGEST_FIELD), str) and r.get(DEFAULT_DIGEST_FIELD) for r in records)
+        report = verify_causal_chain_integrity(records, require_digests=require_digests)
+        return {"ok": bool(report["ok"]), "wave_id": wave, "require_digests": require_digests, **report}
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, ImportError) as exc:
+        return {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}", "wave_id": wave}
+
+
 def cmd_close_wave(args: argparse.Namespace) -> int:
     """Execute close-wave, release active SelfCleaningLeases, and run bounded post-wave consolidation."""
     t0 = time.perf_counter()
@@ -270,7 +301,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
     with contextlib.redirect_stdout(buf):
         rc = resolve_org_bus().cmd_close_wave(args)
 
-    sleep_r = sc_r = inq_r = hv_r = gd_r = lease_r = None
+    sleep_r = sc_r = inq_r = hv_r = gd_r = cc_r = lease_r = None
     if rc == 0:
         if not bool(getattr(args, "no_retire", False)) and not bool(getattr(args, "dry_run", False)):
             try:
@@ -281,6 +312,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
         sleep_r, sc_r, inq_r = run_post_wave_consolidation(args, _force=True), _record_wave_scorecard(args), _run_wave_frontier_inquisition(args)
         hv_r = _verify_wave_harvest_evidence(args)
         gd_r = _verify_synthesized_gates_determinism(args)
+        cc_r = _verify_causal_chains(args)
 
     raw_stdout = buf.getvalue()
     parsed = None
@@ -292,7 +324,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
     if sleep_r is not None and isinstance(parsed, dict):
         parsed["post_wave_consolidation"] = sleep_r
         parsed.update({k: sleep_r[k] for k in ("legible_scoreboard_line", "semantic_state_digest") if isinstance(sleep_r, dict) and k in sleep_r})
-        parsed.update({k: v for k, v in (("wave_scorecard", sc_r), ("frontier_inquisition", inq_r), ("harvest_evidence", hv_r), ("gate_determinism", gd_r)) if v is not None})
+        parsed.update({k: v for k, v in (("wave_scorecard", sc_r), ("frontier_inquisition", inq_r), ("harvest_evidence", hv_r), ("gate_determinism", gd_r), ("causal_chains", cc_r)) if v is not None})
         if lease_r and (lease_r.get("released") or lease_r.get("ok") is False):
             parsed["lease_teardown"] = lease_r
         print(json.dumps(parsed, indent=2), flush=True)

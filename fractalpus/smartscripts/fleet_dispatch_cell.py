@@ -45,7 +45,10 @@ from fractalpus.smartscripts.healer import (
 )
 from fractalpus.smartscripts.pack_loader import load_declarative_packs_in_category
 from fractalpus.smartscripts.pre_pr_reachability_cell import (
+    format_anti_theater_failure,
     format_reachability_failure,
+    make_skipped_anti_theater_verdict,
+    run_pre_pr_anti_theater_gate,
     run_pre_pr_reachability_gate,
 )
 from fractalpus.smartscripts.runtime import (
@@ -895,6 +898,24 @@ def heal_fleet_scripts(
     )
 
 
+def _evaluate_pre_pr_anti_theater_gate(
+    effective_inputs: Mapping[str, Any],
+    *,
+    dry_run: bool,
+) -> dict[str, Any] | None:
+    if dry_run:
+        return None
+    if effective_inputs.get("skip_anti_theater") is True:
+        return make_skipped_anti_theater_verdict(skip_reason="skip_anti_theater=True")
+    gate_root = effective_inputs.get("repo_root") or "."
+    gate_base = effective_inputs.get("base_ref") or None
+    return run_pre_pr_anti_theater_gate(
+        gate_root,
+        base_ref=str(gate_base) if gate_base else None,
+        include_tests=effective_inputs.get("include_tests") is True,
+    )
+
+
 def run_fleet_script(
     skill_id: str,
     inputs: dict[str, Any] | None = None,
@@ -928,40 +949,74 @@ def run_fleet_script(
         effective_inputs["dry_run"] = effective_dry_run
 
     reachability_verdict: dict[str, Any] | None = None
-    if (
-        skill_id == "pre-pr-verify"
-        and not effective_dry_run
-        and effective_inputs.get("skip_reachability_gate") is not True
-    ):
-        gate_root = effective_inputs.get("repo_root") or "."
-        gate_base = effective_inputs.get("base_ref") or None
-        reachability_verdict = run_pre_pr_reachability_gate(
-            gate_root,
-            base_ref=str(gate_base) if gate_base else None,
+    anti_theater_verdict: dict[str, Any] | None = None
+    if skill_id == "pre-pr-verify" and not effective_dry_run:
+        if effective_inputs.get("skip_reachability_gate") is not True:
+            gate_root = effective_inputs.get("repo_root") or "."
+            gate_base = effective_inputs.get("base_ref") or None
+            reachability_verdict = run_pre_pr_reachability_gate(
+                gate_root,
+                base_ref=str(gate_base) if gate_base else None,
+            )
+            if not reachability_verdict["ok"]:
+                msg = format_reachability_failure(reachability_verdict)
+                return SmartScriptExecutionReceipt(
+                    receipt_id=f"reachability-{uuid.uuid4().hex[:12]}",
+                    timestamp_utc=_utc_now_iso(),
+                    skill_id=skill_id,
+                    version=int(version or 1),
+                    workflow_name="pre-pr-verify",
+                    execution_mode="pre_pr_reachability_gate",
+                    hit_or_miss="miss",
+                    success=False,
+                    fallback_reason=msg,
+                    error_details={
+                        "error_code": "reachability_gate_failed",
+                        "message": msg,
+                        "unreachable_modules": list(reachability_verdict["unreachable_modules"]),
+                        "reachability_gate": reachability_verdict,
+                    },
+                    outputs={
+                        "ok": False,
+                        "reachability_gate": reachability_verdict,
+                    },
+                    latency_ms=float(reachability_verdict["elapsed_ms"]),
+                )
+
+        anti_theater_verdict = _evaluate_pre_pr_anti_theater_gate(
+            effective_inputs,
+            dry_run=effective_dry_run,
         )
-        if not reachability_verdict["ok"]:
-            msg = format_reachability_failure(reachability_verdict)
+        if (
+            anti_theater_verdict is not None
+            and not anti_theater_verdict["skipped"]
+            and not anti_theater_verdict["ok"]
+        ):
+            msg = format_anti_theater_failure(anti_theater_verdict)
+            failed_outputs: dict[str, Any] = {
+                "ok": False,
+                "anti_theater_gate": anti_theater_verdict,
+            }
+            if reachability_verdict is not None:
+                failed_outputs["reachability_gate"] = reachability_verdict
             return SmartScriptExecutionReceipt(
-                receipt_id=f"reachability-{uuid.uuid4().hex[:12]}",
+                receipt_id=f"anti-theater-{uuid.uuid4().hex[:12]}",
                 timestamp_utc=_utc_now_iso(),
                 skill_id=skill_id,
                 version=int(version or 1),
                 workflow_name="pre-pr-verify",
-                execution_mode="pre_pr_reachability_gate",
+                execution_mode="pre_pr_anti_theater_gate",
                 hit_or_miss="miss",
                 success=False,
                 fallback_reason=msg,
                 error_details={
-                    "error_code": "reachability_gate_failed",
+                    "error_code": "anti_theater_gate_failed",
                     "message": msg,
-                    "unreachable_modules": list(reachability_verdict["unreachable_modules"]),
-                    "reachability_gate": reachability_verdict,
+                    "findings": list(anti_theater_verdict["findings"]),
+                    "anti_theater_gate": anti_theater_verdict,
                 },
-                outputs={
-                    "ok": False,
-                    "reachability_gate": reachability_verdict,
-                },
-                latency_ms=float(reachability_verdict["elapsed_ms"]),
+                outputs=failed_outputs,
+                latency_ms=float(anti_theater_verdict["elapsed_ms"]),
             )
 
     repair_fn = repair_callback_fn if repair_callback_fn is not None else build_fleet_repair_callback
@@ -990,6 +1045,8 @@ def run_fleet_script(
     )
     if reachability_verdict is not None:
         receipt.outputs["reachability_gate"] = reachability_verdict
+    if anti_theater_verdict is not None:
+        receipt.outputs["anti_theater_gate"] = anti_theater_verdict
     return receipt
 
 
@@ -1007,33 +1064,60 @@ def dispatch_smartscript(
     effective_dry_run = bool(dry_run) or (effective_inputs.get("dry_run") is True)
 
     reachability_verdict: dict[str, Any] | None = None
-    if (
-        pack_id == "pre-pr-verify"
-        and not effective_dry_run
-        and effective_inputs.get("skip_reachability_gate") is not True
-    ):
-        gate_root = effective_inputs.get("repo_root") or "."
-        gate_base = effective_inputs.get("base_ref") or None
-        reachability_verdict = run_pre_pr_reachability_gate(
-            gate_root,
-            base_ref=str(gate_base) if gate_base else None,
+    anti_theater_verdict: dict[str, Any] | None = None
+    if pack_id == "pre-pr-verify" and not effective_dry_run:
+        if effective_inputs.get("skip_reachability_gate") is not True:
+            gate_root = effective_inputs.get("repo_root") or "."
+            gate_base = effective_inputs.get("base_ref") or None
+            reachability_verdict = run_pre_pr_reachability_gate(
+                gate_root,
+                base_ref=str(gate_base) if gate_base else None,
+            )
+            if not reachability_verdict["ok"]:
+                msg = format_reachability_failure(reachability_verdict)
+                return UnifiedDispatchReceipt(
+                    ok=False,
+                    skill_id=pack_id,
+                    requested_id=pack_id,
+                    pack_format="compiled_skill",
+                    status="failed",
+                    error_code="reachability_gate_failed",
+                    error=msg,
+                    dry_run=False,
+                    latency_ms=float(reachability_verdict["elapsed_ms"]),
+                    output={
+                        "ok": False,
+                        "reachability_gate": reachability_verdict,
+                    },
+                )
+
+        anti_theater_verdict = _evaluate_pre_pr_anti_theater_gate(
+            effective_inputs,
+            dry_run=effective_dry_run,
         )
-        if not reachability_verdict["ok"]:
-            msg = format_reachability_failure(reachability_verdict)
+        if (
+            anti_theater_verdict is not None
+            and not anti_theater_verdict["skipped"]
+            and not anti_theater_verdict["ok"]
+        ):
+            msg = format_anti_theater_failure(anti_theater_verdict)
+            failed_output: dict[str, Any] = {
+                "ok": False,
+                "anti_theater_gate": anti_theater_verdict,
+            }
+            if reachability_verdict is not None:
+                failed_output["reachability_gate"] = reachability_verdict
             return UnifiedDispatchReceipt(
                 ok=False,
                 skill_id=pack_id,
                 requested_id=pack_id,
                 pack_format="compiled_skill",
                 status="failed",
-                error_code="reachability_gate_failed",
+                error_code="anti_theater_gate_failed",
                 error=msg,
                 dry_run=False,
-                latency_ms=float(reachability_verdict["elapsed_ms"]),
-                output={
-                    "ok": False,
-                    "reachability_gate": reachability_verdict,
-                },
+                latency_ms=float(anti_theater_verdict["elapsed_ms"]),
+                output=failed_output,
             )
 
     d_cls = dispatcher_cls if dispatcher_cls is not None else UnifiedSmartScriptDispatcher
@@ -1044,8 +1128,12 @@ def dispatch_smartscript(
         dry_run=dry_run,
         persist_receipt=persist_receipt,
     )
-    if reachability_verdict is not None:
-        merged_output = {**dict(receipt.output or {}), "reachability_gate": reachability_verdict}
+    if reachability_verdict is not None or anti_theater_verdict is not None:
+        merged_output = dict(receipt.output or {})
+        if reachability_verdict is not None:
+            merged_output["reachability_gate"] = reachability_verdict
+        if anti_theater_verdict is not None:
+            merged_output["anti_theater_gate"] = anti_theater_verdict
         return replace(receipt, output=merged_output)
     return receipt
 

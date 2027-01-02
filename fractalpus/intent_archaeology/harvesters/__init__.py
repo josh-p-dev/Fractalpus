@@ -8,16 +8,12 @@ registries to edit when adding a new harness.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import importlib
 import importlib.util
 import inspect
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import tempfile
@@ -25,6 +21,10 @@ import threading
 import time
 import uuid
 import warnings
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.intent_archaeology.airgap import (
@@ -242,7 +242,7 @@ def make_prompt_id(source_harness: str, session_id: str, timestamp_utc: str, tex
     """Compute deterministic stable prompt_id for deduplication across rescans."""
     normalized_text = " ".join(text.split())
     digest = hashlib.sha256(
-        f"{source_harness}|{session_id}|{timestamp_utc}|{normalized_text}".encode("utf-8")
+        f"{source_harness}|{session_id}|{timestamp_utc}|{normalized_text}".encode()
     ).hexdigest()[:16]
     return f"{source_harness}:{digest}"
 
@@ -277,7 +277,7 @@ def register_harvester(
             aliases=tuple(aliases),
             priority=priority,
         )
-        setattr(fn, "__harvester_spec__", spec)
+        fn.__harvester_spec__ = spec
         staged_reg = getattr(_SCAN_STATE, "target_reg", None)
         staged_aliases = getattr(_SCAN_STATE, "target_aliases", None)
         if staged_reg is not None and staged_aliases is not None:
@@ -298,9 +298,10 @@ def _collect_module_specs(
     mod_name = getattr(mod, "__name__", None)
     for obj in vars(mod).values():
         attached = getattr(obj, "__harvester_spec__", None)
-        if isinstance(attached, HarvesterSpec):
-            if mod_name is None or getattr(obj, "__module__", None) == mod_name:
-                _store_spec(attached, target_reg, target_aliases)
+        if isinstance(attached, HarvesterSpec) and (
+            mod_name is None or getattr(obj, "__module__", None) == mod_name
+        ):
+            _store_spec(attached, target_reg, target_aliases)
     raw_spec = getattr(mod, "HARVESTER_SPEC", None)
     if isinstance(raw_spec, HarvesterSpec):
         _store_spec(raw_spec, target_reg, target_aliases)
@@ -351,7 +352,7 @@ def discover_harvesters(
                         mod = importlib.import_module(full_name)
                     if reload:
                         mod = importlib.reload(mod)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     staged_errors.append({"module": full_name, "error": f"{type(exc).__name__}: {exc}"})
                     warnings.warn(f"Failed to load harvester cell {full_name}: {exc}", RuntimeWarning, stacklevel=2)
                     if strict:
@@ -371,7 +372,7 @@ def discover_harvesters(
                     finally:
                         if sys.modules.get(temp_name) is mod:
                             sys.modules.pop(temp_name, None)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     staged_errors.append({"module": temp_name, "error": f"{type(exc).__name__}: {exc}"})
                     warnings.warn(f"Failed to load harvester cell {py_file}: {exc}", RuntimeWarning, stacklevel=2)
                     if strict:
@@ -716,6 +717,14 @@ def _read_detect_cache(
         return None
     should_trigger = bool(data.get("should_trigger")) and unmined_sessions > 0
     was_exhausted = bool(data.get("budget_exhausted"))
+    if was_exhausted:
+        raw_cached_budget = data.get("time_budget_ms")
+        try:
+            cached_budget_ms = float(raw_cached_budget) if raw_cached_budget is not None else 0.0
+        except (TypeError, ValueError):
+            cached_budget_ms = 0.0
+        if float(time_budget_ms) > cached_budget_ms:
+            return None
     effective_ttl_s = (
         float(cache_ttl_s)
         if (should_trigger and not was_exhausted)
@@ -801,6 +810,7 @@ def _write_detect_cache(
 ) -> None:
     payload = {
         **trigger.to_dict(),
+        "time_budget_ms": float(trigger.time_budget_ms),
         "cache_hit": False,
         "cached_at_epoch": time.time(),
         "last_mined_mtime": last_mined_mtime,

@@ -1,0 +1,142 @@
+{
+  "schema": "smartscript.v2",
+  "id": "plan-to-board",
+  "name": "Brownfield Intent Recovery Plan-to-Board Pipeline (Fail-Closed Airgap)",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "stage_1_detect_unmined_intent",
+      "tier": "S0",
+      "kind": "readonly_intent_detection",
+      "entrypoint": "fractalpus.intent_archaeology.harvesters:detect_unmined_repo_intent",
+      "depends_on": [],
+      "parameters": {
+        "repo_root": {
+          "type": "string",
+          "required": true,
+          "description": "Target repository root to inspect for unmined prompt history."
+        },
+        "time_budget_ms": {
+          "type": "number",
+          "default": 500.0,
+          "description": "Probe time budget in milliseconds; strictly larger budgets bypass exhausted cache hits."
+        },
+        "use_cache": {
+          "type": "boolean",
+          "default": true,
+          "description": "Set false (--no-cache) to bypass detect_cache.json completely."
+        }
+      },
+      "description": "Fast read-only brownfield intent detection with budget-aware cache validation."
+    },
+    {
+      "id": "stage_2_compile_intent_action_plan",
+      "tier": "S0",
+      "kind": "plan_compilation",
+      "entrypoint": "fractalpus.intent_archaeology.plan_compiler:compile_intent_action_plan",
+      "depends_on": [
+        "stage_1_detect_unmined_intent"
+      ],
+      "parameters": {
+        "repo_root": {
+          "type": "string",
+          "required": true,
+          "description": "Target repository root."
+        },
+        "audit_json_path": {
+          "type": "string",
+          "description": "Optional path to verified audit JSON."
+        },
+        "epic_issue": {
+          "type": "string",
+          "description": "Optional GitHub epic issue number."
+        },
+        "dry_run": {
+          "type": "boolean",
+          "default": false,
+          "description": "Validate and preview plan without writing files."
+        }
+      },
+      "description": "Compile verified intent gaps into AST-disjoint ACTION_PLAN.json and board_apply_plan.json blueprints."
+    },
+    {
+      "id": "stage_3_verify_public_plan_airgap",
+      "tier": "S0",
+      "kind": "deterministic_airgap_gate",
+      "entrypoint": "fractalpus.intent_archaeology.airgap:verify_public_plan_airgap",
+      "depends_on": [
+        "stage_2_compile_intent_action_plan"
+      ],
+      "parameters": {
+        "blueprint": {
+          "type": "object",
+          "required": true,
+          "description": "Compiled public-safe plan or board apply blueprint to scan."
+        },
+        "raw_prompts": {
+          "type": "array",
+          "default": [],
+          "description": "Private harvested prompts scanned for verbatim n-gram or quote leaks."
+        }
+      },
+      "description": "Mandatory fail-closed scan proving 0 machine-local paths, 0 secrets, and 0 verbatim raw-prompt n-gram leaks before any board write."
+    },
+    {
+      "id": "stage_4_assert_public_plan_airgap",
+      "tier": "S0",
+      "kind": "fail_closed_airgap_assertion",
+      "entrypoint": "fractalpus.intent_archaeology.airgap:assert_public_plan_airgap",
+      "depends_on": [
+        "stage_3_verify_public_plan_airgap"
+      ],
+      "parameters": {
+        "blueprint": {
+          "type": "object",
+          "required": true,
+          "description": "Compiled public-safe plan or board apply blueprint to assert clean."
+        },
+        "raw_prompts": {
+          "type": "array",
+          "default": [],
+          "description": "Private harvested prompts scanned for verbatim n-gram or quote leaks."
+        }
+      },
+      "description": "Fail-closed enforcement gate raising AirgapViolationError on any leak violation prior to GitHub board mutation."
+    },
+    {
+      "id": "stage_5_board_apply_plan",
+      "tier": "S1_board_sync",
+      "kind": "github_board_apply_plan",
+      "entrypoint": "fractalpus.commands.board_cmd:cmd_board",
+      "depends_on": [
+        "stage_4_assert_public_plan_airgap"
+      ],
+      "description": "Apply sanitized public-safe board_apply_plan.json via fractalpus board apply-plan only after airgap verification passes with 0 violations."
+    }
+  ],
+  "airgap_contract": {
+    "fail_closed": true,
+    "enforced_checks": [
+      "LOCAL_HOME_PATH_LEAK",
+      "SECRET_LEAK",
+      "RAW_PROMPT_NGRAM_LEAK",
+      "VERBATIM_QUOTE_LEAK"
+    ],
+    "max_violations_allowed": 0
+  },
+  "next_steps": [
+    {
+      "label": "Execute the verified disjoint roadmap in parallel",
+      "trigger": "[megaswarm](slashCommand;megaswarm)"
+    },
+    {
+      "label": "Audit the plan for loopholes and reward-hacking risks",
+      "trigger": "[anti-monkey-paw](slashCommand;anti-monkey-paw)"
+    }
+  ]
+}

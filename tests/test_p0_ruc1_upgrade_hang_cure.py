@@ -19,6 +19,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -26,6 +29,7 @@ from typing import Any
 
 import pytest
 
+from fractalpus import hook_isolation_canary as hic
 from fractalpus import local_self_upgrade as lsu
 from fractalpus.upgrade_cells import local_main_sync as lms
 from fractalpus.upgrade_cells import local_upgrade_plan as lup
@@ -42,7 +46,26 @@ def _make_fake_repo(tmp_path: Path) -> Path:
         '[project]\nname = "fractalpus"\nversion = "5.21.84"\n',
         encoding="utf-8",
     )
-    (repo / "hooks.json").write_text(json.dumps({}), encoding="utf-8")
+    (repo / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "python hooks/ok.py",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     (repo / "hooks").mkdir()
     (repo / "hooks" / "ok.py").write_text("print('ok')\n", encoding="utf-8")
     pkg = repo / "fractalpus"
@@ -55,8 +78,7 @@ def _stub_upgrade_dependencies(
     monkeypatch: pytest.MonkeyPatch,
     *,
     global_lock_path: Path,
-    verify_fn: Any = None,
-    stage_copy_fn: Any = None,
+    iso_canary_fn: Any = None,
     activate_fn: Any = None,
 ) -> None:
     monkeypatch.setenv("FRACTALPUS_GLOBAL_UPGRADE_LOCK_PATH", str(global_lock_path))
@@ -91,37 +113,21 @@ def _stub_upgrade_dependencies(
         "emit_self_upgrade_activated_event",
         lambda *a, **kw: {"event_id": "evt-1", "event_path": "evt-1.json"},
     )
-    if stage_copy_fn is None:
-        def _default_copy(_src: Path, dst: Path, **_kw: Any) -> None:
-            dst.mkdir(parents=True, exist_ok=True)
-            (dst / "plugin.json").write_text(
-                json.dumps({"name": "fractalpus", "version": "5.21.84"}),
-                encoding="utf-8",
-            )
-        monkeypatch.setattr(lsu, "_copy_plugin_tree", _default_copy)
-    else:
-        monkeypatch.setattr(lsu, "_copy_plugin_tree", stage_copy_fn)
-
-    if verify_fn is None:
-        monkeypatch.setattr(
-            lsu,
-            "_verify_plugin_slot",
-            lambda *a, **kw: {
-                "ok": True,
-                "nul_clean_ok": True,
-                "nul_corrupted_files": [],
-                "violations": [],
-                "canary_5of5_ok": True,
-                "isolation_results": [],
-                "native_deny_parity_ok": True,
-                "native_canary": {"ok": True},
-                "stripped_path_canary_ok": True,
-                "stripped_path_failure_kind": "ok",
-                "stripped_path_canary": {"ok": True},
-            },
-        )
-    else:
-        monkeypatch.setattr(lsu, "_verify_plugin_slot", verify_fn)
+    monkeypatch.setattr(
+        lsu,
+        "run_hook_isolation_canary",
+        (lambda *a, **kw: {"ok": True}) if iso_canary_fn is None else iso_canary_fn,
+    )
+    monkeypatch.setattr(
+        lsu,
+        "run_native_deny_parity_canary",
+        lambda *a, **kw: {"ok": True},
+    )
+    monkeypatch.setattr(
+        hic,
+        "run_stripped_path_hook_canary",
+        lambda *a, **kw: {"ok": True, "failure_classification": "ok"},
+    )
 
     if activate_fn is None:
         def _default_activate(staged: Path, live: Path, verify_cb: Any) -> None:
@@ -137,7 +143,10 @@ def _stub_upgrade_dependencies(
             )
             # Simulate atomic rename consuming staged dir.
             for child in list(staged.iterdir()):
-                child.unlink()
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
             staged.rmdir()
 
         monkeypatch.setattr(lsu, "activate_staged_plugin", _default_activate)
@@ -161,7 +170,7 @@ def test_post_staging_stall_times_out_and_releases_lock(
     _stub_upgrade_dependencies(
         monkeypatch,
         global_lock_path=global_lock,
-        verify_fn=_stalling_verify,
+        iso_canary_fn=_stalling_verify,
     )
 
     try:
@@ -210,13 +219,12 @@ def test_post_staging_stall_times_out_and_releases_lock(
     assert not global_lock.exists()
 
 
-def test_dead_pid_upgrade_lock_is_auto_reaped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_dead_pid_upgrade_lock_is_auto_reaped(tmp_path: Path) -> None:
     """(b) Dead-PID .upgrade_in_progress.lock (JSON and bare PID) is auto-reaped."""
     lock_json = tmp_path / ".upgrade_in_progress.lock"
-    dead_pid = 999_991
-    monkeypatch.setattr(lsu, "_is_pid_alive", lambda pid: pid != dead_pid)
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_proc.wait(timeout=10.0)
+    dead_pid = dead_proc.pid
 
     lock_json.write_text(
         json.dumps({"pid": dead_pid, "started_epoch": time.time()}),

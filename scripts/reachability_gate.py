@@ -40,10 +40,17 @@ SKIP_DIRS = frozenset(
 WIRING_EXEMPT_TOKEN = "# wiring-exempt"
 SPECIAL_ENTRYPOINT_FILES = ("scripts/fractalpus_mcp_server.py",)
 _FAST_LINE_RE = re.compile(
-    r"^[ \t]*(?:from |import |COMMAND_SPEC\b|MCP_TOOLS\b|@[^\n]*\.tool\b)",
+    r"^[ \t]*(?:from |import |COMMAND_SPEC\b|BUS_COMMAND_SPECS?\b|BACKWARD_COMPAT_EXPORTS\b|ORGAN_PROBE_SPEC\b|ORGAN_META\b|MCP_TOOLS\b|def (?:register_parser|passthrough_dispatch|register_subparser|handle)\b|@[^\n]*(?:\.tool\b|register_organ_probe\b|register_bus_command\b))",
     re.MULTILINE,
 )
 _DYN_IMPORT_RE = re.compile(r"""import_module\(\s*["']([^"']+)["']""")
+_RESOLVE_SYM_RE = re.compile(r"""resolve_symbol\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']""")
+_BUS_ATTR_REF_RE = re.compile(
+    r"""\b(?:ob|org_bus|bus_cells_mod|_BUS_CELLS_MOD|_bus_cells)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)"""
+)
+_SKIP_BUS_CELL_SYMBOLS = frozenset(
+    {"__all__", "__doc__", "__name__", "__package__", "__file__", "__spec__"}
+)
 
 
 def _normalize_rel(path: str) -> str:
@@ -119,14 +126,59 @@ def _resolve_relative_base(module_name: str, is_pkg_init: bool, level: int, mod:
     return ".".join(base_parts)
 
 
+def _extract_bus_cell_defs(source: str) -> list[str]:
+    """Return top-level symbol definitions exported by a ``fractalpus/bus_cells/`` module."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+    for node in tree.body:
+        cand: list[str] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            cand.append(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    cand.append(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            cand.append(node.target.id)
+        for nm in cand:
+            if nm and nm not in _SKIP_BUS_CELL_SYMBOLS and nm not in seen:
+                seen.add(nm)
+                names.append(nm)
+    return names
+
+
+def _is_direct_non_private_py(rel: str, prefix: str) -> bool:
+    norm = _normalize_rel(rel)
+    if not norm.startswith(prefix):
+        return False
+    tail = norm[len(prefix) :]
+    if "/" in tail or not tail.endswith(".py"):
+        return False
+    return not tail.startswith("_")
+
+
 def _extract_file_facts(
     rel: str,
     full_path: Path,
     mod_name: str,
     is_pkg_init: bool,
     source: str | None = None,
-) -> tuple[str, str, bool, list[str], list[tuple[int, str | None, list[str]]], list[str]] | None:
-    """Extract AST-verified imports and entrypoint flags from a Python file."""
+) -> tuple[
+    str,
+    str,
+    bool,
+    list[str],
+    list[tuple[int, str | None, list[str]]],
+    list[str],
+    list[str],
+    list[str],
+    list[str],
+] | None:
+    """Extract AST-verified imports, entrypoint flags, and dynamic registry contracts."""
     if source is None:
         try:
             source = full_path.read_text(encoding="utf-8", errors="ignore")
@@ -135,11 +187,35 @@ def _extract_file_facts(
 
     has_cmd_spec = False
     has_mcp = False
+    has_bus_cmd_spec = False
+    has_cli_cell_contract = False
+    has_organ_probe_contract = False
+    has_organ_meta = False
+    has_handle_fn = False
+    has_bus_cell_subparser = False
     imports_abs: list[str] = []
     imports_from: list[tuple[int, str | None, list[str]]] = []
     dynamic_imports: list[str] = []
+    symbol_refs: list[str] = []
+    reg_markers: list[str] = []
+    bus_cell_defs: list[str] = []
 
-    if "import " in source or "COMMAND_SPEC" in source or "MCP_TOOLS" in source or "register_tool(" in source or ".tool" in source:
+    if (
+        "import " in source
+        or "COMMAND_SPEC" in source
+        or "BACKWARD_COMPAT_EXPORTS" in source
+        or "ORGAN_PROBE_SPEC" in source
+        or "register_organ_probe" in source
+        or "register_bus_command" in source
+        or "ORGAN_META" in source
+        or "def register_parser" in source
+        or "def passthrough_dispatch" in source
+        or "def register_subparser" in source
+        or "def handle" in source
+        or "MCP_TOOLS" in source
+        or "register_tool(" in source
+        or ".tool" in source
+    ):
         # Fast path: jump directly to import/marker lines via compiled regex.
         snippets: list[str] = []
         src_len = len(source)
@@ -192,6 +268,26 @@ def _extract_file_facts(
                     snippets.append(stripped)
             elif stripped.startswith("COMMAND_SPEC") and ("=" in stripped or ":" in stripped):
                 has_cmd_spec = True
+            elif stripped.startswith(("BUS_COMMAND_SPEC", "BUS_COMMAND_SPECS")) and (
+                "=" in stripped or ":" in stripped
+            ):
+                has_bus_cmd_spec = True
+            elif stripped.startswith("BACKWARD_COMPAT_EXPORTS") and ("=" in stripped or ":" in stripped):
+                has_cli_cell_contract = True
+            elif stripped.startswith("ORGAN_PROBE_SPEC") and ("=" in stripped or ":" in stripped):
+                has_organ_probe_contract = True
+            elif stripped.startswith("ORGAN_META") and ("=" in stripped or ":" in stripped):
+                has_organ_meta = True
+            elif stripped.startswith(("def register_parser(", "def passthrough_dispatch(")):
+                has_cli_cell_contract = True
+            elif stripped.startswith("def register_subparser("):
+                has_bus_cell_subparser = True
+            elif stripped.startswith("def handle("):
+                has_handle_fn = True
+            elif stripped.startswith("@") and "register_organ_probe" in stripped:
+                has_organ_probe_contract = True
+            elif stripped.startswith("@") and "register_bus_command" in stripped:
+                has_bus_cmd_spec = True
             elif (stripped.startswith("MCP_TOOLS") and "=" in stripped) or (
                 stripped.startswith("@") and ".tool" in stripped
             ):
@@ -218,8 +314,44 @@ def _extract_file_facts(
             except SyntaxError:
                 pass
 
+    if "resolve_symbol(" in source or "ob." in source or "org_bus." in source or "bus_cells_mod." in source or "_BUS_CELLS_MOD." in source or "_bus_cells." in source:
+        seen_sym: set[str] = set()
+        for sm in _RESOLVE_SYM_RE.finditer(source):
+            sym = sm.group(1)
+            if sym not in seen_sym:
+                seen_sym.add(sym)
+                symbol_refs.append(sym)
+        for bm in _BUS_ATTR_REF_RE.finditer(source):
+            sym = bm.group(1)
+            if sym not in seen_sym:
+                seen_sym.add(sym)
+                symbol_refs.append(sym)
+
+    if has_bus_cmd_spec and _is_direct_non_private_py(rel, "fractalpus/bus/"):
+        reg_markers.append("bus_cmd_spec")
+    if has_cli_cell_contract and _is_direct_non_private_py(rel, "fractalpus/commands/cli_cells/"):
+        reg_markers.append("cli_cell")
+    if has_organ_probe_contract and _is_direct_non_private_py(rel, "fractalpus/organ_probes/"):
+        reg_markers.append("organ_probe")
+    if has_organ_meta and has_handle_fn and _is_direct_non_private_py(rel, "fractalpus/mcp_server/gen3_organs/"):
+        reg_markers.append("gen3_organ")
+    if _is_direct_non_private_py(rel, "fractalpus/bus_cells/"):
+        if has_bus_cell_subparser:
+            reg_markers.append("bus_cell_subparser")
+        bus_cell_defs = _extract_bus_cell_defs(source)
+
     is_ep = _is_entrypoint_fast(rel, has_cmd_spec=has_cmd_spec, has_mcp=has_mcp)
-    return (rel, mod_name, is_ep, imports_abs, imports_from, dynamic_imports)
+    return (
+        rel,
+        mod_name,
+        is_ep,
+        imports_abs,
+        imports_from,
+        dynamic_imports,
+        reg_markers,
+        bus_cell_defs,
+        symbol_refs,
+    )
 
 
 def _is_entrypoint_fast(rel_path: str, *, has_cmd_spec: bool, has_mcp: bool) -> bool:
@@ -294,8 +426,8 @@ def _build_graph(
     repo_root: Path,
     *,
     use_cache: bool = True,
-) -> tuple[dict[str, str], dict[str, set[str]], set[str]]:
-    """Return (mod_to_rel, adjacency, entrypoints)."""
+) -> tuple[dict[str, str], dict[str, set[str]], set[str], dict[str, int]]:
+    """Return (mod_to_rel, adjacency, entrypoints, dynamic_registry_breakdown)."""
     files = _discover_python_files(repo_root)
     cache_file = _cache_path(repo_root)
     cached_files = _load_facts_cache(cache_file) if use_cache else {}
@@ -303,7 +435,19 @@ def _build_graph(
     work_items: list[tuple[str, Path, str, bool, int, int]] = []
     next_cache: dict[str, list[Any]] = {}
     mod_to_rel: dict[str, str] = {}
-    extracted: list[tuple[str, str, bool, list[str], list[tuple[int, str | None, list[str]]], list[str]]] = []
+    extracted: list[
+        tuple[
+            str,
+            str,
+            bool,
+            list[str],
+            list[tuple[int, str | None, list[str]]],
+            list[str],
+            list[str],
+            list[str],
+            list[str],
+        ]
+    ] = []
     dirty = False
 
     seen_rels: set[str] = set()
@@ -315,12 +459,12 @@ def _build_graph(
         entry = cached_files.get(rel) if use_cache else None
         if (
             isinstance(entry, list)
-            and len(entry) == 7
+            and len(entry) == 10
             and entry[0] == st_size
             and entry[1] == st_mtime_ns
             and entry[2] == mod_name
         ):
-            _, _, c_mod, c_is_ep, c_abs, c_from, c_dyn = entry
+            _, _, c_mod, c_is_ep, c_abs, c_from, c_dyn, c_markers, c_bc_defs, c_sym_refs = entry
             extracted.append(
                 (
                     rel,
@@ -329,6 +473,9 @@ def _build_graph(
                     list(c_abs),
                     [(int(lvl), mod, list(names)) for lvl, mod, names in c_from],
                     list(c_dyn),
+                    list(c_markers),
+                    list(c_bc_defs),
+                    list(c_sym_refs),
                 )
             )
             mod_to_rel[str(c_mod)] = rel
@@ -366,6 +513,9 @@ def _build_graph(
                     item[3],
                     [[lvl, mod, names] for lvl, mod, names in item[4]],
                     item[5],
+                    item[6],
+                    item[7],
+                    item[8],
                 ]
 
     if use_cache and (dirty or not cache_file.is_file()):
@@ -374,8 +524,33 @@ def _build_graph(
     all_modules = set(mod_to_rel.keys())
     adjacency: dict[str, set[str]] = {m: set() for m in all_modules}
     entrypoints: set[str] = set()
+    bus_cell_symbol_index: dict[str, str] = {}
+    dynamic_breakdown: dict[str, int] = {
+        "bus_cmd_spec": 0,
+        "cli_cell": 0,
+        "organ_probe": 0,
+        "gen3_organ": 0,
+        "bus_cell_subparser": 0,
+        "bus_cell_symbol_ref": 0,
+    }
 
-    for rel, mod_name, is_ep, imports_abs, imports_from, dynamic_imports in extracted:
+    # Build deterministic symbol -> bus_cell module index (mirrors bus_cells/__init__.py)
+    for _rel, mod_name, _is_ep, _abs, _from, _dyn, _markers, bc_defs, _sym_refs in sorted(
+        extracted, key=lambda x: x[1]
+    ):
+        for sym in bc_defs:
+            bus_cell_symbol_index.setdefault(sym, mod_name)
+
+    def _add_dyn_edge(parent_mod: str, child_mod: str, kind: str) -> None:
+        if (
+            parent_mod in all_modules
+            and child_mod in all_modules
+            and child_mod not in adjacency[parent_mod]
+        ):
+            adjacency[parent_mod].add(child_mod)
+            dynamic_breakdown[kind] = dynamic_breakdown.get(kind, 0) + 1
+
+    for rel, mod_name, is_ep, imports_abs, imports_from, dynamic_imports, reg_markers, _bc_defs, symbol_refs in extracted:
         if is_ep:
             entrypoints.add(mod_name)
         deps = adjacency[mod_name]
@@ -402,7 +577,27 @@ def _build_graph(
             if lit in all_modules:
                 deps.add(lit)
 
-    return mod_to_rel, adjacency, entrypoints
+        for marker in reg_markers:
+            if marker == "bus_cmd_spec":
+                _add_dyn_edge("fractalpus.bus", mod_name, "bus_cmd_spec")
+            elif marker == "cli_cell":
+                _add_dyn_edge("fractalpus.commands.cli_cells", mod_name, "cli_cell")
+            elif marker == "organ_probe":
+                _add_dyn_edge("fractalpus.organ_probes", mod_name, "organ_probe")
+            elif marker == "gen3_organ":
+                if "fractalpus.mcp_server.discovery" in all_modules:
+                    _add_dyn_edge("fractalpus.mcp_server.discovery", mod_name, "gen3_organ")
+                elif "fractalpus.mcp_server.gen3_organs" in all_modules:
+                    _add_dyn_edge("fractalpus.mcp_server.gen3_organs", mod_name, "gen3_organ")
+            elif marker == "bus_cell_subparser":
+                _add_dyn_edge("fractalpus.bus_cells", mod_name, "bus_cell_subparser")
+
+        for sym in symbol_refs:
+            target_mod = bus_cell_symbol_index.get(sym)
+            if target_mod and target_mod != mod_name:
+                _add_dyn_edge(mod_name, target_mod, "bus_cell_symbol_ref")
+
+    return mod_to_rel, adjacency, entrypoints, dynamic_breakdown
 
 
 def _compute_reachable(adjacency: dict[str, set[str]], entrypoints: set[str]) -> set[str]:
@@ -483,7 +678,7 @@ def run_reachability_gate(
     t0 = time.perf_counter()
     root = (repo_root or Path.cwd()).resolve()
 
-    mod_to_rel, adjacency, entrypoints = _build_graph(root, use_cache=use_cache)
+    mod_to_rel, adjacency, entrypoints, dynamic_breakdown = _build_graph(root, use_cache=use_cache)
     reachable = _compute_reachable(adjacency, entrypoints)
 
     # Track only fractalpus/ modules in unreachable/total stats
@@ -554,6 +749,8 @@ def run_reachability_gate(
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "elapsed_ms": elapsed_ms,
         "entrypoints_count": len(entrypoints),
+        "dynamic_registry_edges": sum(dynamic_breakdown.values()),
+        "dynamic_registry_breakdown": dynamic_breakdown,
         "total_modules": len(fractalpus_mods),
         "reachable_count": sum(1 for m in fractalpus_mods if m in reachable),
         "unreachable_count": len(unreachable_modules),

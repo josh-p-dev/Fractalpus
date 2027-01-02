@@ -235,6 +235,31 @@ def register_parser(subparsers: Any) -> Any:
     )
     p_tel.set_defaults(func=_cmd_telemetry)
 
+    # budget
+    p_budget = prompt_sub.add_parser(
+        "budget",
+        help="Analyze per-layer prompt budget and pre-dispatch hygiene.",
+    )
+    p_budget.add_argument(
+        "--file",
+        dest="file_path",
+        default=None,
+        help="Read prompt text from file (use '-' for stdin).",
+    )
+    p_budget.add_argument(
+        "--stdin",
+        action="store_true",
+        default=False,
+        help="Read prompt text from standard input.",
+    )
+    p_budget.add_argument(
+        "--text",
+        default=None,
+        help="Inline prompt text to analyze.",
+    )
+    _add_vault_args(p_budget)
+    p_budget.set_defaults(func=_cmd_budget)
+
     parser.set_defaults(func=cmd_prompt)
     return parser
 
@@ -633,6 +658,47 @@ def _cmd_telemetry(args: Any) -> int:
     else:
         print(render_vault_telemetry_summary(report))
     return 0
+
+
+def _cmd_budget(args: Any) -> int:
+    from fractalpus.commands.prompt_audit_cmd import (
+        analyze_prompt_assembly,
+        format_prompt_assembly_report,
+    )
+
+    text = getattr(args, "text", None)
+    file_path = getattr(args, "file_path", None)
+    use_stdin = bool(getattr(args, "stdin", False)) or file_path == "-"
+    json_output = bool(getattr(args, "json_output", False))
+
+    if use_stdin:
+        content = sys.stdin.read().lstrip("\ufeff")
+    elif file_path:
+        src = Path(file_path)
+        if not src.is_file():
+            msg = f"Error: file not found: {file_path}"
+            if json_output:
+                print(json.dumps({"ok": False, "error": msg}, indent=2))
+            else:
+                print(msg)
+            return 1
+        content = src.read_text(encoding="utf-8-sig")
+    elif text is not None:
+        content = str(text)
+    else:
+        msg = "Error: provide --text, --file <path> (or '-'), or --stdin."
+        if json_output:
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(msg)
+        return 1
+
+    report = analyze_prompt_assembly(content)
+    if json_output:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(format_prompt_assembly_report(report))
+    return 0 if report["ok"] else 1
 
 
 COMMAND_SPEC = CommandSpec(

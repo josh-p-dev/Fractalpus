@@ -627,12 +627,14 @@ def _install_plugin_target(
     )
     backup_dir: Path | None = None
     try:
+        # Stage with fast copy2; the whole staging dir is validated and atomically
+        # swapped into place, avoiding per-file temp + fsync + replace storms on NTFS.
         shutil.copytree(
             src_resolved,
             staged_dir,
             ignore=ignore,
             dirs_exist_ok=True,
-            copy_function=_atomic_copy_file_durable,
+            copy_function=shutil.copy2,
         )
         manifest_ok, manifest_err = _validate_staged_plugin_manifest(staged_dir, src_resolved)
         if not manifest_ok:

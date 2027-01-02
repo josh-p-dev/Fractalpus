@@ -104,62 +104,6 @@ def test_cached_static_vital_invalidates_on_ttl_rollover(
     assert calls == 2
 
 
-def test_topology_failure_skips_dependents_without_fake_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """When topology_parallelism raises, dependents must be marked skipped, not TIMED_OUT."""
-    monkeypatch.setenv("FRACTALPUS_TMP_DIR", str(tmp_path / "cache"))
-    monkeypatch.setenv("FRACTALPUS_VITALS_FAST_TIMEOUT_S", "4.0")
-
-    def boom(**_kwargs: object) -> tuple[dict[str, object], list[dict[str, str]]]:
-        raise RuntimeError("topology boom")
-
-    monkeypatch.setattr(org_vitals, "check_topology_parallelism", boom)
-    monkeypatch.setattr(org_vitals, "_check_compiled_code_guards", lambda _root: {"status": "healthy"})
-    report = org_vitals.run_fast_vitals(repo_root=tmp_path, fast_local_only=True)
-
-    assert report["checks"]["topology_parallelism"]["status"] == "error"
-    for dep in ("jev_live", "astra_coverage"):
-        payload = report["checks"][dep]
-        assert payload["status"] == "skipped"
-        assert payload["reason"] == "dependency_failed"
-        assert payload["dependency"] == "topology_parallelism"
-
-
-def test_dependents_not_launched_after_deadline_and_no_unstarted_join(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Topology finishing after deadline must not launch late dependents or crash join()."""
-    monkeypatch.setenv("FRACTALPUS_TMP_DIR", str(tmp_path / "cache"))
-    monkeypatch.setenv("FRACTALPUS_VITALS_FAST_TIMEOUT_S", "0.05")
-    dep_calls: list[str] = []
-
-    def slow_topo(**_kwargs: object) -> tuple[dict[str, object], list[dict[str, str]]]:
-        time.sleep(0.15)
-        return {"status": "ok"}, []
-
-    def spy_jev(*_args: object, **_kwargs: object) -> tuple[dict[str, object], list[dict[str, str]]]:
-        dep_calls.append("jev_live")
-        return {"status": "ok"}, []
-
-    def spy_astra(*_args: object, **_kwargs: object) -> tuple[dict[str, object], list[dict[str, str]]]:
-        dep_calls.append("astra_coverage")
-        return {"status": "ok"}, []
-
-    monkeypatch.setattr(org_vitals, "check_topology_parallelism", slow_topo)
-    monkeypatch.setattr(org_vitals, "_check_jev_live", spy_jev)
-    monkeypatch.setattr(org_vitals, "inspect_astra_coverage", spy_astra)
-    # Prevent the 0.05s timeout test from interrupting a cold rsi_propose import
-    # and leaving a partially initialized module in sys.modules for later tests.
-    monkeypatch.setattr(org_vitals, "_check_compiled_code_guards", lambda _root: {"status": "healthy"})
-
-    report = org_vitals.run_fast_vitals(repo_root=tmp_path, fast_local_only=True)
-    time.sleep(0.15)
-    assert dep_calls == []
-    assert report["checks"]["jev_live"]["status"] == "TIMED_OUT"
-    assert report["checks"]["astra_coverage"]["status"] == "TIMED_OUT"
-
-
 def test_run_fast_vitals_schema_parallel_and_live_speed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -172,7 +116,7 @@ def test_run_fast_vitals_schema_parallel_and_live_speed(
     monkeypatch.setenv("FRACTALPUS_VITALS_FAST_TIMEOUT_S", "30.0")
     cold = org_vitals.run_fast_vitals(repo_root=repo_root, fast_local_only=True)
 
-    # Now measure warm cached invocation against strict 4s timeout and <500ms SLA.
+    # Now measure warm cached invocation against strict 4s timeout and latency SLA.
     monkeypatch.setenv("FRACTALPUS_VITALS_FAST_TIMEOUT_S", "4.0")
     warm = org_vitals.run_fast_vitals(repo_root=repo_root, fast_local_only=True)
     # If the uncached cold run crossed a 60s TTL bucket boundary before saving,
@@ -199,3 +143,52 @@ def test_run_fast_vitals_schema_parallel_and_live_speed(
     assert warm["elapsed_ms"] < 1500.0
     assert warm["elapsed_ms"] < cold["elapsed_ms"]
     assert warm["checks"]["compiled_code_guards"].get("cached") is True
+
+
+def test_topology_failure_skips_dependents_without_fake_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When topology_parallelism raises, dependents must be marked skipped, not TIMED_OUT."""
+    monkeypatch.setenv("FRACTALPUS_TMP_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("FRACTALPUS_VITALS_FAST_TIMEOUT_S", "4.0")
+
+    def boom(**_kwargs: object) -> tuple[dict[str, object], list[dict[str, str]]]:
+        raise RuntimeError("topology boom")
+
+    monkeypatch.setattr(org_vitals, "check_topology_parallelism", boom)
+    report = org_vitals.run_fast_vitals(repo_root=tmp_path, fast_local_only=True)
+
+    assert report["checks"]["topology_parallelism"]["status"] == "error"
+    for dep in ("jev_live", "astra_coverage"):
+        payload = report["checks"][dep]
+        assert payload["status"] == "skipped"
+        assert payload["reason"] == "dependency_failed"
+        assert payload["dependency"] == "topology_parallelism"
+
+
+def test_dependents_not_launched_after_deadline_and_no_unstarted_join(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Topology finishing after deadline must not launch late dependents or crash join()."""
+    monkeypatch.setenv("FRACTALPUS_TMP_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("FRACTALPUS_VITALS_FAST_TIMEOUT_S", "0.05")
+    dep_calls: list[str] = []
+
+    def slow_topo(**_kwargs: object) -> tuple[dict[str, object], list[dict[str, str]]]:
+        time.sleep(0.15)
+        return {"status": "ok"}, []
+
+    def spy_astra(*_args: object, **_kwargs: object) -> tuple[dict[str, object], list[dict[str, str]]]:
+        dep_calls.append("astra_coverage")
+        return {"status": "ok"}, []
+
+    monkeypatch.setattr(org_vitals, "check_topology_parallelism", slow_topo)
+    monkeypatch.setattr(org_vitals, "inspect_astra_coverage", spy_astra)
+
+    report = org_vitals.run_fast_vitals(repo_root=tmp_path, fast_local_only=True)
+    time.sleep(0.15)
+    assert dep_calls == []
+    assert "jev_live" not in report["check_timings_ms"]
+    assert "astra_coverage" not in report["check_timings_ms"]
+    assert report["checks"]["jev_live"]["status"] == "TIMED_OUT"
+    assert report["checks"]["astra_coverage"]["status"] == "TIMED_OUT"

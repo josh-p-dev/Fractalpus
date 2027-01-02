@@ -1099,6 +1099,10 @@ class MultiRepoAutopilotHub:
             if repo_tick_timeout is not None
             else self._default_repo_tick_timeout()
         )
+        self._explicit_repo_tick_timeout = repo_tick_timeout is not None or bool(
+            str(os.environ.get("FRACTALPUS_HUB_REPO_TICK_TIMEOUT_S", "") or "").strip()
+        )
+        self.repo_tick_grace_s = self._default_repo_tick_grace_s()
         self.use_adaptive_scheduler = bool(use_adaptive_scheduler)
         resolved_probe = (
             game_state_probe if game_state_probe is not None else is_fullscreen_or_game_active
@@ -1130,6 +1134,8 @@ class MultiRepoAutopilotHub:
         self._repo_retry_after: dict[str, float] = {}
         self._fair_scheduler = MultiRepoFairScheduler()
         self._repo_in_flight: dict[str, threading.Thread] = {}
+        self._repo_in_flight_state: dict[str, dict[str, Any]] = {}
+        self._repo_in_flight_lock = threading.Lock()
         self._supervisors: dict[str, Any] = {}
         self._hub_pid = os.getpid()
         self._started_utc = utc_iso()
@@ -1469,6 +1475,18 @@ class MultiRepoAutopilotHub:
                 pass
         return 240.0
 
+    @staticmethod
+    def _default_repo_tick_grace_s() -> float:
+        raw = str(os.environ.get("FRACTALPUS_HUB_REPO_TICK_GRACE_S", "") or "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if math.isfinite(val):
+                    return max(0.01, val)
+            except ValueError:
+                pass
+        return 0.25
+
     def _invoke_repo_tick_isolated(
         self,
         key: str,
@@ -1476,11 +1494,23 @@ class MultiRepoAutopilotHub:
         repo_dir: Path,
         entry: Mapping[str, Any],
         timeout_sec: float | None,
+        *,
+        explicit_timeout: bool = False,
     ) -> tuple[dict[str, Any] | None, BaseException | None, bool]:
-        """Run ``tick_fn`` with optional non-blocking timeout isolation.
+        """Run ``tick_fn`` with non-blocking async isolation.
 
-        Returns ``(result, error, timed_out)``. When a timed-out worker thread
-        is still alive on the next cycle, skips spawning a duplicate overlap.
+        Returns ``(result, error, timed_out)``.
+
+        - When ``explicit_timeout`` is True (caller explicitly configured
+          ``repo_tick_timeout``, ``entry["tick_timeout"]``, or env override),
+          waits up to ``timeout_sec`` and reports ``TimeoutError`` on expiry.
+        - In default mode, waits only up to ``self.repo_tick_grace_s`` (default
+          ``1.0s``) so a slow repo tick never blocks the hub tick loop for 240s.
+          If still running after the grace window, it continues in the tracked
+          daemon thread and returns ``status="running_async"`` without latching
+          ``degraded`` or spawning duplicate overlapping workers on later ticks.
+          If an in-flight worker exceeds ``timeout_sec``, it reports
+          ``TimeoutError``.
         """
         if timeout_sec is None:
             try:
@@ -1489,33 +1519,97 @@ class MultiRepoAutopilotHub:
             except Exception as exc:  # noqa: BLE001 — isolated per repo
                 return (None, exc, False)
 
-        existing = self._repo_in_flight.get(key)
-        if existing is not None and existing.is_alive():
-            return (None, TimeoutError(f"previous repo tick still running (> {timeout_sec:.3f}s)"), True)
+        now_mono = time.monotonic()
+        with self._repo_in_flight_lock:
+            existing = self._repo_in_flight.get(key)
+            existing_state = self._repo_in_flight_state.get(key)
+            if existing is not None and not existing.is_alive():
+                self._repo_in_flight.pop(key, None)
+                self._repo_in_flight_state.pop(key, None)
+                if existing_state is not None:
+                    outcome_done = existing_state.get("outcome") or {}
+                    if outcome_done.get("exc") is not None:
+                        return (None, outcome_done["exc"], False)
+                    if outcome_done.get("res") is not None:
+                        return (outcome_done["res"], None, False)
+            elif existing is not None and existing.is_alive():
+                started_mono = (
+                    float(existing_state.get("started_mono", now_mono))
+                    if existing_state is not None
+                    else now_mono
+                )
+                elapsed_s = max(0.0, now_mono - started_mono)
+                if explicit_timeout or elapsed_s >= timeout_sec:
+                    return (
+                        None,
+                        TimeoutError(f"previous repo tick still running (> {elapsed_s:.3f}s)"),
+                        True,
+                    )
+                return (
+                    {
+                        "status": "running_async",
+                        "in_flight": True,
+                        "async_background": True,
+                        "elapsed_ms": round(elapsed_s * 1000.0, 2),
+                    },
+                    None,
+                    False,
+                )
 
-        outcome: dict[str, Any] = {"res": None, "exc": None}
+            outcome: dict[str, Any] = {"res": None, "exc": None}
+            done_evt = threading.Event()
+            state: dict[str, Any] = {
+                "started_mono": now_mono,
+                "outcome": outcome,
+                "done": done_evt,
+            }
 
-        def _runner() -> None:
-            try:
-                res = tick_fn(repo_dir, entry)
-                outcome["res"] = res if isinstance(res, dict) else {"status": "running"}
-            except Exception as exc:  # noqa: BLE001 — isolated per repo
-                outcome["exc"] = exc
-            finally:
-                if self._repo_in_flight.get(key) is worker:
-                    self._repo_in_flight.pop(key, None)
+            def _runner() -> None:
+                try:
+                    res = tick_fn(repo_dir, entry)
+                    outcome["res"] = res if isinstance(res, dict) else {"status": "running"}
+                except Exception as exc:  # noqa: BLE001 — isolated per repo
+                    outcome["exc"] = exc
+                finally:
+                    done_evt.set()
+                    if explicit_timeout:
+                        with self._repo_in_flight_lock:
+                            if self._repo_in_flight.get(key) is worker:
+                                self._repo_in_flight.pop(key, None)
+                            if self._repo_in_flight_state.get(key) is state:
+                                self._repo_in_flight_state.pop(key, None)
 
-        worker = threading.Thread(
-            target=_runner,
-            name=f"hub-tick-{Path(repo_dir).name}",
-            daemon=True,
-        )
-        self._repo_in_flight[key] = worker
-        worker.start()
-        worker.join(timeout=timeout_sec)
-        if worker.is_alive():
-            return (None, TimeoutError(f"repo tick exceeded {timeout_sec:.3f}s"), True)
-        self._repo_in_flight.pop(key, None)
+            worker = threading.Thread(
+                target=_runner,
+                name=f"hub-tick-{Path(repo_dir).name}",
+                daemon=True,
+            )
+            self._repo_in_flight[key] = worker
+            self._repo_in_flight_state[key] = state
+            worker.start()
+
+        wait_budget = timeout_sec if explicit_timeout else min(timeout_sec, self.repo_tick_grace_s)
+        done_evt.wait(timeout=wait_budget)
+        if not done_evt.is_set() and worker.is_alive():
+            if explicit_timeout:
+                return (None, TimeoutError(f"repo tick exceeded {timeout_sec:.3f}s"), True)
+            elapsed_ms = round(max(0.0, time.monotonic() - now_mono) * 1000.0, 2)
+            return (
+                {
+                    "status": "running_async",
+                    "in_flight": True,
+                    "async_background": True,
+                    "started_async": True,
+                    "elapsed_ms": elapsed_ms,
+                },
+                None,
+                False,
+            )
+        with self._repo_in_flight_lock:
+            if self._repo_in_flight.get(key) is worker:
+                self._repo_in_flight.pop(key, None)
+            if self._repo_in_flight_state.get(key) is state:
+                self._repo_in_flight_state.pop(key, None)
         if outcome["exc"] is not None:
             return (None, outcome["exc"], False)
         return (outcome["res"], None, False)
@@ -1610,6 +1704,7 @@ class MultiRepoAutopilotHub:
             timed_out = False
 
             raw_timeout = entry.get("tick_timeout")
+            explicit_timeout = raw_timeout is not None or self._explicit_repo_tick_timeout
             effective_timeout: float | None = (
                 max(0.01, float(raw_timeout))
                 if raw_timeout is not None
@@ -1622,6 +1717,7 @@ class MultiRepoAutopilotHub:
                 repo_dir,
                 entry,
                 effective_timeout,
+                explicit_timeout=explicit_timeout,
             )
             if tick_exc is not None:
                 status = "degraded"
@@ -1640,7 +1736,12 @@ class MultiRepoAutopilotHub:
                     errors = errors[-MAX_REPO_ERROR_HISTORY:]
                 else:
                     raw_status = str(res.get("status") or "running") if isinstance(res, dict) else "running"
-                    status = "degraded" if raw_status in {"degraded", "error", "failed"} else "running"
+                    if raw_status in {"degraded", "error", "failed"}:
+                        status = "degraded"
+                    elif raw_status in {"healthy", "running_async"}:
+                        status = raw_status
+                    else:
+                        status = "running"
 
             retry_after_s = 0.0
             rl_429 = 0
@@ -1663,7 +1764,7 @@ class MultiRepoAutopilotHub:
                 ram_bp = bool(res.get("ram_backpressure") or res.get("should_backpressure"))
 
             with state_lock:
-                if status == "running":
+                if status != "degraded":
                     self._repo_fault_streaks.pop(key, None)
                     fault_streak = 0
                     next_delay = interval

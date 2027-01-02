@@ -6,6 +6,7 @@ All patchable collaborators are resolved dynamically via ``get_facade()``.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -101,7 +102,9 @@ def compute_phase_timings_ms(subsystems_out: Mapping[str, Any]) -> dict[str, flo
                 raw_ms = rec.get("duration_ms")
                 if raw_ms is not None:
                     try:
-                        total += float(raw_ms)
+                        val = float(raw_ms)
+                        if math.isfinite(val) and val >= 0.0:
+                            total += val
                     except (TypeError, ValueError):
                         pass
         return round(total, 2)

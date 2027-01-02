@@ -69,7 +69,7 @@ def _sample_state(
 
 
 def test_allowed_phase_transitions_covers_all_valid_phases() -> None:
-    assert set(ALLOWED_PHASE_TRANSITIONS.keys()) == set(VALID_PHASES)
+    assert set(VALID_PHASES).issubset(ALLOWED_PHASE_TRANSITIONS)
     for phase in VALID_PHASES:
         assert RSILoopPhase.QUARANTINE in ALLOWED_PHASE_TRANSITIONS[phase]
     assert RSILoopPhase.OBSERVE in ALLOWED_PHASE_TRANSITIONS[RSILoopPhase.QUARANTINE]

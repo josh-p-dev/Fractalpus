@@ -17,6 +17,8 @@ SUPPORTED_HARNESSES: tuple[str, ...] = (
     "antigravity",
     "codex",
     "claude-code",
+    "cursor",
+    "windsurf",
     "gemini-cli",
 )
 
@@ -159,6 +161,44 @@ class ClaudeCodeAdapter(HarnessAdapter):
         return [exe, "-p", task_prompt, "--output-format", "text"]
 
 
+class CursorAdapter(HarnessAdapter):
+    name = "cursor"
+    binary_candidates = ("cursor", "cursor-agent")
+    env_hint_keys = ("CURSOR_API_KEY",)
+
+    def build_command(
+        self,
+        task_prompt: str,
+        *,
+        slot: str | None = None,
+        epic: str | int | None = None,
+        issue: str | int | None = None,
+        output_dir: Path | None = None,
+        executable_path: str | None = None,
+    ) -> list[str]:
+        exe = executable_path or self.binary_candidates[0]
+        return [exe, "--print", task_prompt]
+
+
+class WindsurfAdapter(HarnessAdapter):
+    name = "windsurf"
+    binary_candidates = ("windsurf",)
+    env_hint_keys = ("WINDSURF_API_KEY",)
+
+    def build_command(
+        self,
+        task_prompt: str,
+        *,
+        slot: str | None = None,
+        epic: str | int | None = None,
+        issue: str | int | None = None,
+        output_dir: Path | None = None,
+        executable_path: str | None = None,
+    ) -> list[str]:
+        exe = executable_path or self.binary_candidates[0]
+        return [exe, "--print", task_prompt]
+
+
 class GeminiCliAdapter(HarnessAdapter):
     name = "gemini-cli"
     binary_candidates = ("gemini", "gemini-cli")
@@ -182,6 +222,8 @@ _ADAPTERS: dict[str, HarnessAdapter] = {
     "antigravity": AntigravityAdapter(),
     "codex": CodexAdapter(),
     "claude-code": ClaudeCodeAdapter(),
+    "cursor": CursorAdapter(),
+    "windsurf": WindsurfAdapter(),
     "gemini-cli": GeminiCliAdapter(),
 }
 
@@ -346,9 +388,11 @@ __all__ = [
     "AntigravityAdapter",
     "ClaudeCodeAdapter",
     "CodexAdapter",
+    "CursorAdapter",
     "GeminiCliAdapter",
     "HarnessAdapter",
     "HarnessDetection",
+    "WindsurfAdapter",
     "bridge_dispatch",
     "detect_harnesses",
     "get_adapter",

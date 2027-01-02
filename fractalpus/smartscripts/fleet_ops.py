@@ -325,6 +325,7 @@ def _fleet_merge_cleanup_and_retire(
 def _fleet_ci_inspect_and_classify(
     *,
     repo_root: str,
+    pr_number: int = 0,
     run_id: str = "",
     log_path: str = "",
     dry_run: bool = False,
@@ -332,6 +333,7 @@ def _fleet_ci_inspect_and_classify(
 ) -> dict[str, Any]:
     return _cell_fleet_ci_inspect_and_classify(
         repo_root=repo_root,
+        pr_number=pr_number,
         run_id=run_id,
         log_path=log_path,
         dry_run=dry_run,
@@ -344,15 +346,21 @@ def _fleet_ci_inspect_and_classify(
 def _fleet_ci_unblock_action(
     *,
     repo_root: str,
+    pr_number: int = 0,
     run_id: str = "",
     classification: str = "deterministic",
+    root_cause_summary: str = "",
+    tier: str = "S0",
     dry_run: bool = False,
     **extra: Any,
 ) -> dict[str, Any]:
     return _cell_fleet_ci_unblock_action(
         repo_root=repo_root,
+        pr_number=pr_number,
         run_id=run_id,
         classification=classification,
+        root_cause_summary=root_cause_summary,
+        tier=tier,
         dry_run=dry_run,
         run_cmd_fn=_run_cmd,
         validate_repo_root_fn=_validate_repo_root,
@@ -449,6 +457,7 @@ def _fleet_pre_pr_checks(
     skip_pytest: bool = False,
     pytest_targets: list[Any] | None = None,
     base_ref: str = "origin/main",
+    changed_only: bool = True,
     dry_run: bool = False,
     **extra: Any,
 ) -> dict[str, Any]:
@@ -457,6 +466,7 @@ def _fleet_pre_pr_checks(
         skip_pytest=skip_pytest,
         pytest_targets=pytest_targets,
         base_ref=base_ref,
+        changed_only=changed_only,
         dry_run=dry_run,
         run_cmd_fn=_run_cmd,
         validate_repo_root_fn=_validate_repo_root,

@@ -799,19 +799,53 @@ def _cmd_run(args: argparse.Namespace) -> int:
         ]
         if missing_input_key:
             summary_parts.append(f"missing_input={missing_input_key}")
+        summary_lines = [" ".join(summary_parts)]
+        step_list = payload.get("step_outputs") if isinstance(payload.get("step_outputs"), list) else []
+        for s_entry in step_list:
+            if not isinstance(s_entry, dict):
+                continue
+            s_out = s_entry.get("outputs") if isinstance(s_entry.get("outputs"), dict) else {}
+            s_err = str(s_entry.get("stderr") or s_out.get("error") or s_out.get("stderr") or "").strip()
+            s_stdout = str(s_entry.get("stdout") or s_out.get("stdout") or "").strip()
+            if s_err and (failed_step_index is None or s_entry.get("step_index") == failed_step_index):
+                summary_lines.append(f"  step={s_entry.get('step_index')} error={s_err[:800]}")
+            if s_stdout and (failed_step_index is None or s_entry.get("step_index") == failed_step_index):
+                summary_lines.append(f"  step={s_entry.get('step_index')} stdout={s_stdout[:800]}")
+        top_err = str((payload.get("error_details") or {}).get("error") or "").strip() if isinstance(payload.get("error_details"), dict) else ""
+        if top_err and all(top_err[:60] not in ln for ln in summary_lines):
+            summary_lines.append(f"  error={top_err[:800]}")
         _emit_output(
             deopt_payload,
             as_json=args.json,
-            summary=" ".join(summary_parts),
+            summary="\n".join(summary_lines),
             verb="run",
             ok=False,
         )
         return 1
-    summary = (
+    tier_label = str(payload.get("tier") or "S0")
+    header_line = (
         f"run skill_id={receipt.skill_id} version={receipt.version} "
-        f"success={receipt.success} healed={receipt.healed} "
+        f"success={receipt.success} healed={receipt.healed} tier={tier_label} "
         f"latency_ms={receipt.latency_ms:.1f} tokens_used={receipt.tokens_used}"
     )
+    summary_lines = [header_line]
+    if not receipt.success:
+        err_bits: list[str] = []
+        if payload.get("fallback_reason"):
+            err_bits.append(f"reason={payload['fallback_reason']}")
+        err_details = payload.get("error_details")
+        if isinstance(err_details, dict) and err_details.get("error"):
+            err_bits.append(f"error={err_details['error']}")
+        if payload.get("failed_step_index") is not None:
+            err_bits.append(f"failed_step={payload['failed_step_index']}")
+        if err_bits:
+            summary_lines.append("  " + " ".join(err_bits))
+    elif isinstance(payload.get("outputs"), dict) and payload["outputs"]:
+        out_map = payload["outputs"]
+        for key in ("root_cause_summary", "action_taken", "classification", "spec_quality_summary", "note", "merged_sha"):
+            if out_map.get(key):
+                summary_lines.append(f"  {key}: {out_map[key]}")
+    summary = "\n".join(summary_lines)
     _emit_output(payload, as_json=args.json, summary=summary, verb="run", ok=receipt.success)
     return 0 if receipt.success else 1
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -280,7 +281,15 @@ def _evaluate_loop1_smartscript_adoption(ops_dir: Path) -> dict[str, Any]:
     data, err = _read_json_dict(cockpit_path)
     status_val = ""
     tier_mix = {"S0": 0, "S1": 0, "S2": 0}
+    gear_mix_non_plumbing = {"S0": 0, "S1": 0, "S2": 0}
     tier_total = 0
+    plumbing_runs = 0
+    real_workflow_runs = 0
+    newly_crystallized_count = 0
+    api_keys_configured = bool(
+        os.environ.get("JEV_API_KEY", "").strip()
+        or os.environ.get("OPENROUTER_API_KEY", "").strip()
+    )
 
     if err or data is None:
         violations.append(f"smartscript_adoption:cockpit_{err or 'missing'}")
@@ -300,6 +309,39 @@ def _evaluate_loop1_smartscript_adoption(ops_dir: Path) -> dict[str, Any]:
         if tier_total <= 0:
             violations.append("smartscript_adoption:tier_mix_empty(S0+S1+S2==0)")
 
+        raw_plumbing = data.get("plumbing_runs")
+        if isinstance(raw_plumbing, (int, float)) and not isinstance(raw_plumbing, bool):
+            plumbing_runs = int(raw_plumbing)
+
+        raw_np_mix = data.get("gear_mix_non_plumbing")
+        if isinstance(raw_np_mix, dict):
+            for tier in ("S0", "S1", "S2"):
+                raw_n = raw_np_mix.get(tier, 0)
+                if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool):
+                    gear_mix_non_plumbing[tier] = int(raw_n)
+        else:
+            gear_mix_non_plumbing = dict(tier_mix)
+
+        raw_real = data.get("real_workflow_runs")
+        if isinstance(raw_real, (int, float)) and not isinstance(raw_real, bool):
+            real_workflow_runs = int(raw_real)
+        else:
+            real_workflow_runs = sum(gear_mix_non_plumbing.values())
+
+        raw_cryst = data.get("newly_crystallized_count")
+        if isinstance(raw_cryst, (int, float)) and not isinstance(raw_cryst, bool):
+            newly_crystallized_count = int(raw_cryst)
+
+        if real_workflow_runs <= 0:
+            violations.append(
+                "smartscript_adoption:zero_real_workflow_runs(real_workflow_runs==0)"
+            )
+        non_plumbing_s1_s2 = gear_mix_non_plumbing["S1"] + gear_mix_non_plumbing["S2"]
+        if api_keys_configured and non_plumbing_s1_s2 == 0:
+            violations.append(
+                "smartscript_adoption:zero_s1_s2_with_api_keys(S1+S2==0)"
+            )
+
     cycles, comp_count = _inspect_composition_cycles(comp_dir)
     for cyc in cycles:
         violations.append(f"smartscript_adoption:{cyc}")
@@ -311,6 +353,11 @@ def _evaluate_loop1_smartscript_adoption(ops_dir: Path) -> dict[str, Any]:
         "cockpit_status": status_val or None,
         "tier_mix": tier_mix,
         "tier_mix_total": tier_total,
+        "plumbing_runs": plumbing_runs,
+        "real_workflow_runs": real_workflow_runs,
+        "gear_mix_non_plumbing": gear_mix_non_plumbing,
+        "newly_crystallized_count": newly_crystallized_count,
+        "api_keys_configured": api_keys_configured,
         "compositions_inspected": comp_count,
         "composition_cycles": cycles,
         "violations": violations,
@@ -581,9 +628,11 @@ def format_scorecard(report: dict[str, Any]) -> str:
     l2 = loops.get("specialization_outcomes", {})
     l3 = loops.get("capability_ledger", {})
     l4 = loops.get("native_routing_cutover", {})
+    np_mix = l1.get("gear_mix_non_plumbing") or {"S0": 0, "S1": 0, "S2": 0}
+    mix_str = f"{np_mix.get('S0', 0)}/{np_mix.get('S1', 0)}/{np_mix.get('S2', 0)}"
     lines = [
         f"COMPOUNDING_VITALITY :: {report.get('overall_status', 'UNKNOWN')} ({report.get('repo_root', '')})",
-        f"  [1] SmartScript Adoption   : {l1.get('status')} (status={l1.get('cockpit_status')}, tier_total={l1.get('tier_mix_total')}, cycles={len(l1.get('composition_cycles', []))})",
+        f"  [1] SmartScript Adoption   : {l1.get('status')} (status={l1.get('cockpit_status')}, tier_total={l1.get('tier_mix_total')}, plumbing={l1.get('plumbing_runs', 0)}, real_workflows={l1.get('real_workflow_runs', 0)}, non_plumbing_mix={mix_str}, crystallized={l1.get('newly_crystallized_count', 0)}, cycles={len(l1.get('composition_cycles', []))})",
         f"  [2] Specialization/Evolve  : {l2.get('status')} (roles={l2.get('roles_outcomes_count')}, spec={l2.get('spec_outcomes_count')}, wrong_stack={len(l2.get('wrong_stack_squads', []))}, bad_globs={len(l2.get('polluted_globs', []))})",
         f"  [3] Capability Ledger      : {l3.get('status')} (ss_hits={l3.get('ss_hits')}, spec_hits={l3.get('spec_hits')})",
         f"  [4] Native Routing Cutover : {l4.get('status')} (native={l4.get('native_hits')}, fallback={l4.get('python_fallback_hits')}, rate={l4.get('native_hit_rate')})",

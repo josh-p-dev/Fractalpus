@@ -7,6 +7,63 @@ from typing import Any
 
 PRIORITY_ORDER = {"p0": 0, "p1": 1, "p2": 2}
 
+_EXTRA_BRIDGE_ALIASES: dict[str, str] = {
+    "gemini": "gemini",
+    "gemini-cli": "gemini",
+    "windsurf": "windsurf",
+}
+
+_DEFAULT_BRIDGE_TARGETS: tuple[str, ...] = (
+    "codex",
+    "claude",
+    "gemini",
+    "cursor",
+    "windsurf",
+    "generic",
+)
+
+
+def _resolve_bridge_target(root: Path, harness: str, facade: Any) -> tuple[Path, str]:
+    if harness == "gemini":
+        return root / "GEMINI.md", "# GEMINI.md (Fractalpus Bridge)"
+    if harness == "windsurf":
+        return root / ".windsurfrules", "# Windsurf Rules (Fractalpus Bridge)"
+    return facade._bridge_target(root, harness)
+
+
+def _resolve_requested_targets(
+    root: Path,
+    harnesses: list[str] | None,
+    facade: Any,
+) -> list[str]:
+    if harnesses is None:
+        base = list(facade._resolve_requested_harnesses(root, None))
+        if set(base) == {"codex", "claude", "cursor", "generic"}:
+            return list(_DEFAULT_BRIDGE_TARGETS)
+        probe = facade.probe_environment(root)
+        detected = probe.get("detected_harnesses") or []
+        for name in detected:
+            mapped = _EXTRA_BRIDGE_ALIASES.get(str(name).strip().lower())
+            if mapped and mapped not in base:
+                if "generic" in base:
+                    base.insert(base.index("generic"), mapped)
+                else:
+                    base.append(mapped)
+        return base
+
+    resolved: list[str] = []
+    for raw in harnesses:
+        key = str(raw).strip().lower()
+        extra = _EXTRA_BRIDGE_ALIASES.get(key)
+        if extra:
+            if extra not in resolved:
+                resolved.append(extra)
+            continue
+        for item in facade._resolve_requested_harnesses(root, [raw]):
+            if item not in resolved:
+                resolved.append(item)
+    return resolved or ["generic"]
+
 
 def analyze_primitive_gaps(
     repo_root: Path,
@@ -208,7 +265,9 @@ def analyze_primitive_gaps(
         for p in (
             root / ".codex" / "instructions.md",
             root / "CLAUDE.md",
+            root / "GEMINI.md",
             root / ".cursor" / "rules" / "fractalpus.mdc",
+            root / ".windsurfrules",
         )
         if p.is_file() and bridge_start in read_text(p)
     ]
@@ -226,7 +285,7 @@ def analyze_primitive_gaps(
             "p1",
             "cross_harness_bridges",
             "missing",
-            "No managed cross-harness bridges found for Codex, Claude Code, or Cursor.",
+            "No managed cross-harness bridges found for Codex, Claude Code, Gemini CLI, Cursor, or Windsurf.",
             "no FRACTALPUS:BRIDGE markers in repo",
             "fractalpus discover --export-bridges",
         )
@@ -267,7 +326,7 @@ def export_harness_bridges(
 ) -> dict[str, Any]:
     """Generate, preview, or drift-check managed cross-harness bridges."""
     root = Path(repo_root).expanduser().resolve()
-    targets = facade._resolve_requested_harnesses(root, harnesses)
+    targets = _resolve_requested_targets(root, harnesses, facade)
     read_text = facade._read_text_with_bom_detection
 
     actions: list[dict[str, Any]] = []
@@ -290,16 +349,18 @@ def export_harness_bridges(
                 actions.append({"harness": "generic", "path": rel, "status": "missing"})
             continue
 
-        target_path, header = facade._bridge_target(root, h)
+        target_path, header = _resolve_bridge_target(root, h, facade)
         rel = target_path.relative_to(root).as_posix()
         existed = target_path.is_file()
         existing_text = read_text(target_path) if existed else ""
         desired_text = facade._merge_managed_block(existing_text, header=header)
+        existing_norm = existing_text.replace("\r\n", "\n")
+        desired_norm = desired_text.replace("\r\n", "\n")
 
         if not existed:
             missing.append(rel)
             status = "create"
-        elif existing_text != desired_text:
+        elif existing_norm != desired_norm:
             drifted.append(rel)
             status = "update"
         else:
@@ -307,7 +368,7 @@ def export_harness_bridges(
             status = "up_to_date"
 
         if status != "up_to_date" and not dry_run and not check:
-            facade._atomic_write_text(target_path, desired_text)
+            facade._atomic_write_text(target_path, desired_norm)
             actions.append({"harness": h, "path": rel, "status": f"written:{status}"})
         else:
             actions.append({"harness": h, "path": rel, "status": status})

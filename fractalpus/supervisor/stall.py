@@ -9,9 +9,11 @@ import collections
 import json
 import os
 import pathlib
+import subprocess
 import threading
 import time
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.supervisor.common import (
     DEFAULT_LOOP_THRESHOLD,
     DEFAULT_RING_BUFFER_SIZE,
@@ -50,6 +52,15 @@ from fractalpus.supervisor.native_daemon_watchdog import (
 )
 from fractalpus.supervisor.stall_forensics_engine import (
     build_stall_forensics_snapshot,
+)
+
+EVENT_STALL_RESCUE = "STALL_RESCUE"
+_DONE_SENTINEL_FILENAME = "DONE.json"
+_PARENT_CID_KEYS = (
+    "parent_cid",
+    "parent_conversation_id",
+    "parentConversationId",
+    "parentCid",
 )
 
 class SignatureRingBuffer:
@@ -1250,3 +1261,308 @@ def evaluate_and_rescue_stalled_daemon(
     if forensics_snapshot is not None:
         result["forensics"] = forensics_snapshot
     return result
+
+
+def _extract_parent_cid(entry: dict[str, Any] | None) -> str:
+    """Return the first non-empty parent conversation ID recorded on a shift card."""
+    if not isinstance(entry, dict):
+        return ""
+    for key in _PARENT_CID_KEYS:
+        val = str(entry.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _resolve_card_worktree_path(entry: dict[str, Any] | None) -> pathlib.Path | None:
+    """Return a card's configured worktree path when present."""
+    if not isinstance(entry, dict):
+        return None
+    for key in ("worktree_path", "worktree", "cwd", "repo_root"):
+        raw = str(entry.get(key) or "").strip()
+        if raw:
+            return pathlib.Path(raw)
+    return None
+
+
+def _has_done_sentinel(
+    entry: dict[str, Any] | None,
+    *,
+    worktree_path: str | Path | None = None,
+) -> bool:
+    """Return True if a shift card or worktree already has a DONE.json sentinel."""
+    candidates: list[pathlib.Path] = []
+    if isinstance(entry, dict):
+        raw_ds = str(entry.get("done_sentinel") or "").strip()
+        if raw_ds:
+            candidates.append(pathlib.Path(raw_ds))
+        raw_out = str(entry.get("output_dir") or "").strip()
+        if raw_out:
+            candidates.append(pathlib.Path(raw_out) / _DONE_SENTINEL_FILENAME)
+    if worktree_path is not None:
+        candidates.append(pathlib.Path(worktree_path) / _DONE_SENTINEL_FILENAME)
+    card_wt = _resolve_card_worktree_path(entry)
+    if card_wt is not None:
+        candidates.append(card_wt / _DONE_SENTINEL_FILENAME)
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _inspect_worktree_progress(
+    worktree_path: str | Path | None,
+    *,
+    base_ref: str = "origin/main",
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Inspect a git worktree for uncommitted changes or commits ahead of ``base_ref``."""
+    empty: dict[str, Any] = {
+        "checked": False,
+        "worktree_path": str(worktree_path) if worktree_path is not None else "",
+        "base_ref": base_ref,
+        "is_dirty": False,
+        "dirty_files_count": 0,
+        "commits_ahead": 0,
+    }
+    if worktree_path is None:
+        return empty
+    wt = pathlib.Path(worktree_path)
+    if not wt.is_dir():
+        return empty
+    if not (wt / ".git").exists():
+        return empty
+
+    dirty_files_count = 0
+    commits_ahead = 0
+    effective_base = base_ref
+    kwargs = windows_silent_subprocess_kwargs()
+    try:
+        st_proc = subprocess.run(
+            ["git", "-C", str(wt), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **kwargs,
+        )
+        if st_proc.returncode == 0:
+            dirty_lines = [ln for ln in st_proc.stdout.splitlines() if ln.strip()]
+            dirty_files_count = len(dirty_lines)
+        else:
+            return empty
+    except (OSError, subprocess.SubprocessError):
+        return empty
+
+    for cand_base in (base_ref, "main", "HEAD~0"):
+        try:
+            rev_proc = subprocess.run(
+                ["git", "-C", str(wt), "rev-list", "--count", f"{cand_base}..HEAD"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                check=False,
+                **kwargs,
+            )
+            if rev_proc.returncode == 0:
+                raw_cnt = rev_proc.stdout.strip()
+                if raw_cnt.isdigit():
+                    commits_ahead = int(raw_cnt)
+                    effective_base = cand_base
+                break
+        except (OSError, subprocess.SubprocessError):
+            break
+
+    return {
+        "checked": True,
+        "worktree_path": str(wt),
+        "base_ref": effective_base,
+        "is_dirty": dirty_files_count > 0,
+        "dirty_files_count": dirty_files_count,
+        "commits_ahead": commits_ahead,
+    }
+
+
+def _latest_transcript_mtime(
+    cid: str,
+    *,
+    entry: dict[str, Any] | None = None,
+    brain_roots: list[pathlib.Path] | None = None,
+) -> float | None:
+    """Return the newest transcript/sidecar mtime (epoch seconds) for ``cid``, if any."""
+    candidates: list[pathlib.Path] = list(
+        find_child_transcript_paths(cid, entry=entry, brain_roots=brain_roots)
+    )
+    if cid:
+        safe_cid = _safe_cid(cid)
+        roots = list(brain_roots) if brain_roots is not None else _default_brain_roots()
+        for root in roots:
+            candidates.append(
+                root / safe_cid / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+    latest: float | None = None
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            mtime = float(path.stat().st_mtime)
+        except OSError:
+            continue
+        if latest is None or mtime > latest:
+            latest = mtime
+    return latest
+
+
+def evaluate_dropped_wakeup_stall(
+    slot: str,
+    cid: str,
+    *,
+    entry: dict[str, Any] | None = None,
+    worktree_path: str | Path | None = None,
+    base_ref: str = "origin/main",
+    brain_roots: list[pathlib.Path] | None = None,
+    now_ts: float | None = None,
+    stall_seconds: float = DEFAULT_STALL_SECONDS,
+    last_heartbeat_ts: float | None = None,
+    done_present: bool | None = None,
+    worktree_state: dict[str, Any] | None = None,
+    transcript_mtime: float | None = None,
+    nonblocking: bool = False,
+) -> dict[str, Any] | None:
+    """Detect dropped-wakeup stalls and emit a structured ``STALL_RESCUE`` event.
+
+    Triggers when ALL hold:
+      1. The shift card is active (not retired/completed/archived).
+      2. ``DONE.json`` sentinel is missing.
+      3. At least one stall indicator is present:
+         - Transcript mtime is idle >= ``stall_seconds``; OR
+         - Worktree is dirty OR has commits ahead of base AND transcript/heartbeat
+           is not freshly active (idle >= ``stall_seconds`` or unavailable).
+    """
+    if isinstance(entry, dict) and is_retired_entry(entry):
+        return None
+
+    has_done = (
+        bool(done_present)
+        if done_present is not None
+        else _has_done_sentinel(entry, worktree_path=worktree_path)
+    )
+    if has_done:
+        return None
+
+    if not _is_finite_num(stall_seconds) or float(stall_seconds) < 0:
+        return None
+    threshold = max(0.0, float(stall_seconds))
+    now = time.time() if now_ts is None else float(now_ts)
+    if not _is_finite_num(now) or now < 0:
+        return None
+
+    wt_path = worktree_path if worktree_path is not None else _resolve_card_worktree_path(entry)
+    wt_info = (
+        dict(worktree_state)
+        if isinstance(worktree_state, dict)
+        else _inspect_worktree_progress(wt_path, base_ref=base_ref)
+    )
+    is_dirty = bool(wt_info.get("is_dirty"))
+    dirty_files_count = int(wt_info.get("dirty_files_count") or 0)
+    commits_ahead = int(wt_info.get("commits_ahead") or 0)
+
+    eff_tx_mtime = (
+        float(transcript_mtime)
+        if _is_finite_num(transcript_mtime) and float(transcript_mtime) >= 0
+        else _latest_transcript_mtime(cid, entry=entry, brain_roots=brain_roots)
+    )
+    transcript_age_s: float | None = (
+        max(0.0, now - eff_tx_mtime) if eff_tx_mtime is not None else None
+    )
+    heartbeat_age_s: float | None = (
+        max(0.0, now - float(last_heartbeat_ts))
+        if _is_finite_num(last_heartbeat_ts) and float(last_heartbeat_ts) >= 0
+        else None
+    )
+
+    signals: list[str] = []
+    if is_dirty:
+        signals.append("dirty_worktree")
+    if commits_ahead > 0:
+        signals.append("commits_ahead")
+    idle_tx = transcript_age_s is not None and transcript_age_s >= threshold
+    if idle_tx:
+        signals.append("idle_transcript")
+
+    effective_idle_s = transcript_age_s if transcript_age_s is not None else heartbeat_age_s
+    worktree_stalled = (is_dirty or commits_ahead > 0) and (
+        effective_idle_s is None or effective_idle_s >= threshold
+    )
+
+    if not (idle_tx or worktree_stalled):
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_dropped_wakeup_stall",
+            consumer_id="supervisor.stall_rescue_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_dropped_wakeup_stall",
+            effective=False,
+            before={"slot": slot, "cid": cid, "signals": signals, "stall_seconds": threshold},
+            after={"event": None, "stalled": False},
+            nonblocking=nonblocking,
+        )
+        return None
+
+    parent_cid = _extract_parent_cid(entry)
+    detail_parts = [f"signals={','.join(signals)}"]
+    if transcript_age_s is not None:
+        detail_parts.append(f"transcript_age_s={transcript_age_s:.1f}s")
+    if heartbeat_age_s is not None:
+        detail_parts.append(f"heartbeat_age_s={heartbeat_age_s:.1f}s")
+    if is_dirty:
+        detail_parts.append(f"dirty_files={dirty_files_count}")
+    if commits_ahead > 0:
+        detail_parts.append(f"commits_ahead={commits_ahead}")
+
+    evt: dict[str, Any] = {
+        "schema_version": 1,
+        "event": EVENT_STALL_RESCUE,
+        "event_id": f"{EVENT_STALL_RESCUE}:{slot}:{cid}",
+        "timestamp_utc": _utc_now_iso(),
+        "slot": str(slot),
+        "conversation_id": str(cid),
+        "detail": (
+            f"Dropped-wakeup stall detected (missing DONE.json, "
+            f"{', '.join(detail_parts)}, threshold={threshold:.1f}s)"
+        ),
+        "data": {
+            "slot": slot,
+            "conversation_id": cid,
+            "parent_cid": parent_cid,
+            "signals": signals,
+            "is_dirty": is_dirty,
+            "dirty_files_count": dirty_files_count,
+            "commits_ahead": commits_ahead,
+            "base_ref": str(wt_info.get("base_ref") or base_ref),
+            "worktree_path": str(wt_info.get("worktree_path") or (str(wt_path) if wt_path else "")),
+            "transcript_age_s": round(transcript_age_s, 3) if transcript_age_s is not None else None,
+            "heartbeat_age_s": round(heartbeat_age_s, 3) if heartbeat_age_s is not None else None,
+            "stall_seconds": threshold,
+            "done_present": False,
+        },
+    }
+    _emit_supervisor_decision_effect(
+        module_name="stall",
+        action="evaluate_dropped_wakeup_stall",
+        consumer_id="supervisor.stall_rescue_consumer",
+        activation_mechanism="fractalpus.supervisor.stall:evaluate_dropped_wakeup_stall",
+        effective=True,
+        before={"slot": slot, "cid": cid, "signals": signals, "stall_seconds": threshold},
+        after={"event": EVENT_STALL_RESCUE, "stalled": True, "parent_cid": parent_cid},
+        receipt_id=str(evt.get("event_id") or f"{EVENT_STALL_RESCUE}:{slot}:{cid}"),
+        nonblocking=nonblocking,
+    )
+    return evt

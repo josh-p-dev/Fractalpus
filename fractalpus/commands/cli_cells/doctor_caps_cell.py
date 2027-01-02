@@ -181,6 +181,27 @@ def _resolve_installed_wheel_version() -> str:
         return ""
 
 
+def _validate_repo_health_files(repo_dir: Path) -> list[str]:
+    """Strictly validate existing config, lock, and hook JSON files in ``repo_dir``."""
+    errors: list[str] = []
+    targets = (
+        repo_dir / ".ops" / "fractalpus.json",
+        repo_dir / ".ops" / "fractalpus.lock.json",
+        repo_dir / "hooks.json",
+    )
+    for target in targets:
+        if not target.is_file():
+            continue
+        try:
+            data = json.loads(target.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            errors.append(f"{target.name}: invalid JSON ({exc})")
+            continue
+        if not isinstance(data, dict):
+            errors.append(f"{target.name}: expected JSON object")
+    return errors
+
+
 def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
     """Collect installed/repo versions, stale-checkout status, subsystems, and Windows env."""
     load_script = _cli_attr("_load_script_module", _load_script_module)
@@ -564,6 +585,11 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         }
     exit_code = 1 if (caps_timed_out or payload.get("stale_checkout_detected")) else 0
 
+    config_errors = _validate_repo_health_files(repo_dir)
+    if config_errors:
+        payload["config_errors"] = config_errors
+        exit_code = 1
+
     lp_ok = True
     if verify_live:
         if "lp" in results:
@@ -586,9 +612,11 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         payload["live_probes"] = lp
         summary = (lp.get("summary") if isinstance(lp, dict) else None) or {}
         probes = (lp.get("probes") if isinstance(lp, dict) else None) or []
+        mandatory_failures = (lp.get("mandatory_failures") if isinstance(lp, dict) else None) or []
         has_probe_failure = (
             int(summary.get("FAILED", 0) or 0) > 0
             or int(summary.get("TIMED_OUT", 0) or 0) > 0
+            or bool(mandatory_failures)
             or any(isinstance(p, dict) and p.get("status") in ("FAILED", "TIMED_OUT") for p in probes)
         )
         lp_ok = bool(lp.get("ok")) if isinstance(lp, dict) and "ok" in lp else (not has_probe_failure)

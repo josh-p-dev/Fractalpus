@@ -54,6 +54,17 @@ DEFAULT_MAX_BYTES_PER_TICK = 2 * 1024 * 1024  # 2 MiB
 CURSOR_SCHEMA_VERSION = 1
 
 DEFAULT_CURSOR_RELPATH = Path(".ops") / "smartscripts" / "crystallizer_cursor.json"
+DEFAULT_REFLEX_DRAFTS_RELPATH = Path(".ops") / "smartscripts" / "reflex_drafts"
+_REFLEX_DRAFT_MAX_BYTES = 256 * 1024  # 256 KiB
+_REFLEX_DRAFT_SKIP_FILENAMES: frozenset[str] = frozenset(
+    {
+        "health.json",
+        "active.json",
+        "crystallizer_cursor.json",
+        "capability_index.json",
+        "pending_pre_invocation_notices.json",
+    }
+)
 PENDING_NOTICES_RELPATH = Path(".ops") / "smartscripts" / "pending_pre_invocation_notices.json"
 PENDING_NOTICES_LOCK_NAME = ".pending_pre_invocation_notices.lock"
 PENDING_NOTICES_SCHEMA_VERSION = 1
@@ -967,6 +978,203 @@ def _verify_manifest_static_receipt(
     }
 
 
+def _normalize_draft_step_for_shadow(raw: Any, index: int) -> Any:
+    """Normalize a reflex draft step dict for the shadow-replay verification gate."""
+    if not isinstance(raw, Mapping):
+        return raw
+    data = dict(raw)
+    data.setdefault("step_index", index)
+    if str(data.get("step_kind") or "").strip().lower() == "shell_command":
+        data["step_kind"] = "shell"
+    return data
+
+
+def _ingest_reflex_drafts(
+    repo_root: Path,
+    *,
+    store_dir: Path,
+    staged_dir: Path,
+    shadow_receipts_dir: Path,
+    auto_activate: bool,
+    dry_run: bool,
+    deadline: float,
+    shadow_replay_fn: Any,
+    expected_shadow_digest: str | None,
+) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Scan, filter, shadow-verify, and graduate genuine multi-step ``reflex_drafts/``."""
+    drafts_dir = repo_root / DEFAULT_REFLEX_DRAFTS_RELPATH
+    if not drafts_dir.is_dir():
+        return (0, [], [], [], [], [])
+
+    from fractalpus.consolidation.reflex_cells.trace_compiler import (
+        check_reflex_draft_candidate,
+    )
+
+    scanned = 0
+    rejected: list[dict[str, Any]] = []
+    graduated: list[dict[str, Any]] = []
+    shadow_receipts: list[dict[str, Any]] = []
+    shadow_gate_rejected: list[dict[str, Any]] = []
+    crystallized_names: list[str] = []
+
+    target_store = store_dir if auto_activate else staged_dir
+
+    for draft_path in sorted(drafts_dir.glob("*.json")):
+        if time.monotonic() >= deadline:
+            break
+        name_low = draft_path.name.lower()
+        if name_low in _REFLEX_DRAFT_SKIP_FILENAMES or name_low.endswith(".shadow_receipt.json"):
+            continue
+        try:
+            st = draft_path.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0 or st.st_size > _REFLEX_DRAFT_MAX_BYTES:
+            rejected.append(
+                {
+                    "skill_id": draft_path.stem,
+                    "draft_path": str(draft_path),
+                    "reason": "draft_size_out_of_bounds",
+                }
+            )
+            continue
+
+        scanned += 1
+        try:
+            raw_draft = json.loads(draft_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            rejected.append(
+                {
+                    "skill_id": draft_path.stem,
+                    "draft_path": str(draft_path),
+                    "reason": "invalid_json",
+                }
+            )
+            continue
+        if not isinstance(raw_draft, Mapping):
+            rejected.append(
+                {
+                    "skill_id": draft_path.stem,
+                    "draft_path": str(draft_path),
+                    "reason": "invalid_draft_payload",
+                }
+            )
+            continue
+
+        skill_id = str(raw_draft.get("portal_id") or raw_draft.get("skill_id") or draft_path.stem).strip()
+        filter_reason = check_reflex_draft_candidate(raw_draft, min_steps=2, min_recurrence=2)
+        if filter_reason:
+            rejected.append(
+                {
+                    "skill_id": skill_id,
+                    "draft_path": str(draft_path),
+                    "reason": filter_reason,
+                }
+            )
+            continue
+
+        skill_dir = target_store / skill_id
+        if auto_activate and (skill_dir / "active.json").is_file():
+            continue
+
+        raw_steps = raw_draft.get("steps") or []
+        norm_steps = [_normalize_draft_step_for_shadow(s, i) for i, s in enumerate(raw_steps)]
+        decision = verify_and_persist_shadow_receipt(
+            norm_steps,
+            motif_id=skill_id,
+            receipts_dir=shadow_receipts_dir,
+            shadow_replay=shadow_replay_fn,
+            expected_shadow_digest=expected_shadow_digest,
+            dry_run=dry_run,
+            auto_activate=auto_activate,
+        )
+        if not decision.passed:
+            reason = decision.rejection_reason or "shadow_verification_failed"
+            shadow_gate_rejected.append(
+                {
+                    "skill_id": skill_id,
+                    "motif_id": skill_id,
+                    "reason": reason,
+                    "draft_path": str(draft_path),
+                }
+            )
+            rejected.append(
+                {
+                    "skill_id": skill_id,
+                    "draft_path": str(draft_path),
+                    "reason": reason,
+                }
+            )
+            continue
+
+        script_src = (
+            f'"""Auto-graduated SmartScript from reflex draft {skill_id}."""\n'
+            "from __future__ import annotations\n\n"
+            f"SKILL_ID: str = {skill_id!r}\n"
+            f"STEPS = {list(raw_steps)!r}\n"
+        )
+        script_sha = _sha256_text(script_src)
+        manifest_path = skill_dir / "manifest.json"
+        script_path = skill_dir / "script.py"
+        now_iso = _utc_iso()
+        manifest_payload: dict[str, Any] = {
+            "schema_version": "smartscript.v2",
+            "skill_id": skill_id,
+            "workflow_name": str(raw_draft.get("workflow_name") or skill_id),
+            "script_sha256": script_sha,
+            "sha256": script_sha,
+            "steps": list(raw_steps),
+            "provenance": "reflex_draft_shadow_verified",
+            "source_draft": draft_path.name,
+            "shadow_receipt_path": decision.receipt_path,
+            "shadow_receipt_digest": decision.receipt_digest,
+            "created_at_utc": now_iso,
+        }
+        if not dry_run:
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            script_path.write_text(script_src, encoding="utf-8")
+            _atomic_write_json(manifest_path, manifest_payload)
+            _atomic_write_json(
+                skill_dir / "health.json",
+                {
+                    "skill_id": skill_id,
+                    "version": 1,
+                    "state": "healthy",
+                    "shadow_parity_verified": True,
+                    "provenance": "reflex_draft_shadow_verified",
+                    "updated_at_utc": now_iso,
+                },
+            )
+            if auto_activate:
+                _atomic_write_json(
+                    skill_dir / "active.json",
+                    {
+                        "skill_id": skill_id,
+                        "active_version": 1,
+                        "versions": [1],
+                        "shadow_receipt_digest": decision.receipt_digest,
+                        "activated_at_utc": now_iso,
+                    },
+                )
+
+        shadow_receipts.append(decision.to_dict())
+        graduated.append(
+            {
+                "skill_id": skill_id,
+                "script_sha256": script_sha,
+                "sha256": script_sha,
+                "manifest_path": str(manifest_path),
+                "script_path": str(script_path),
+                "shadow_receipt_path": decision.receipt_path,
+                "shadow_receipt_digest": decision.receipt_digest,
+                "source_draft": draft_path.name,
+            }
+        )
+        crystallized_names.append(skill_id)
+
+    return (scanned, rejected, graduated, shadow_receipts, shadow_gate_rejected, crystallized_names)
+
+
 def _process_repo(
     repo_root: Path,
     config: Mapping[str, Any],
@@ -1044,6 +1252,10 @@ def _process_repo(
     shadow_receipts: list[dict[str, Any]] = []
     shadow_gate_rejected: list[dict[str, Any]] = []
     registry_roots: list[str] = []
+    newly_crystallized_names: list[str] = []
+    reflex_drafts_scanned = 0
+    reflex_drafts_rejected: list[dict[str, Any]] = []
+    reflex_drafts_graduated: list[dict[str, Any]] = []
     depot_available = _is_depot_available()
 
     # 1. Atomic Motif Graduation via mine_and_graduate()
@@ -1212,6 +1424,8 @@ def _process_repo(
                 shadow_receipts.append(decision.to_dict())
 
                 graduated_packs.append(item)
+                if skill_id not in newly_crystallized_names:
+                    newly_crystallized_names.append(skill_id)
                 if auto_activate:
                     activated_packs.append(skill_id)
                 else:
@@ -1252,6 +1466,42 @@ def _process_repo(
                 os.unlink(tmp_wal_name)
             except OSError:
                 pass
+
+    # 1b. Ingest, filter, shadow-verify, and graduate genuine multi-step reflex_drafts/
+    if not budget_hit and time.monotonic() < deadline:
+        (
+            d_scanned,
+            d_rejected,
+            d_graduated,
+            d_receipts,
+            d_gate_rejected,
+            d_names,
+        ) = _ingest_reflex_drafts(
+            repo_root,
+            store_dir=store_dir,
+            staged_dir=staged_dir,
+            shadow_receipts_dir=shadow_receipts_dir,
+            auto_activate=auto_activate,
+            dry_run=dry_run,
+            deadline=deadline,
+            shadow_replay_fn=shadow_replay_fn,
+            expected_shadow_digest=expected_shadow_digest,
+        )
+        reflex_drafts_scanned += d_scanned
+        reflex_drafts_rejected.extend(d_rejected)
+        reflex_drafts_graduated.extend(d_graduated)
+        shadow_receipts.extend(d_receipts)
+        shadow_gate_rejected.extend(d_gate_rejected)
+        for d_item in d_graduated:
+            graduated_packs.append(d_item)
+            d_sid = d_item["skill_id"]
+            if auto_activate:
+                activated_packs.append(d_sid)
+            else:
+                staged_packs.append(d_sid)
+        for d_name in d_names:
+            if d_name not in newly_crystallized_names:
+                newly_crystallized_names.append(d_name)
 
     # 2. Higher-Order Modular Chain Composition (S0 -> S1 -> S2)
     chains = _detect_repeated_chains(new_entries)
@@ -1342,6 +1592,11 @@ def _process_repo(
         "shadow_receipts": shadow_receipts,
         "shadow_gate_rejected": shadow_gate_rejected,
         "registry_roots": registry_roots,
+        "newly_crystallized_names": sorted(newly_crystallized_names),
+        "newly_crystallized_count": len(newly_crystallized_names),
+        "reflex_drafts_scanned": reflex_drafts_scanned,
+        "reflex_drafts_rejected": reflex_drafts_rejected,
+        "reflex_drafts_graduated": reflex_drafts_graduated,
     }
 
 
@@ -1378,6 +1633,10 @@ def run_smartscript_crystallizer_tick(
     shadow_receipts: list[dict[str, Any]] = []
     shadow_gate_rejected: list[dict[str, Any]] = []
     registry_roots: list[str] = []
+    newly_crystallized_names: list[str] = []
+    reflex_drafts_scanned = 0
+    reflex_drafts_rejected: list[dict[str, Any]] = []
+    reflex_drafts_graduated: list[dict[str, Any]] = []
 
     try:
         for repo in repos:
@@ -1401,9 +1660,24 @@ def run_smartscript_crystallizer_tick(
             for root_str in res.get("registry_roots", []):
                 if root_str not in registry_roots:
                     registry_roots.append(root_str)
+            reflex_drafts_scanned += int(res.get("reflex_drafts_scanned", 0))
+            reflex_drafts_rejected.extend(res.get("reflex_drafts_rejected", []))
+            reflex_drafts_graduated.extend(res.get("reflex_drafts_graduated", []))
+            for name in res.get("newly_crystallized_names", []):
+                if name not in newly_crystallized_names:
+                    newly_crystallized_names.append(name)
 
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
-        status = "budget_exhausted" if budget_hit else ("idle" if new_bytes_read == 0 else "ok")
+        sorted_crystallized = sorted(newly_crystallized_names)
+        status = (
+            "budget_exhausted"
+            if budget_hit
+            else (
+                "idle"
+                if (new_bytes_read == 0 and reflex_drafts_scanned == 0)
+                else "ok"
+            )
+        )
         static_proof_verified = bool(
             calls_ssdepot
             and all(bool(c.get("verified")) for c in proof_certificates)
@@ -1432,6 +1706,11 @@ def run_smartscript_crystallizer_tick(
             "shadow_receipts": shadow_receipts,
             "shadow_gate_rejected": shadow_gate_rejected,
             "registry_roots": registry_roots,
+            "newly_crystallized_names": sorted_crystallized,
+            "newly_crystallized_count": len(sorted_crystallized),
+            "reflex_drafts_scanned": reflex_drafts_scanned,
+            "reflex_drafts_rejected": reflex_drafts_rejected,
+            "reflex_drafts_graduated": reflex_drafts_graduated,
         }
     except Exception as exc:  # noqa: BLE001
         static_proof_verified = bool(
@@ -1439,6 +1718,7 @@ def run_smartscript_crystallizer_tick(
             and proof_certificates
             and all(bool(c.get("verified")) for c in proof_certificates)
         )
+        sorted_crystallized = sorted(newly_crystallized_names)
         return {
             "status": "error",
             "error": f"{type(exc).__name__}: {exc}",
@@ -1464,6 +1744,11 @@ def run_smartscript_crystallizer_tick(
             "shadow_receipts": shadow_receipts,
             "shadow_gate_rejected": shadow_gate_rejected,
             "registry_roots": registry_roots,
+            "newly_crystallized_names": sorted_crystallized,
+            "newly_crystallized_count": len(sorted_crystallized),
+            "reflex_drafts_scanned": reflex_drafts_scanned,
+            "reflex_drafts_rejected": reflex_drafts_rejected,
+            "reflex_drafts_graduated": reflex_drafts_graduated,
         }
 
 
@@ -1480,6 +1765,7 @@ __all__ = [
     "DEFAULT_CHUNK_BYTES",
     "DEFAULT_CURSOR_RELPATH",
     "DEFAULT_MAX_BYTES_PER_TICK",
+    "DEFAULT_REFLEX_DRAFTS_RELPATH",
     "DEFAULT_TIMEOUT_SEC",
     "DEFAULT_TIME_BUDGET_MS",
     "DEFAULT_WAL_RELPATHS",

@@ -133,6 +133,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "hygiene_scan_s0",
         "cards_index_s0",
         "shift_card_scan_s0",
+        "theater_guard_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",
@@ -196,6 +197,10 @@ pub fn smoke_hygiene_scan_s0() -> bool needs {} {
 
 pub fn smoke_cards_index_s0() -> bool needs {} {
     cards_index_s0.smoke_check()
+}
+
+pub fn smoke_theater_guard_s0() -> bool needs {} {
+    theater_guard_s0.smoke_check()
 }
 
 @derive(std.Json)
@@ -291,7 +296,7 @@ priv fn inject_shift_card_scan_json(base_json: str, scan_json: str) -> str needs
 
 priv fn health_json() -> str needs {} {
     let receipt = HealthReceipt {
-        ok: smoke_backpressure_s0() && smoke_quorum_fence_s0() && smoke_slot_cutover_s0() && smoke_hygiene_scan_s0() && smoke_cards_index_s0(),
+        ok: smoke_backpressure_s0() && smoke_quorum_fence_s0() && smoke_slot_cutover_s0() && smoke_hygiene_scan_s0() && smoke_cards_index_s0() && smoke_theater_guard_s0(),
         binary: "fractalpus-native",
         version: "0.1.0",
         blood_toolchain: "0.0.23",
@@ -366,6 +371,7 @@ priv fn capabilities_json() -> str needs {} {
             "cards-index",
             "retire-index",
             "shift-card-scan",
+            "theater-guard",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),
@@ -380,8 +386,9 @@ priv fn self_test_json(ok: bool, passed: u64, total: u64, crates: Vec<str>) -> s
     let sc_ok = smoke_slot_cutover_s0()
     let hs_ok = smoke_hygiene_scan_s0()
     let ci_ok = smoke_cards_index_s0()
+    let tg_ok = smoke_theater_guard_s0()
     let receipt = SelfTestReceipt {
-        ok: ok && bp_ok && qf_ok && sc_ok && hs_ok && ci_ok,
+        ok: ok && bp_ok && qf_ok && sc_ok && hs_ok && ci_ok && tg_ok,
         passed,
         total,
         crates: crates.clone(),

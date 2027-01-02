@@ -286,10 +286,9 @@ def cmd_ci_graph(args: argparse.Namespace) -> int:
 
 
 def cmd_specialization_propose(args: argparse.Namespace) -> int:
-    mod = _cli_attr("_load_script_module", _load_script_module)("role_overlay")
+    mod: Any = _cli_attr("_load_script_module", _load_script_module)("role_overlay")
     if mod is None:
-        print(json.dumps({"ok": False, "error": "scripts/role_overlay.py is unavailable"}), file=sys.stderr)
-        return 1
+        from fractalpus import role_overlay_cells as mod  # type: ignore[no-redef]
     payload = {
         "ok": True,
         "overlay": getattr(mod, "RoleOverlay", type(None)).__name__,

@@ -1,0 +1,161 @@
+namespace theater_guard_s0
+
+@derive(std.Json)
+priv struct SelfTestReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub version: str,
+    pub engine: str,
+    pub smoke_ok: bool,
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for arg in args {
+        if arg == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_csv_paths(raw: str, mut out: Vec<str>) {
+    let parts = raw.split(",")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            out.push(p)
+        }
+    }
+}
+
+priv struct ParsedArgs {
+    repo_root: str,
+    paths: Vec<str>,
+    json: bool,
+    strict: bool,
+    include_tests: bool,
+}
+
+priv fn parse_args(args: [str]) -> ParsedArgs {
+    let repo_root = "."
+    let paths: Vec<str> = []
+    let json = false
+    let strict = false
+    let include_tests = false
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            json = true
+            i += 1u64
+        } else if a == "--format" && i + 1u64 < n {
+            if args[i + 1u64] == "json" {
+                json = true
+            }
+            i += 2u64
+        } else if a == "--strict" {
+            strict = true
+            i += 1u64
+        } else if a == "--include-tests" {
+            include_tests = true
+            i += 1u64
+        } else if (a == "--repo-root" || a == "--repo") && i + 1u64 < n {
+            repo_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--paths" || a == "--files" {
+            i += 1u64
+            while i < n && !args[i].starts_with("--") {
+                split_csv_paths(args[i], mut paths)
+                i += 1u64
+            }
+        } else if a == "scan" || a.starts_with("--") {
+            i += 1u64
+        } else {
+            paths.push(a.clone())
+            i += 1u64
+        }
+    }
+
+    ParsedArgs {
+        repo_root,
+        paths,
+        json,
+        strict,
+        include_tests,
+    }
+}
+
+priv fn format_text_report(receipt: TheaterScanReceipt) -> str {
+    if receipt.ok {
+        return "OK: scanned ${receipt.files_scanned} files, 0 findings (engine=theater_guard_s0).\n"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("FAIL: scanned ${receipt.files_scanned} files, ${receipt.violations_count} finding(s) (engine=theater_guard_s0):\n")
+    for i in 0u64..receipt.findings.len() {
+        let f = receipt.findings[i]
+        out.push_str("  [${f.rule}] ${f.file}:${f.line} - ${f.message}\n")
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "FAIL: theater-guard violations detected\n"
+    }
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if has_flag(args, "--help") || has_flag(args, "-h") || (!args.is_empty() && args[0u64] == "help") {
+        std.sys.Stdio.write_out("usage: theater_guard_s0 [--version | health | self-test | scan] [--repo-root <dir>] [--paths p1 p2] [--files p1 p2] [--include-tests] [--strict] [--json]\n")?
+        return 0u8
+    }
+
+    if !args.is_empty() {
+        let first = args[0u64]
+        if first == "--version" || first == "-V" || first == "version" {
+            std.sys.Stdio.write_out("theater_guard_s0 0.1.0\n")?
+            return 0u8
+        }
+        if first == "health" {
+            let out = health_json()
+            std.sys.Stdio.write_out("$out\n")?
+            return 0u8
+        }
+        if first == "self-test" {
+            let ok = smoke_check()
+            let out = std.json.encode(SelfTestReceipt {
+                ok,
+                package: "theater_guard_s0",
+                version: "0.1.0",
+                engine: "theater_guard_s0",
+                smoke_ok: ok,
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            return if ok { 0u8 } else { 1u8 }
+        }
+    }
+
+    let parsed = parse_args(args)
+    let receipt = scan_repo(parsed.repo_root, parsed.paths.view_of(), parsed.include_tests)
+    if parsed.json {
+        let out = std.json.encode(receipt)
+        std.sys.Stdio.write_out("$out\n")?
+    } else {
+        let out = format_text_report(receipt)
+        std.sys.Stdio.write_out(out)?
+    }
+    if parsed.strict && !receipt.ok { 1u8 } else { 0u8 }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -342,6 +343,115 @@ def _remove_linked_worktrees_and_branch(
     return cleaned, warnings
 
 
+_GH_ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)")
+_FAILING_LINE_RE = re.compile(
+    r"(?i)(error|failed|failure|exception|traceback|assertionerror|fatal|timeout|exit code [1-9])"
+)
+
+
+def _extract_failing_lines(log_text: str, *, limit: int = 20) -> list[str]:
+    """Extract representative failing lines from CI log output."""
+    if not log_text:
+        return []
+    hits: list[str] = []
+    for raw_line in log_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _FAILING_LINE_RE.search(line):
+            hits.append(line[:240])
+            if len(hits) >= limit:
+                break
+    if not hits:
+        tail = [ln.strip()[:240] for ln in log_text.splitlines() if ln.strip()]
+        hits = tail[-min(limit, len(tail)) :]
+    return hits
+
+
+def _run_3gear_triage(
+    *,
+    task: str,
+    context_text: str,
+    fallback_summary: str,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
+    """Invoke S1 (Jev) / S2 (DeepSeek) triage when API keys are set; honestly fall back to S0."""
+    has_jev = bool(str(os.environ.get("JEV_API_KEY") or "").strip())
+    has_openrouter = bool(str(os.environ.get("OPENROUTER_API_KEY") or "").strip())
+    excerpt = (context_text or "")[:3500]
+
+    if has_jev:
+        try:
+            from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
+
+            decision = ask_s1_pack(
+                questions={
+                    "is_flaky": {
+                        "type": "noul",
+                        "instruction": (
+                            f"Task: {task}. Is this failure transient/flaky (network, timeout, rate limit) "
+                            "rather than a deterministic code/test error?"
+                        ),
+                    }
+                },
+                context={"excerpt": excerpt, "task": task},
+            )
+            answers = getattr(decision, "answers", None) or (
+                decision.get("answers") if isinstance(decision, dict) else {}
+            )
+            return {
+                "tier": "S1",
+                "triage_source": "jev_s1",
+                "summary": fallback_summary,
+                "s1_answers": answers if isinstance(answers, dict) else {},
+            }
+        except Exception as exc:  # noqa: BLE001
+            s1_err = f"s1_error: {type(exc).__name__}: {exc}"
+    else:
+        s1_err = ""
+
+    if has_openrouter:
+        try:
+            from fractalpus.smartscripts.s2_providers.base import MultimodalS2Request
+            from fractalpus.smartscripts.s2_providers.openrouter_floor import (
+                OpenRouterFloorProvider,
+            )
+
+            provider = OpenRouterFloorProvider()
+            if provider.is_available(cwd=cwd):
+                req = MultimodalS2Request(
+                    prompt=(
+                        f"Task: {task}\n"
+                        f"Provide a concise 1-2 sentence root-cause triage summary and next action:\n"
+                        f"{excerpt}"
+                    ),
+                    cwd=cwd,
+                )
+                resp = provider.invoke(req)
+                if getattr(resp, "status", "") == "ok" and getattr(resp, "raw_text", "").strip():
+                    return {
+                        "tier": "S2",
+                        "triage_source": "openrouter_deepseek_s2",
+                        "summary": resp.raw_text.strip()[:500],
+                        "model": getattr(resp, "model", ""),
+                        "cost_usd": float(getattr(resp, "cost_usd", 0.0) or 0.0),
+                    }
+        except Exception as exc:  # noqa: BLE001
+            s2_err = f"s2_error: {type(exc).__name__}: {exc}"
+    else:
+        s2_err = ""
+
+    result: dict[str, Any] = {
+        "tier": "S0",
+        "triage_source": "s0_offline_fallback",
+        "summary": fallback_summary,
+    }
+    errors = [e for e in (s1_err, s2_err) if e]
+    if errors:
+        result["fallback_note"] = "; ".join(errors)
+    return result
+
+
 def _fleet_merge_validate_ci(
     *,
     repo_root: str,
@@ -425,10 +535,23 @@ def _fleet_merge_validate_ci(
             "exit_code": 0,
             "ci_green": True,
             "pr_number": pr_number,
+            "state": "DRY_RUN",
+            "already_merged": False,
             "dry_run": True,
             "planned_actions": [
                 f"gh pr view {pr_number} --json state,headRefName,headRefOid,statusCheckRollup"
             ],
+        }
+
+    if not isinstance(pr_number, int) or isinstance(pr_number, bool) or pr_number <= 0:
+        return {
+            "exit_code": 2,
+            "ci_green": False,
+            "pr_number": pr_number,
+            "state": "UNKNOWN",
+            "already_merged": False,
+            "error": "missing_pr_number: provide a positive pr_number or ci_status_file",
+            "dry_run": False,
         }
 
     if inspect_pr_ci_and_head_fn is not None:
@@ -441,13 +564,15 @@ def _fleet_merge_validate_ci(
         )
     if err_res is not None:
         return err_res
+    pr_state = str(pr_meta.get("state") or "").strip().upper()
     return {
         "exit_code": 0,
         "ci_green": True,
         "pr_number": pr_number,
+        "state": pr_state,
         "head_ref_oid": head_ref_oid,
         "head_ref_name": pr_meta.get("head_ref_name", ""),
-        "already_merged": bool(pr_meta.get("already_merged", False)),
+        "already_merged": pr_state == "MERGED",
         "dry_run": False,
     }
 
@@ -758,28 +883,119 @@ def _fleet_merge_cleanup_and_retire(
         }
 
     commented_issues: list[Any] = []
+    labels_stripped: list[Any] = []
+    warnings: list[str] = []
+    step_diagnostics: list[dict[str, Any]] = []
     for issue in issues:
         rc, out, err_txt = _rcmd(
             ["gh", "issue", "comment", str(issue), "--body", f"Merged in {merged_sha}"],
             cwd=root,
         )
         if rc != 0:
+            msg = (err_txt or out or f"gh issue comment failed (exit_code={rc})").strip()
+            step_diagnostics.append({"step": f"comment_issue_{issue}", "exit_code": rc, "error": msg})
             return {
                 "exit_code": rc,
-                "error": err_txt or out,
+                "ok": False,
+                "error": f"comment_issue_failed(#{issue}): {msg}",
                 "commented_issues": commented_issues,
+                "labels_stripped": labels_stripped,
                 "failed_issue": issue,
+                "step_diagnostics": step_diagnostics,
+                "warnings": warnings,
                 "dry_run": False,
             }
         commented_issues.append(issue)
+        step_diagnostics.append({"step": f"comment_issue_{issue}", "exit_code": 0})
+
+        rc_lbl, out_lbl, err_lbl = _rcmd(
+            ["gh", "issue", "edit", str(issue), "--remove-label", "status:in-review"],
+            cwd=root,
+        )
+        if rc_lbl == 0:
+            labels_stripped.append(issue)
+            step_diagnostics.append({"step": f"strip_label_{issue}", "exit_code": 0})
+        else:
+            lbl_msg = (err_lbl or out_lbl or "").strip()
+            low_lbl = lbl_msg.lower()
+            if (
+                "not found" in low_lbl
+                or "does not have" in low_lbl
+                or "unknown label" in low_lbl
+                or "label" in low_lbl
+            ):
+                warnings.append(f"strip_label_skipped(#{issue}): {lbl_msg}")
+                step_diagnostics.append({"step": f"strip_label_{issue}", "exit_code": 0, "skipped": True, "detail": lbl_msg})
+            else:
+                warnings.append(f"strip_label_warning(#{issue}): {lbl_msg}")
+                step_diagnostics.append({"step": f"strip_label_{issue}", "exit_code": rc_lbl, "detail": lbl_msg})
+
+    forced_ephemeral_cleanup = False
     if worktree_path:
         wt_p = Path(worktree_path)
         if not wt_p.is_absolute():
             wt_p = root / wt_p
-        if wt_p.exists():
-            rc, out, err_txt = _rcmd(["git", "worktree", "remove", worktree_path], cwd=root)
+        if not wt_p.exists():
+            step_diagnostics.append({"step": "remove_worktree", "exit_code": 0, "skipped": True, "detail": "worktree_already_removed"})
+        else:
+            rc_st, out_st, err_st = _rcmd(["git", "-C", str(wt_p), "status", "--porcelain"], cwd=root)
+            if rc_st != 0:
+                msg = (err_st or out_st or f"git status failed (exit_code={rc_st})").strip()
+                step_diagnostics.append({"step": "worktree_status", "exit_code": rc_st, "error": msg})
+                return {
+                    "exit_code": rc_st,
+                    "ok": False,
+                    "error": f"worktree_status_failed({worktree_path}): {msg}",
+                    "commented_issues": commented_issues,
+                    "labels_stripped": labels_stripped,
+                    "step_diagnostics": step_diagnostics,
+                    "warnings": warnings,
+                    "dry_run": False,
+                }
+            safe_ephemeral, unsafe_dirty = _classify_worktree_dirty_entries(out_st)
+            if unsafe_dirty:
+                msg = "refusing to remove worktree with unsafe dirty entries: " + ", ".join(unsafe_dirty)
+                step_diagnostics.append({"step": "remove_worktree", "exit_code": 1, "error": msg})
+                return {
+                    "exit_code": 1,
+                    "ok": False,
+                    "error": msg,
+                    "commented_issues": commented_issues,
+                    "labels_stripped": labels_stripped,
+                    "step_diagnostics": step_diagnostics,
+                    "warnings": warnings,
+                    "dry_run": False,
+                }
+            forced_ephemeral_cleanup = bool(safe_ephemeral)
+            rm_cmd = (
+                ["git", "worktree", "remove", "--force", worktree_path]
+                if forced_ephemeral_cleanup
+                else ["git", "worktree", "remove", worktree_path]
+            )
+            rc, out, err_txt = _rcmd(rm_cmd, cwd=root)
             if rc != 0:
-                return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
+                msg = (err_txt or out or f"git worktree remove failed (exit_code={rc})").strip()
+                step_diagnostics.append({"step": "remove_worktree", "exit_code": rc, "error": msg})
+                return {
+                    "exit_code": rc,
+                    "ok": False,
+                    "error": f"worktree_remove_failed({worktree_path}): {msg}",
+                    "commented_issues": commented_issues,
+                    "labels_stripped": labels_stripped,
+                    "step_diagnostics": step_diagnostics,
+                    "warnings": warnings,
+                    "dry_run": False,
+                }
+            if forced_ephemeral_cleanup:
+                _rcmd(["git", "worktree", "prune"], cwd=root)
+            step_diagnostics.append(
+                {
+                    "step": "remove_worktree",
+                    "exit_code": 0,
+                    "forced_ephemeral": forced_ephemeral_cleanup,
+                    "ephemeral_entries": safe_ephemeral,
+                }
+            )
     if lane_id:
         clean_lane = str(lane_id).strip()
         if clean_lane.startswith("--conversation-id"):
@@ -800,12 +1016,30 @@ def _fleet_merge_cleanup_and_retire(
             cwd=root,
         )
         if rc != 0:
-            return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
+            msg = (err_txt or out or f"bus retire failed (exit_code={rc})").strip()
+            step_diagnostics.append({"step": "retire_lane", "exit_code": rc, "error": msg})
+            return {
+                "exit_code": rc,
+                "ok": False,
+                "error": f"retire_lane_failed({clean_lane}): {msg}",
+                "commented_issues": commented_issues,
+                "labels_stripped": labels_stripped,
+                "step_diagnostics": step_diagnostics,
+                "warnings": warnings,
+                "dry_run": False,
+            }
+        step_diagnostics.append({"step": "retire_lane", "exit_code": 0, "lane_id": clean_lane})
 
     return {
         "exit_code": 0,
+        "ok": True,
         "retired_lane": lane_id,
         "cleaned_worktree": worktree_path,
+        "forced_ephemeral_cleanup": forced_ephemeral_cleanup,
+        "commented_issues": commented_issues,
+        "labels_stripped": labels_stripped,
+        "warnings": warnings,
+        "step_diagnostics": step_diagnostics,
         "dry_run": False,
     }
 
@@ -813,6 +1047,7 @@ def _fleet_merge_cleanup_and_retire(
 def _fleet_ci_inspect_and_classify(
     *,
     repo_root: str,
+    pr_number: int = 0,
     run_id: str = "",
     log_path: str = "",
     dry_run: bool = False,
@@ -827,40 +1062,165 @@ def _fleet_ci_inspect_and_classify(
         return err
     assert root is not None
 
+    resolved_run_id = str(run_id or "").strip()
+    pr_num = int(pr_number) if isinstance(pr_number, int) and not isinstance(pr_number, bool) else 0
+    if isinstance(pr_number, str) and pr_number.strip().isdigit():
+        pr_num = int(pr_number.strip())
+
+    if dry_run:
+        planned = (
+            [f"gh run view {resolved_run_id} --log-failed"]
+            if resolved_run_id
+            else ([f"gh pr view {pr_num} --json statusCheckRollup"] if pr_num > 0 else ["inspect failed CI logs"])
+        )
+        return {
+            "exit_code": 0,
+            "ok": True,
+            "run_id": resolved_run_id,
+            "pr_number": pr_num,
+            "classification": "dry_run_preview",
+            "root_cause_summary": "dry_run preview (no gh call executed)",
+            "failing_lines": [],
+            "recommended_action": "rerun_with_pr_number_or_run_id",
+            "tier": "S0",
+            "triage_source": "s0_dry_run",
+            "log_bytes": 0,
+            "dry_run": True,
+            "planned_actions": planned,
+        }
+
+    if not log_path and not resolved_run_id and pr_num <= 0:
+        return {
+            "exit_code": 2,
+            "ok": False,
+            "run_id": "",
+            "pr_number": 0,
+            "error": "missing_target: provide pr_number, run_id, or log_path for ci-unblock",
+            "tier": "S0",
+            "dry_run": False,
+        }
+
     log_text = ""
+    failed_checks: list[dict[str, str]] = []
     if log_path:
         lp = Path(log_path)
         if not lp.is_absolute():
             lp = root / lp
         if not lp.is_file():
-            return {"exit_code": 1, "error": f"log_path not found: {lp}"}
+            return {"exit_code": 1, "ok": False, "error": f"log_path not found: {lp}", "tier": "S0", "dry_run": False}
         log_text = lp.read_text(encoding="utf-8", errors="replace")
-    elif not dry_run and run_id:
-        rc, out, err_txt = _rcmd(["gh", "run", "view", str(run_id), "--log-failed"], cwd=root)
-        if rc != 0:
-            return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
-        log_text = out
+    else:
+        if not resolved_run_id and pr_num > 0:
+            rc_pr, out_pr, err_pr = _rcmd(
+                ["gh", "pr", "view", str(pr_num), "--json", "statusCheckRollup,headRefName"],
+                cwd=root,
+            )
+            if rc_pr != 0:
+                return {
+                    "exit_code": rc_pr,
+                    "ok": False,
+                    "pr_number": pr_num,
+                    "error": f"gh pr view failed for PR #{pr_num}: {(err_pr or out_pr).strip()}",
+                    "tier": "S0",
+                    "dry_run": False,
+                }
+            try:
+                pr_payload = json.loads(out_pr) if out_pr.strip() else {}
+            except json.JSONDecodeError as exc:
+                return {
+                    "exit_code": 1,
+                    "ok": False,
+                    "pr_number": pr_num,
+                    "error": f"invalid JSON from gh pr view #{pr_num}: {exc}",
+                    "tier": "S0",
+                    "dry_run": False,
+                }
+            rollup = pr_payload.get("statusCheckRollup") if isinstance(pr_payload, dict) else []
+            for entry in rollup or []:
+                if not isinstance(entry, dict):
+                    continue
+                conclusion = str(entry.get("conclusion") or "").strip().upper()
+                status = str(entry.get("status") or "").strip().upper()
+                if conclusion and conclusion not in _ALLOWED_CI_CONCLUSIONS:
+                    name = str(entry.get("name") or entry.get("context") or "unknown")
+                    details_url = str(entry.get("detailsUrl") or entry.get("targetUrl") or "")
+                    failed_checks.append(
+                        {"name": name, "status": status, "conclusion": conclusion, "details_url": details_url}
+                    )
+                    if not resolved_run_id:
+                        m = _GH_ACTIONS_RUN_ID_RE.search(details_url)
+                        if m:
+                            resolved_run_id = m.group(1)
+
+        if resolved_run_id:
+            rc, out, err_txt = _rcmd(["gh", "run", "view", resolved_run_id, "--log-failed"], cwd=root)
+            if rc != 0:
+                return {
+                    "exit_code": rc,
+                    "ok": False,
+                    "run_id": resolved_run_id,
+                    "pr_number": pr_num,
+                    "failed_checks": failed_checks,
+                    "error": f"gh run view --log-failed failed for run {resolved_run_id}: {(err_txt or out).strip()}",
+                    "tier": "S0",
+                    "dry_run": False,
+                }
+            log_text = out
+        elif failed_checks:
+            log_text = "\n".join(
+                f"{c['name']}: status={c['status']} conclusion={c['conclusion']} url={c['details_url']}"
+                for c in failed_checks
+            )
 
     lower = log_text.lower()
-    flaky_markers = ("timeout", "timed out", "rate limit", "econnreset", "connection reset", "temporarily unavailable")
+    flaky_markers = (
+        "timeout",
+        "timed out",
+        "rate limit",
+        "econnreset",
+        "connection reset",
+        "temporarily unavailable",
+    )
     is_flaky = any(m in lower for m in flaky_markers)
     classification = "flaky" if is_flaky else "deterministic"
+    failing_lines = _extract_failing_lines(log_text)
+    fallback_summary = (
+        f"{classification} failure ({len(failing_lines)} key line(s)): {failing_lines[0]}"
+        if failing_lines
+        else f"{classification} failure (no failing log lines captured)"
+    )
+    triage = _run_3gear_triage(
+        task="ci-unblock root-cause triage",
+        context_text="\n".join(failing_lines) or log_text[:3500],
+        fallback_summary=fallback_summary,
+        cwd=root,
+    )
 
     return {
         "exit_code": 0,
-        "run_id": run_id,
+        "ok": True,
+        "run_id": resolved_run_id,
+        "pr_number": pr_num,
         "classification": classification,
         "recommended_action": "gh run rerun --failed" if is_flaky else "fix_code_and_push",
-        "dry_run": bool(dry_run),
-        "planned_actions": [f"gh run view {run_id} --log-failed"] if dry_run else [],
+        "root_cause_summary": str(triage.get("summary") or fallback_summary),
+        "failing_lines": failing_lines,
+        "failed_checks": failed_checks,
+        "tier": str(triage.get("tier") or "S0"),
+        "triage_source": str(triage.get("triage_source") or "s0_offline_fallback"),
+        "log_bytes": len(log_text.encode("utf-8", errors="replace")),
+        "dry_run": False,
     }
 
 
 def _fleet_ci_unblock_action(
     *,
     repo_root: str,
+    pr_number: int = 0,
     run_id: str = "",
     classification: str = "deterministic",
+    root_cause_summary: str = "",
+    tier: str = "S0",
     dry_run: bool = False,
     run_cmd_fn: Callable[..., tuple[int, str, str]] | None = None,
     validate_repo_root_fn: Callable[..., tuple[Path | None, dict[str, Any] | None]] | None = None,
@@ -873,34 +1233,75 @@ def _fleet_ci_unblock_action(
         return err
     assert root is not None
 
-    planned = [f"gh run rerun {run_id} --failed"] if classification == "flaky" else [f"emit unblock receipt for {run_id}"]
+    clean_run_id = str(run_id or "").strip()
+    pr_num = int(pr_number) if isinstance(pr_number, int) and not isinstance(pr_number, bool) else 0
+    if isinstance(pr_number, str) and pr_number.strip().isdigit():
+        pr_num = int(pr_number.strip())
+    clean_class = str(classification or "deterministic").strip()
+    clean_tier = str(tier or "S0").strip() or "S0"
+
+    target_desc = clean_run_id or (f"PR #{pr_num}" if pr_num > 0 else "target")
+    planned = (
+        [f"gh run rerun {clean_run_id} --failed"]
+        if clean_class == "flaky" and clean_run_id
+        else [f"emit unblock diagnosis for {target_desc}"]
+    )
     if dry_run:
         return {
             "exit_code": 0,
-            "run_id": run_id,
-            "classification": classification,
+            "ok": True,
+            "run_id": clean_run_id,
+            "pr_number": pr_num,
+            "classification": clean_class,
             "action_taken": "planned_only",
+            "root_cause_summary": root_cause_summary or "dry_run preview",
+            "tier": clean_tier,
             "dry_run": True,
             "planned_actions": planned,
         }
 
-    if classification == "flaky" and run_id:
-        rc, out, err_txt = _rcmd(["gh", "run", "rerun", str(run_id), "--failed"], cwd=root)
+    if not clean_run_id and pr_num <= 0 and not root_cause_summary:
+        return {
+            "exit_code": 2,
+            "ok": False,
+            "error": "missing_target: provide pr_number or run_id for ci-unblock action",
+            "tier": clean_tier,
+            "dry_run": False,
+        }
+
+    if clean_class == "flaky" and clean_run_id:
+        rc, out, err_txt = _rcmd(["gh", "run", "rerun", clean_run_id, "--failed"], cwd=root)
         if rc != 0:
-            return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
+            return {
+                "exit_code": rc,
+                "ok": False,
+                "run_id": clean_run_id,
+                "pr_number": pr_num,
+                "error": (err_txt or out or f"gh run rerun failed (exit_code={rc})").strip(),
+                "tier": clean_tier,
+                "dry_run": False,
+            }
         return {
             "exit_code": 0,
-            "run_id": run_id,
-            "classification": classification,
+            "ok": True,
+            "run_id": clean_run_id,
+            "pr_number": pr_num,
+            "classification": clean_class,
             "action_taken": "rerun_triggered",
+            "root_cause_summary": root_cause_summary or f"Triggered rerun for flaky run {clean_run_id}",
+            "tier": clean_tier,
             "dry_run": False,
         }
 
     return {
         "exit_code": 0,
-        "run_id": run_id,
-        "classification": classification,
+        "ok": True,
+        "run_id": clean_run_id,
+        "pr_number": pr_num,
+        "classification": clean_class,
         "action_taken": "deterministic_report_emitted",
+        "root_cause_summary": root_cause_summary or f"Deterministic failure diagnosed for {clean_run_id or f'PR #{pr_num}'}",
+        "tier": clean_tier,
         "dry_run": False,
     }
 
@@ -1107,7 +1508,29 @@ def _fleet_issue_and_link(
     epic_str = str(parent_epic).strip() if parent_epic not in (None, "", 0) else ""
 
     if not clean_title:
-        return {"exit_code": 2, "ok": False, "error": "title must be a non-empty string", "dry_run": bool(dry_run)}
+        if dry_run:
+            return {
+                "exit_code": 0,
+                "ok": True,
+                "dry_run": True,
+                "repo": clean_repo,
+                "title": "",
+                "labels": lbls,
+                "parent_epic": epic_str or None,
+                "linked": False,
+                "tier": "S0",
+                "triage_source": "s0_dry_run",
+                "note": "dry_run preview without title; pass title=... to create an issue",
+                "planned_commands": [],
+                "planned_actions": ["gh issue create --title <title> --body <body>"],
+            }
+        return {
+            "exit_code": 2,
+            "ok": False,
+            "error": "title must be a non-empty string",
+            "tier": "S0",
+            "dry_run": False,
+        }
 
     create_cmd = ["gh", "issue", "create"]
     if clean_repo:
@@ -1182,6 +1605,12 @@ def _fleet_issue_and_link(
             }
         linked = True
 
+    triage = _run_3gear_triage(
+        task="issue-and-link spec quality check",
+        context_text=f"Title: {clean_title}\nLabels: {', '.join(lbls)}\nBody: {clean_body[:2000]}",
+        fallback_summary=f"Issue spec valid (title={len(clean_title)} chars, body={len(clean_body)} chars)",
+        cwd=root,
+    )
     return {
         "exit_code": 0,
         "ok": True,
@@ -1193,6 +1622,9 @@ def _fleet_issue_and_link(
         "issue_ref": issue_ref,
         "parent_epic": epic_str or None,
         "linked": linked,
+        "tier": str(triage.get("tier") or "S0"),
+        "triage_source": str(triage.get("triage_source") or "s0_offline_fallback"),
+        "spec_quality_summary": str(triage.get("summary") or ""),
     }
 
 

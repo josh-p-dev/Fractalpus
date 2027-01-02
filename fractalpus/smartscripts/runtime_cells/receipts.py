@@ -78,6 +78,8 @@ class SmartScriptExecutionReceipt:
     provenance: str | None = None
     ledger_path: str | None = None
     tokens_saved_est: int = 0
+    tier: str = "S0"
+    kind: str = "workflow"
     deopt_payload: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -106,6 +108,8 @@ class SmartScriptExecutionReceipt:
             "provenance": self.provenance,
             "ledger_path": self.ledger_path,
             "tokens_saved_est": self.tokens_saved_est,
+            "tier": self.tier,
+            "kind": self.kind,
         }
         if self.deopt_payload is not None:
             payload["deopt_payload"] = copy.deepcopy(self.deopt_payload)
@@ -154,6 +158,8 @@ class SmartScriptExecutionReceipt:
             provenance=data.get("provenance"),
             ledger_path=data.get("ledger_path"),
             tokens_saved_est=int(data.get("tokens_saved_est", data.get("baseline_tokens_saved", 0))),
+            tier=str(data.get("tier") or "S0"),
+            kind=str(data.get("kind") or "workflow"),
             deopt_payload=(
                 copy.deepcopy(data["deopt_payload"])
                 if data.get("deopt_payload") is not None
@@ -194,6 +200,28 @@ def record_receipt(
         receipt.baseline_tokens_saved = max(0, baseline - receipt.tokens_used)
         receipt.tokens_saved_est = receipt.baseline_tokens_saved
 
+    _TIER_RANK = {"S0": 0, "S1": 1, "S2": 2}
+    resolved_tier = "S0"
+    for entry in receipt.step_outputs:
+        if not isinstance(entry, Mapping):
+            continue
+        for candidate in (entry.get("tier"), (entry.get("outputs") or {}).get("tier") if isinstance(entry.get("outputs"), Mapping) else None):
+            c_up = str(candidate or "").strip().upper()
+            if c_up in _TIER_RANK and _TIER_RANK[c_up] > _TIER_RANK[resolved_tier]:
+                resolved_tier = c_up
+    if isinstance(receipt.outputs, Mapping):
+        out_tier = str(receipt.outputs.get("tier") or "").strip().upper()
+        if out_tier in _TIER_RANK and _TIER_RANK[out_tier] > _TIER_RANK[resolved_tier]:
+            resolved_tier = out_tier
+    exec_mode_lower = str(receipt.execution_mode or "").lower()
+    if resolved_tier == "S0":
+        if "system2" in exec_mode_lower or "deepseek" in exec_mode_lower:
+            resolved_tier = "S2"
+        elif "jev" in exec_mode_lower or "system1_s1" in exec_mode_lower:
+            resolved_tier = "S1"
+    receipt.tier = resolved_tier
+    receipt.kind = str(getattr(receipt, "kind", None) or "workflow")
+
     runtime.receipt_log_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_append_jsonl(runtime.receipt_log_path, receipt.to_dict())
     if is_live_effective:
@@ -210,13 +238,7 @@ def record_receipt(
             DEFAULT_BASELINE_LATENCY_MS,
             float(max(1, executed_steps)) * 1500.0,
         )
-        exec_mode_lower = str(receipt.execution_mode or "").lower()
-        if "system2" in exec_mode_lower or "deepseek" in exec_mode_lower:
-            gear = "S2"
-        elif "jev" in exec_mode_lower or "system1_s1" in exec_mode_lower:
-            gear = "S1"
-        else:
-            gear = "S0"
+        gear = resolved_tier
         pareto_tok = (
             float(receipt.tokens_saved_est)
             if receipt.tokens_saved_est > 0

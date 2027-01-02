@@ -273,31 +273,74 @@ def _load_fractalpus_submodule(repo_root: Path, attr: str) -> Any | None:
     return None
 
 
+def _count_bundled_smartscripts(repo_root: Path) -> int:
+    """Count git-tracked bundled SmartScript manifests under ``smartscripts/``."""
+    ss_dir = Path(repo_root) / "smartscripts"
+    if not ss_dir.is_dir():
+        return 0
+    return sum(1 for p in ss_dir.rglob("*.smartscript.json") if p.is_file())
+
+
+def _count_default_on_capabilities(repo_root: Path) -> int:
+    """Count default-on capabilities declared in ``fractalpus.config.json``."""
+    cfg_path = Path(repo_root) / "fractalpus.config.json"
+    if not cfg_path.is_file():
+        return 0
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return 0
+    if not isinstance(cfg, dict):
+        return 0
+    enabled_count = 0
+    for section_key in ("capabilities", "features"):
+        section = cfg.get(section_key)
+        if isinstance(section, dict):
+            enabled_count += sum(
+                1 for val in section.values() if isinstance(val, bool) and val
+            )
+    for key, val in cfg.items():
+        if key in ("capabilities", "features"):
+            continue
+        if (isinstance(val, bool) and val) or (
+            isinstance(val, dict) and val.get("enabled") is True
+        ):
+            enabled_count += 1
+    return enabled_count
+
+
 def _collect_capability_index(repo_root: Path) -> dict[str, int]:
     """Extract deterministic, sanitized summary counts from capability_discovery."""
     result = {
         "smartscripts_count": 0,
         "enabled_capabilities_count": 0,
     }
-    mod = _load_fractalpus_submodule(repo_root, "capability_discovery")
-    if mod is None:
-        return result
-    fn = getattr(mod, "build_action_time_capability_index", None)
-    if not callable(fn):
-        return result
-    try:
-        index = fn(repo_root)
-    except Exception:
-        return result
-    if not isinstance(index, dict):
-        return result
+    root = Path(repo_root).resolve()
+    mod = _load_fractalpus_submodule(root, "capability_discovery")
+    if mod is not None:
+        fn = getattr(mod, "build_action_time_capability_index", None)
+        if callable(fn):
+            try:
+                index = fn(root)
+            except Exception:
+                index = None
+            if isinstance(index, dict):
+                smartscripts = index.get("smartscripts")
+                if isinstance(smartscripts, list):
+                    result["smartscripts_count"] = len(smartscripts)
+                capabilities = index.get("capabilities")
+                if isinstance(capabilities, dict):
+                    result["enabled_capabilities_count"] = sum(
+                        1 for val in capabilities.values() if bool(val)
+                    )
 
-    smartscripts = index.get("smartscripts")
-    if isinstance(smartscripts, list):
-        result["smartscripts_count"] = len(smartscripts)
-    capabilities = index.get("capabilities")
-    if isinstance(capabilities, dict):
-        result["enabled_capabilities_count"] = sum(1 for val in capabilities.values() if bool(val))
+    # When .ops/ is gitignored (e.g. CI / living-docs sync), fall back to
+    # git-tracked bundled SmartScripts and default-on config capabilities so
+    # published counts stay truthful and 100% deterministic.
+    if result["smartscripts_count"] == 0:
+        result["smartscripts_count"] = _count_bundled_smartscripts(root)
+    if result["enabled_capabilities_count"] == 0:
+        result["enabled_capabilities_count"] = _count_default_on_capabilities(root)
     return result
 
 

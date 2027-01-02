@@ -42,21 +42,56 @@ def run_depot_3gear_hooks(
     *,
     uris: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate configured 3-Gear ``depot://`` SmartScript hooks in offline-safe mode.
+    """Execute configured 3-Gear ``depot://`` SmartScript hooks via ``ssdepot_client``.
 
-    Runs only deterministic ``S0`` checks locally and emits honest ``S1``/``S2``
-    dispatch descriptors without fabricating hosted Jev or DeepSeek executions.
+    Invokes real ``run_depot_pack()`` for the deterministic ``S0`` stage when
+    ``smartscript_depot`` is available, failing open cleanly if the optional
+    package or pack is unavailable. Hosted ``S1``/``S2`` models are reported
+    honestly as not executed locally.
     """
+    from fractalpus.bridges.ssdepot_client import is_depot_available, run_depot_pack
+
     selected_uris = set(uris) if uris is not None else {h["uri"] for h in DEPOT_3GEAR_HOOKS}
+    depot_available = is_depot_available()
     results: list[dict[str, Any]] = []
     for hook in DEPOT_3GEAR_HOOKS:
         if hook["uri"] not in selected_uris:
             continue
+        if not repo_root.exists():
+            results.append(
+                {
+                    "uri": hook["uri"],
+                    "s0_status": "missing_repo",
+                    "s0_check": hook["s0_deterministic"],
+                    "depot_pack_executed": False,
+                    "depot_pack_result": None,
+                    "s1_model": hook["s1_model"],
+                    "s1_executed_locally": False,
+                    "s2_model": hook["s2_model"],
+                    "s2_executed_locally": False,
+                    "mode": "offline_s0_only",
+                }
+            )
+            continue
+        pack_result: dict[str, Any] | None = None
+        depot_executed = False
+        if depot_available:
+            try:
+                pack_result = run_depot_pack(
+                    hook["uri"],
+                    {"repo_root": str(repo_root)},
+                    dry_run=False,
+                )
+                depot_executed = bool(isinstance(pack_result, dict) and pack_result.get("ok"))
+            except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
+                pack_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         results.append(
             {
                 "uri": hook["uri"],
-                "s0_status": "ok" if repo_root.exists() else "missing_repo",
+                "s0_status": "ok",
                 "s0_check": hook["s0_deterministic"],
+                "depot_pack_executed": depot_executed,
+                "depot_pack_result": pack_result,
                 "s1_model": hook["s1_model"],
                 "s1_executed_locally": False,
                 "s2_model": hook["s2_model"],

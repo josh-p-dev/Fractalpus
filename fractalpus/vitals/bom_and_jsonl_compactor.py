@@ -467,10 +467,20 @@ def run_bom_and_jsonl_compaction(
         keep_versions=keep_versions,
         dry_run=dry_run,
     )
+    reconcile_result: dict[str, Any]
+    try:
+        from fractalpus.specialization.hygiene_reconciler import (
+            reconcile_specialization_dir,
+        )
+
+        reconcile_result = reconcile_specialization_dir(root, dry_run=dry_run)
+    except (OSError, ValueError, ImportError) as exc:  # pragma: no cover - fail-open hygiene sweep
+        reconcile_result = {"ok": False, "error": f"{type(exc).__name__}:{exc}"}
     return {
         "ok": True,
         "dry_run": bool(dry_run),
         "bom_strip": bom_result,
         "jsonl_compaction": compaction_results,
         "smartscript_sweep": sweep_result,
+        "specialization_reconcile": reconcile_result,
     }

@@ -36,10 +36,6 @@ from fractalpus.rsi.proof_receipt import (
 from fractalpus.rsi.native_scar_cluster_bridge import (
     cluster_scars as _cluster_scars_s0,
 )
-from fractalpus.rsi.retire_safety_verifier import (
-    verify_retire_batch,
-    verify_retire_candidate,
-)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 EXIT_OK = 0
@@ -53,7 +49,7 @@ _SURFACE = "cli"
 _EVENT = "rsi.cli.command_executed"
 
 
-_READ_ONLY_COMMANDS = frozenset({"status", "organs", "consult", "proof", "retire-verify"})
+_READ_ONLY_COMMANDS = frozenset({"status", "organs", "consult", "proof"})
 _MUTATING_COMMANDS = frozenset(
     {
         "propose",
@@ -773,49 +769,6 @@ def _handle_retire_audit(args: argparse.Namespace) -> int:
     )
     _emit_output(payload, as_json=args.json, text=text)
     return EXIT_OK
-
-
-def _handle_retire_verify(args: argparse.Namespace) -> int:
-    input_path = Path(args.input_file) if args.input_file else None
-    if input_path is not None:
-        if not input_path.is_file():
-            payload = {"ok": False, "error": "input_file_missing", "reason": f"Missing file: {input_path.as_posix()}"}
-            _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
-            return EXIT_BAD_ARGS
-        try:
-            data = json.loads(input_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError) as exc:
-            payload = {"ok": False, "error": "invalid_json", "reason": str(exc)}
-            _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
-            return EXIT_BAD_ARGS
-        if isinstance(data, list):
-            report = verify_retire_batch(data, now_utc=args.now_utc)
-        elif isinstance(data, Mapping):
-            report = verify_retire_candidate(
-                target=str(data.get("target") or args.target or ""),
-                leases=data.get("leases") or (),
-                tombstone=data.get("tombstone"),
-                now_utc=data.get("now_utc", args.now_utc),
-                candidate_id=str(data.get("candidate_id") or ""),
-            )
-        else:
-            payload = {"ok": False, "error": "invalid_input", "reason": "Input JSON must be an object or array."}
-            _emit_output(payload, as_json=args.json, text=payload["reason"], stream=sys.stderr if not args.json else sys.stdout)
-            return EXIT_BAD_ARGS
-    else:
-        tombstone: Any = Path(args.tombstone_file) if args.tombstone_file else None
-        report = verify_retire_candidate(
-            target=str(args.target or ""),
-            leases=(),
-            tombstone=tombstone,
-            now_utc=args.now_utc,
-        )
-
-    passed = bool(report.get("passed", False))
-    payload = {"ok": passed, "command": "retire-verify", **report}
-    text = f"retire-verify {'ok' if passed else 'fail'} | digest={report.get('digest', '')}"
-    _emit_output(payload, as_json=args.json, text=text, stream=sys.stdout if (passed or args.json) else sys.stderr)
-    return EXIT_OK if passed else EXIT_FAILURE
 
 
 _SAFE_MUTATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -2555,19 +2508,6 @@ def _build_parser() -> _RsiArgumentParser:
     p_retire.add_argument("--stale-days", type=int, default=30)
     p_retire.add_argument("--json", action="store_true")
     p_retire.set_defaults(handler=_handle_retire_audit)
-
-    p_retire_verify = sub.add_parser(
-        "retire-verify",
-        help="Verify retire candidate(s) against active-lease and tombstone guards.",
-    )
-    p_retire_verify.add_argument("--target", default="")
-    p_retire_verify.add_argument("--tombstone-file", default=None)
-    p_retire_verify.add_argument("--input-file", default=None)
-    p_retire_verify.add_argument("--now-utc", default=None)
-    p_retire_verify.add_argument("--repo-root", default=".")
-    p_retire_verify.add_argument("--ops-dir", default=None)
-    p_retire_verify.add_argument("--json", action="store_true")
-    p_retire_verify.set_defaults(handler=_handle_retire_verify)
 
     p_shadow = sub.add_parser("shadow-eval", help="Run shadow evaluation for a proposed mutation.")
     p_shadow.add_argument("--mutation-id", default=None)

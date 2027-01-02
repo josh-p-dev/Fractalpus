@@ -1,4 +1,3 @@
-# cli-only-intentional: reason=hv3-standalone-retire-verifier-cli-exposed expiry=2027-06-30
 """Standalone deterministic verifier for RSI retire safety & active-lease guards.
 
 Rejects premature retire calls referencing:

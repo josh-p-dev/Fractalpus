@@ -171,61 +171,43 @@ def test_batch_verification_aggregates_pass_and_fail() -> None:
     assert isinstance(batch["digest"], str) and len(batch["digest"]) == 64
 
 
-def test_live_entrypoint_cli_retire_verify_single_and_batch(
-    tmp_path: Path,
-    capsys: object,
-) -> None:
+def test_live_entrypoint_close_wave_verify_wave_retire_safety() -> None:
     import fractalpus.rsi as rsi_pkg
-    from fractalpus.rsi.cli import main as rsi_main
+    from fractalpus.bus.close_wave import verify_wave_retire_safety
 
     assert rsi_pkg.verify_retire_candidate is verify_retire_candidate
     assert rsi_pkg.verify_retire_batch is verify_retire_batch
 
-    tomb_file = tmp_path / "tomb.json"
-    tomb_file.write_text(json.dumps(_valid_tombstone()), encoding="utf-8")
+    ok_single = verify_wave_retire_safety(
+        {
+            "candidate_id": "ok-single",
+            "target": "rules/old_rule.md",
+            "leases": [],
+            "tombstone": _valid_tombstone(),
+        },
+        now_utc=NOW,
+    )
+    assert ok_single["passed"] is True
+    assert ok_single["violation_codes"] == []
 
-    rc_ok = rsi_main(
+    batch_report = verify_wave_retire_safety(
         [
-            "retire-verify",
-            "--target",
-            "rules/old_rule.md",
-            "--tombstone-file",
-            str(tomb_file),
-            "--now-utc",
-            NOW,
-            "--json",
-        ]
+            {
+                "candidate_id": "ok-1",
+                "target": "rules/old_rule.md",
+                "leases": [],
+                "tombstone": _valid_tombstone(),
+            },
+            {
+                "candidate_id": "bad-1",
+                "target": "rules/old_rule.md",
+                "leases": [{"status": "active", "holder": "w1"}],
+                "tombstone": _valid_tombstone(),
+            },
+        ],
+        now_utc=NOW,
     )
-    assert rc_ok == 0
-    out_ok = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
-    assert out_ok["command"] == "retire-verify"
-    assert out_ok["passed"] is True
-    assert out_ok["violation_codes"] == []
-
-    batch_file = tmp_path / "batch.json"
-    batch_file.write_text(
-        json.dumps(
-            [
-                {
-                    "candidate_id": "ok-1",
-                    "target": "rules/old_rule.md",
-                    "leases": [],
-                    "tombstone": _valid_tombstone(),
-                },
-                {
-                    "candidate_id": "bad-1",
-                    "target": "rules/old_rule.md",
-                    "leases": [{"status": "active", "holder": "w1"}],
-                    "tombstone": _valid_tombstone(),
-                },
-            ]
-        ),
-        encoding="utf-8",
-    )
-    rc_fail = rsi_main(["retire-verify", "--input-file", str(batch_file), "--now-utc", NOW, "--json"])
-    assert rc_fail == 1
-    out_fail = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
-    assert out_fail["passed"] is False
-    assert out_fail["total"] == 2
-    assert out_fail["failed_count"] == 1
-    assert "active_lease" in out_fail["results"][1]["violation_codes"]
+    assert batch_report["passed"] is False
+    assert batch_report["total"] == 2
+    assert batch_report["failed_count"] == 1
+    assert "active_lease" in batch_report["results"][1]["violation_codes"]

@@ -1,0 +1,116 @@
+namespace slot_cutover_s0
+
+test "eval_cutover covers every branch" {
+    let ok = eval_cutover("blue", 1u64, "green", 2u64, true)
+    assert(ok.ok)
+    assert(ok.accepted)
+    assert(ok.reason == "cutover_allowed")
+
+    let blank_active = eval_cutover("   ", 1u64, "green", 2u64, true)
+    assert(!blank_active.accepted)
+    assert(blank_active.reason == "invalid_slot")
+
+    let blank_target = eval_cutover("blue", 1u64, "", 2u64, true)
+    assert(!blank_target.accepted)
+    assert(blank_target.reason == "invalid_slot")
+
+    let same = eval_cutover("blue", 1u64, "blue", 2u64, true)
+    assert(!same.accepted)
+    assert(same.reason == "same_slot")
+
+    let unverified = eval_cutover("blue", 1u64, "green", 2u64, false)
+    assert(!unverified.accepted)
+    assert(unverified.reason == "staging_unverified")
+
+    let downgrade = eval_cutover("blue", 3u64, "green", 2u64, true)
+    assert(!downgrade.accepted)
+    assert(downgrade.reason == "epoch_downgrade")
+
+    let equal_epoch = eval_cutover("blue", 2u64, "green", 2u64, true)
+    assert(!equal_epoch.accepted)
+    assert(equal_epoch.reason == "non_monotonic_epoch")
+}
+
+test "eval_rollback covers every branch" {
+    let healthy = eval_rollback("green", 2u64, "blue", 1u64, true, true)
+    assert(healthy.ok)
+    assert(!healthy.rollback_needed)
+    assert(healthy.selected_slot == "green")
+    assert(healthy.selected_epoch == 2u64)
+    assert(healthy.reason == "healthy_no_rollback")
+
+    let blank_prev = eval_rollback("green", 2u64, "  ", 1u64, true, false)
+    assert(!blank_prev.rollback_needed)
+    assert(blank_prev.selected_slot == "")
+    assert(blank_prev.selected_epoch == 0u64)
+    assert(blank_prev.reason == "no_rollback_target")
+
+    let same_prev = eval_rollback("green", 2u64, "green", 1u64, true, false)
+    assert(!same_prev.rollback_needed)
+    assert(same_prev.selected_slot == "")
+    assert(same_prev.selected_epoch == 0u64)
+    assert(same_prev.reason == "no_rollback_target")
+
+    let unverified = eval_rollback("green", 2u64, "blue", 1u64, false, false)
+    assert(!unverified.rollback_needed)
+    assert(unverified.selected_slot == "")
+    assert(unverified.selected_epoch == 0u64)
+    assert(unverified.reason == "rollback_target_unverified")
+
+    let bad_epoch = eval_rollback("green", 2u64, "blue", 5u64, true, false)
+    assert(!bad_epoch.rollback_needed)
+    assert(bad_epoch.selected_slot == "")
+    assert(bad_epoch.selected_epoch == 0u64)
+    assert(bad_epoch.reason == "rollback_epoch_invalid")
+
+    let selected = eval_rollback("green", 2u64, "blue", 1u64, true, false)
+    assert(selected.rollback_needed)
+    assert(selected.selected_slot == "blue")
+    assert(selected.selected_epoch == 1u64)
+    assert(selected.reason == "rollback_selected")
+}
+
+test "eval_cutover_json parses valid payload and rejects empty or malformed" {
+    let ok_res = eval_cutover_json("{\"active_slot\":\"blue\",\"active_epoch\":1,\"target_slot\":\"green\",\"target_epoch\":2,\"staging_verified\":true}")
+    match ok_res {
+        .Ok(d) => {
+            assert(d.accepted)
+            assert(d.reason == "cutover_allowed")
+        },
+        .Err(_) => assert(false),
+    }
+
+    let empty_res = eval_cutover_json("   ")
+    match empty_res {
+        .Ok(_) => assert(false),
+        .Err(_) => assert(true),
+    }
+
+    let bad_res = eval_cutover_json("{\"other\":123}")
+    match bad_res {
+        .Ok(_) => assert(false),
+        .Err(_) => assert(true),
+    }
+}
+
+priv fn test_slot_cutover_s0_cli() -> u8 needs { std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
+test "cli version health self-test eval-cutover and eval-rollback" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert(run_cli_args(["--version"]) == 0u8)
+            assert(run_cli_args(["health"]) == 0u8)
+            assert(test_slot_cutover_s0_cli() == 0u8)
+            assert(run_cli_args(["eval-cutover", "--active-slot", "blue", "--active-epoch", "1", "--target-slot", "green", "--target-epoch", "2", "--staging-verified", "true"]) == 0u8)
+            assert(run_cli_args(["eval-rollback", "--active-slot", "green", "--active-epoch", "2", "--previous-slot", "blue", "--previous-epoch", "1", "--previous-verified", "true", "--health-ok", "false"]) == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "slot_cutover_s0 0.1.0"))
+            assert(std.text.contains(out, "\"package\":\"slot_cutover_s0\""))
+            assert(std.text.contains(out, "\"checks_passed\":5"))
+            assert(std.text.contains(out, "\"accepted\":true"))
+            assert(std.text.contains(out, "\"rollback_needed\":true"))
+        }
+    }
+}

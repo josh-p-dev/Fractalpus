@@ -39,6 +39,7 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"budget_ledger_s0\""))
     assert(std.text.contains(out, "\"backpressure_s0\""))
     assert(std.text.contains(out, "\"quorum_fence_s0\""))
+    assert(std.text.contains(out, "\"slot_cutover_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"pending_modules\":[]"))
@@ -108,6 +109,7 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"budget_ledger_s0\""))
     assert(std.text.contains(out, "\"backpressure_s0\""))
     assert(std.text.contains(out, "\"quorum_fence_s0\""))
+    assert(std.text.contains(out, "\"slot_cutover_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"fallback_commands\":[]"))
@@ -308,6 +310,7 @@ test "stdio capture run_cli self-test json" {
             try {
                 assert(smoke_backpressure_s0())
                 assert(smoke_quorum_fence_s0())
+                assert(smoke_slot_cutover_s0())
                 let code = run_cli(["self-test", "--json"])?
                 assert(code == 0 || code == 1)
                 let out = std.sys.Stdio.Capture.stdout_text()?

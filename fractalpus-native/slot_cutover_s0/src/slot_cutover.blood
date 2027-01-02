@@ -1,0 +1,222 @@
+namespace slot_cutover_s0
+
+// Pure-Blood S0 deterministic atomic slot-cutover and monotonic epoch guard.
+//
+// Cutover decision rules (evaluated in order):
+//   active_slot blank || target_slot blank -> reject ("invalid_slot")
+//   target_slot == active_slot             -> reject ("same_slot")
+//   !staging_verified                      -> reject ("staging_unverified")
+//   target_epoch < active_epoch            -> reject ("epoch_downgrade")
+//   target_epoch == active_epoch           -> reject ("non_monotonic_epoch")
+//   otherwise                              -> accept ("cutover_allowed")
+//
+// Rollback decision rules (evaluated in order):
+//   health_ok                                   -> no rollback, select active ("healthy_no_rollback")
+//   previous_slot blank || == active_slot       -> no rollback, empty target ("no_rollback_target")
+//   !previous_verified                          -> no rollback, empty target ("rollback_target_unverified")
+//   previous_epoch > active_epoch               -> no rollback, empty target ("rollback_epoch_invalid")
+//   otherwise                                   -> rollback, select previous ("rollback_selected")
+//
+// Zero invented concurrency caps or static worker limits. Zero unsafe effects.
+
+@derive(Eq, Show, std.Json)
+pub struct CutoverDecision {
+    pub ok: bool,
+    pub engine: str,
+    pub active_slot: str,
+    pub active_epoch: u64,
+    pub target_slot: str,
+    pub target_epoch: u64,
+    pub staging_verified: bool,
+    pub accepted: bool,
+    pub reason: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RollbackDecision {
+    pub ok: bool,
+    pub engine: str,
+    pub active_slot: str,
+    pub active_epoch: u64,
+    pub previous_slot: str,
+    pub previous_epoch: u64,
+    pub previous_verified: bool,
+    pub health_ok: bool,
+    pub rollback_needed: bool,
+    pub selected_slot: str,
+    pub selected_epoch: u64,
+    pub reason: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SlotCutoverError {
+    pub ok: bool,
+    pub engine: str,
+    pub error_code: str,
+    pub error: str,
+}
+
+pub fn eval_cutover(
+    active_slot: str,
+    active_epoch: u64,
+    target_slot: str,
+    target_epoch: u64,
+    staging_verified: bool,
+) -> CutoverDecision {
+    let accepted = false
+    let reason = "invalid_slot"
+
+    if active_slot.trim().is_empty() || target_slot.trim().is_empty() {
+        accepted = false
+        reason = "invalid_slot"
+    } else if target_slot == active_slot {
+        accepted = false
+        reason = "same_slot"
+    } else if !staging_verified {
+        accepted = false
+        reason = "staging_unverified"
+    } else if target_epoch < active_epoch {
+        accepted = false
+        reason = "epoch_downgrade"
+    } else if target_epoch == active_epoch {
+        accepted = false
+        reason = "non_monotonic_epoch"
+    } else {
+        accepted = true
+        reason = "cutover_allowed"
+    }
+
+    CutoverDecision {
+        ok: true,
+        engine: "slot_cutover_s0",
+        active_slot: active_slot.clone(),
+        active_epoch,
+        target_slot: target_slot.clone(),
+        target_epoch,
+        staging_verified,
+        accepted,
+        reason,
+    }
+}
+
+pub fn eval_rollback(
+    active_slot: str,
+    active_epoch: u64,
+    previous_slot: str,
+    previous_epoch: u64,
+    previous_verified: bool,
+    health_ok: bool,
+) -> RollbackDecision {
+    let rollback_needed = false
+    let selected_slot = ""
+    let selected_epoch: u64 = 0u64
+    let reason = "healthy_no_rollback"
+
+    if health_ok {
+        rollback_needed = false
+        selected_slot = active_slot.clone()
+        selected_epoch = active_epoch
+        reason = "healthy_no_rollback"
+    } else if previous_slot.trim().is_empty() || previous_slot == active_slot {
+        rollback_needed = false
+        selected_slot = ""
+        selected_epoch = 0u64
+        reason = "no_rollback_target"
+    } else if !previous_verified {
+        rollback_needed = false
+        selected_slot = ""
+        selected_epoch = 0u64
+        reason = "rollback_target_unverified"
+    } else if previous_epoch > active_epoch {
+        rollback_needed = false
+        selected_slot = ""
+        selected_epoch = 0u64
+        reason = "rollback_epoch_invalid"
+    } else {
+        rollback_needed = true
+        selected_slot = previous_slot.clone()
+        selected_epoch = previous_epoch
+        reason = "rollback_selected"
+    }
+
+    RollbackDecision {
+        ok: true,
+        engine: "slot_cutover_s0",
+        active_slot: active_slot.clone(),
+        active_epoch,
+        previous_slot: previous_slot.clone(),
+        previous_epoch,
+        previous_verified,
+        health_ok,
+        rollback_needed,
+        selected_slot,
+        selected_epoch,
+        reason,
+    }
+}
+
+pub fn encode_cutover_json(decision: CutoverDecision) -> str {
+    std.json.encode(decision)
+}
+
+pub fn encode_rollback_json(decision: RollbackDecision) -> str {
+    std.json.encode(decision)
+}
+
+pub fn encode_error_json(error_code: str, error: str) -> str {
+    std.json.encode(SlotCutoverError {
+        ok: false,
+        engine: "slot_cutover_s0",
+        error_code: error_code.clone(),
+        error: error.clone(),
+    })
+}
+
+priv fn json_field_str_default(cursor: std.json.Cursor, name: str, fallback: str) -> str {
+    let field = cursor.field(name) catch {
+        std.json.Bad { .. } => return fallback.clone()
+    }
+    field.as_str() catch {
+        std.json.Bad { .. } => fallback.clone()
+    }
+}
+
+priv fn json_field_u64_default(cursor: std.json.Cursor, name: str, fallback: u64) -> u64 {
+    let field = cursor.field(name) catch {
+        std.json.Bad { .. } => return fallback
+    }
+    field.as_u64() catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+priv fn json_field_bool_default(cursor: std.json.Cursor, name: str, fallback: bool) -> bool {
+    let field = cursor.field(name) catch {
+        std.json.Bad { .. } => return fallback
+    }
+    field.as_bool() catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn eval_cutover_json(raw: str) -> Result<CutoverDecision, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("empty JSON payload")
+    }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let _probe = cursor.field("active_slot") catch {
+        std.json.Bad { .. } => {
+            let _probe2 = cursor.field("target_slot") catch {
+                std.json.Bad { .. } => return .Err("malformed JSON payload")
+            }
+            _probe2
+        }
+    }
+    let active_slot = json_field_str_default(cursor, "active_slot", "")
+    let active_epoch = json_field_u64_default(cursor, "active_epoch", 0u64)
+    let target_slot = json_field_str_default(cursor, "target_slot", "")
+    let target_epoch = json_field_u64_default(cursor, "target_epoch", 0u64)
+    let staging_verified = json_field_bool_default(cursor, "staging_verified", false)
+    .Ok(eval_cutover(active_slot, active_epoch, target_slot, target_epoch, staging_verified))
+}

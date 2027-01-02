@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1732,3 +1732,337 @@ class NativeBinaryInstaller:
                 },
             )
         return (None, result)
+
+
+# ---------------------------------------------------------------------------
+# SING-7A: Single content-addressed native binary store, pointer swap & GC
+# ---------------------------------------------------------------------------
+
+_CONTENT_ADDRESSED_SHA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CONTENT_ADDRESSED_FILE_RE = re.compile(
+    r"^fractalpus-native\.(?P<sha>[A-Za-z0-9][A-Za-z0-9._-]*?)(?P<ext>\.exe)?$"
+)
+_POINTER_FILENAME = "fractalpus-native.current"
+
+
+def _is_windows_platform(platform_name: str | None) -> bool:
+    if platform_name is not None:
+        return platform_name.strip().lower().startswith("win")
+    return os.name == "nt"
+
+
+def _resolve_store_home(
+    *,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | str | None = None,
+    is_win: bool = False,
+) -> Path:
+    if home_dir is not None:
+        return Path(home_dir)
+    effective_env: Mapping[str, str] = os.environ if env is None else env
+    raw = (
+        (effective_env.get("USERPROFILE") or effective_env.get("HOME"))
+        if is_win
+        else (effective_env.get("HOME") or effective_env.get("USERPROFILE"))
+    )
+    if raw and raw.strip():
+        return Path(raw.strip())
+    return Path.home()
+
+
+def resolve_content_addressed_store_dir(
+    store_dir: Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | str | None = None,
+    platform_name: str | None = None,
+) -> Path:
+    """Resolve the single content-addressed binary store directory.
+
+    Windows default: ``%LOCALAPPDATA%/fractalpus/bin``.
+    POSIX default: ``$XDG_DATA_HOME/fractalpus/bin`` or ``~/.local/share/fractalpus/bin``.
+    """
+    if store_dir is not None:
+        return Path(store_dir)
+    effective_env: Mapping[str, str] = os.environ if env is None else env
+    is_win = _is_windows_platform(platform_name)
+    if is_win:
+        local_appdata = effective_env.get("LOCALAPPDATA", "").strip()
+        if local_appdata:
+            return Path(local_appdata) / "fractalpus" / "bin"
+        home = _resolve_store_home(env=effective_env, home_dir=home_dir, is_win=True)
+        return home / "AppData" / "Local" / "fractalpus" / "bin"
+    xdg_data = effective_env.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        return Path(xdg_data) / "fractalpus" / "bin"
+    home = _resolve_store_home(env=effective_env, home_dir=home_dir, is_win=False)
+    return home / ".local" / "share" / "fractalpus" / "bin"
+
+
+def resolve_pointer_file_path(
+    pointer_path: Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | str | None = None,
+    platform_name: str | None = None,
+) -> Path:
+    """Resolve the atomic pointer file path (``~/.local/bin/fractalpus-native.current``)."""
+    if pointer_path is not None:
+        return Path(pointer_path)
+    is_win = _is_windows_platform(platform_name)
+    home = _resolve_store_home(env=env, home_dir=home_dir, is_win=is_win)
+    return home / ".local" / "bin" / _POINTER_FILENAME
+
+
+def content_addressed_binary_name(
+    sha: str,
+    *,
+    platform_name: str | None = None,
+) -> str:
+    """Return the versioned immutable filename ``fractalpus-native.<sha>[.exe]``."""
+    clean_sha = str(sha).strip()
+    if (
+        not clean_sha
+        or ".." in clean_sha
+        or not _CONTENT_ADDRESSED_SHA_RE.match(clean_sha)
+    ):
+        raise ValueError(f"Invalid content-addressed sha: {sha!r}.")
+    ext = ".exe" if _is_windows_platform(platform_name) else ""
+    return f"fractalpus-native.{clean_sha}{ext}"
+
+
+def _atomic_write_pointer(pointer: Path, target: Path) -> None:
+    """Atomically write ``target`` path into ``pointer`` via temp file + ``os.replace``."""
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = pointer.parent / f".tmp.{pointer.name}.{os.getpid()}.{secrets.token_hex(4)}"
+    try:
+        tmp_path.write_text(f"{target}\n", encoding="utf-8", newline="\n")
+        os.replace(tmp_path, pointer)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_active_pointer_path(pointer: Path) -> Path | None:
+    try:
+        raw = pointer.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    target = Path(raw)
+    if not target.is_absolute():
+        target = pointer.parent / target
+    return target
+
+
+def gc_content_addressed_binaries(
+    *,
+    store_dir: Path | str | None = None,
+    keep_releases: int = 2,
+    pointer_path: Path | str | None = None,
+    active_path: Path | str | None = None,
+    dry_run: bool = False,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Prune old unreferenced content-addressed binaries while keeping recent/active ones.
+
+    ``keep_releases`` is caller-configurable (default ``2``). Locked files
+    (``PermissionError``, ``WinError 32``, ``EACCES``, ``EBUSY``) are skipped
+    gracefully without failing GC or install.
+    """
+    if keep_releases < 0:
+        raise ValueError(f"keep_releases must be >= 0, got {keep_releases}.")
+
+    resolved_store = resolve_content_addressed_store_dir(
+        store_dir,
+        env=env,
+        home_dir=home_dir,
+        platform_name=platform_name,
+    )
+    resolved_pointer = resolve_pointer_file_path(
+        pointer_path,
+        env=env,
+        home_dir=home_dir,
+        platform_name=platform_name,
+    )
+
+    pinned_keys: set[str] = set()
+    if active_path is not None:
+        pinned_keys.add(_slot_dedupe_key(Path(active_path)))
+    pointer_target = _read_active_pointer_path(resolved_pointer)
+    if pointer_target is not None:
+        pinned_keys.add(_slot_dedupe_key(pointer_target))
+
+    kept: list[str] = []
+    removed: list[str] = []
+    skipped_locked: list[str] = []
+    failed: list[dict[str, str]] = []
+    bytes_reclaimed = 0
+
+    candidates: list[tuple[int, str, Path, int]] = []
+    if resolved_store.is_dir():
+        try:
+            entries = list(resolved_store.iterdir())
+        except OSError as exc:
+            failed.append({"path": str(resolved_store), "error": f"{type(exc).__name__}: {exc}"})
+            entries = []
+        for entry in entries:
+            if not _CONTENT_ADDRESSED_FILE_RE.match(entry.name):
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+                st = entry.stat()
+            except OSError as exc:
+                failed.append({"path": str(entry), "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            candidates.append((st.st_mtime_ns, entry.name.lower(), entry, st.st_size))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    for idx, (_mtime_ns, _name_key, entry, size) in enumerate(candidates):
+        entry_str = str(entry)
+        entry_key = _slot_dedupe_key(entry)
+        if idx < keep_releases or entry_key in pinned_keys:
+            kept.append(entry_str)
+            continue
+        if dry_run:
+            removed.append(entry_str)
+            bytes_reclaimed += size
+            continue
+        try:
+            entry.unlink()
+        except OSError as exc:
+            if _is_locked_file_error(exc):
+                skipped_locked.append(entry_str)
+            else:
+                failed.append({"path": entry_str, "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            removed.append(entry_str)
+            bytes_reclaimed += size
+
+    return {
+        "ok": not failed,
+        "store_dir": str(resolved_store),
+        "keep_releases": keep_releases,
+        "dry_run": bool(dry_run),
+        "kept": kept,
+        "removed": removed,
+        "skipped_locked": skipped_locked,
+        "failed": failed,
+        "bytes_reclaimed": bytes_reclaimed,
+    }
+
+
+def install_content_addressed_binary(
+    source_binary: Path | str,
+    sha: str,
+    *,
+    store_dir: Path | str | None = None,
+    pointer_path: Path | str | None = None,
+    shim_path: Path | str | None = None,
+    keep_releases: int = 2,
+    run_gc: bool = False,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | str | None = None,
+    make_executable: bool = True,
+) -> dict[str, Any]:
+    """Install ``source_binary`` into the content-addressed store and atomically swap pointer.
+
+    Never overwrites an existing/in-use older ``<old_sha>`` binary, eliminating
+    Windows ``WinError 32`` lock storms during upgrades.
+    """
+    src_path = Path(source_binary)
+    if not src_path.is_file():
+        return {
+            "ok": False,
+            "sha": str(sha).strip(),
+            "reason": "source_binary_missing",
+            "binary_path": None,
+        }
+
+    resolved_store = resolve_content_addressed_store_dir(
+        store_dir,
+        env=env,
+        home_dir=home_dir,
+        platform_name=platform_name,
+    )
+    resolved_pointer = resolve_pointer_file_path(
+        pointer_path,
+        env=env,
+        home_dir=home_dir,
+        platform_name=platform_name,
+    )
+    dest_name = content_addressed_binary_name(sha, platform_name=platform_name)
+    dest_path = resolved_store / dest_name
+    resolved_store.mkdir(parents=True, exist_ok=True)
+
+    reused_existing = False
+    tmp_path: Path | None = None
+    try:
+        if dest_path.is_file():
+            reused_existing = True
+        else:
+            tmp_path = (
+                resolved_store / f".tmp.{dest_name}.{os.getpid()}.{secrets.token_hex(4)}"
+            )
+            shutil.copy2(src_path, tmp_path)
+            if make_executable and not _is_windows_platform(platform_name):
+                os.chmod(tmp_path, 0o755)
+            os.replace(tmp_path, dest_path)
+            tmp_path = None
+        _atomic_write_pointer(resolved_pointer, dest_path)
+    except (OSError, ValueError) as exc:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {
+            "ok": False,
+            "sha": str(sha).strip(),
+            "reason": f"install_failed:{type(exc).__name__}",
+            "error": str(exc),
+            "store_dir": str(resolved_store),
+            "binary_path": str(dest_path),
+            "pointer_path": str(resolved_pointer),
+        }
+
+    shim_result: dict[str, Any] | None = None
+    if shim_path is not None:
+        shim_result = replace_file_rename_aside(
+            dest_path,
+            shim_path,
+            make_executable=make_executable,
+        )
+
+    gc_result: dict[str, Any] | None = None
+    if run_gc:
+        gc_result = gc_content_addressed_binaries(
+            store_dir=resolved_store,
+            keep_releases=keep_releases,
+            pointer_path=resolved_pointer,
+            active_path=dest_path,
+            platform_name=platform_name,
+            env=env,
+            home_dir=home_dir,
+        )
+
+    return {
+        "ok": True,
+        "sha": str(sha).strip(),
+        "store_dir": str(resolved_store),
+        "binary_path": str(dest_path),
+        "pointer_path": str(resolved_pointer),
+        "reused_existing": reused_existing,
+        "sha256": sha256_file(dest_path),
+        "shim": shim_result,
+        "gc": gc_result,
+    }

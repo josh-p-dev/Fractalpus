@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import platform
+import subprocess
 import sys
 import time
 from collections.abc import Mapping
@@ -190,6 +191,39 @@ def _locate_blood_detailed(
     return None, None, checked
 
 
+_POINTER_FILENAME = "fractalpus-native.current"
+_STAMP_REL_PATH = Path(".ops") / "native_stamp.json"
+
+
+def pointer_file_path(
+    env: Mapping[str, str] | None = None,
+    platform_name: str | None = None,
+) -> Path | None:
+    """Return the atomic pointer file path (``~/.local/bin/fractalpus-native.current``)."""
+    effective_env: Mapping[str, str] = os.environ if env is None else env
+    is_win = _is_windows(platform_name)
+    home = _home_dir(effective_env, is_win)
+    if home is None:
+        return None
+    return home / ".local" / "bin" / _POINTER_FILENAME
+
+
+def _resolve_pointer_target(pointer: Path) -> Path | None:
+    """Read an atomic pointer file and return the target path if it exists on disk."""
+    try:
+        raw = pointer.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    target = Path(raw)
+    if not target.is_absolute():
+        target = pointer.parent / target
+    if _is_existing_file(target):
+        return target
+    return None
+
+
 def _locate_native_detailed(
     env: Mapping[str, str] | None = None,
     repo_root: Path | str | None = None,
@@ -213,6 +247,13 @@ def _locate_native_detailed(
         if _is_existing_file(p):
             return p, "path", checked
 
+    pointer = pointer_file_path(env=effective_env, platform_name=platform_name)
+    if pointer is not None:
+        checked.append(str(pointer))
+        target = _resolve_pointer_target(pointer)
+        if target is not None:
+            return target, "pointer_file", checked
+
     for p in _native_repo_candidates(root, is_win):
         checked.append(str(p))
         if _is_existing_file(p):
@@ -224,6 +265,157 @@ def _locate_native_detailed(
             return p, "install_dir", checked
 
     return None, None, checked
+
+
+def load_native_stamp(
+    repo_root: Path | str | None = None,
+    *,
+    stamp_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Load ``.ops/native_stamp.json`` (or ``stamp_path``), returning ``None`` if absent/invalid."""
+    path = Path(stamp_path) if stamp_path is not None else (_resolve_repo_root(repo_root) / _STAMP_REL_PATH)
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def evaluate_native_stamp_drift(
+    expected_stamp: Mapping[str, Any] | None,
+    actual_version: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Pure, zero-subprocess comparison of expected stamp vs. actual version receipt."""
+    expected_out = dict(expected_stamp) if isinstance(expected_stamp, Mapping) else None
+    actual_out = dict(actual_version) if isinstance(actual_version, Mapping) else None
+    reasons: list[str] = []
+
+    if not expected_out:
+        reasons.append("missing_expected_stamp")
+    if not actual_out:
+        reasons.append("missing_actual_version")
+
+    if expected_out and actual_out:
+        for field in ("git_sha", "verb_digest"):
+            exp_val = str(expected_out.get(field) or "").strip()
+            act_val = str(actual_out.get(field) or "").strip()
+            if not exp_val:
+                reasons.append(f"missing_expected_{field}")
+            elif not act_val:
+                reasons.append(f"missing_actual_{field}")
+            elif exp_val != act_val:
+                reasons.append(f"{field}_mismatch:expected={exp_val}:actual={act_val}")
+
+        if "crate_count" in expected_out and "crate_count" in actual_out:
+            exp_cc = expected_out.get("crate_count")
+            act_cc = actual_out.get("crate_count")
+            if exp_cc != act_cc:
+                reasons.append(f"crate_count_mismatch:expected={exp_cc}:actual={act_cc}")
+
+    drifted = bool(reasons)
+    return {
+        "ok": not drifted,
+        "drifted": drifted,
+        "reasons": reasons,
+        "expected": expected_out,
+        "actual": actual_out,
+    }
+
+
+def check_native_stamp_drift(
+    repo_root: Path | str | None = None,
+    *,
+    actual_version: Mapping[str, Any] | None = None,
+    stamp_path: Path | str | None = None,
+    binary_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    platform_name: str | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Opt-in doctor diagnostics helper for SHA + ``verb_digest`` drift.
+
+    Never called automatically by ``locate_blood``, ``locate_fractalpus_native``,
+    or ``locate_all``.
+    """
+    expected = load_native_stamp(repo_root=repo_root, stamp_path=stamp_path)
+    if expected is None:
+        return {
+            "ok": False,
+            "drifted": True,
+            "reasons": ["missing_stamp_file"],
+            "expected": None,
+            "actual": dict(actual_version) if isinstance(actual_version, Mapping) else None,
+        }
+
+    if actual_version is not None:
+        return evaluate_native_stamp_drift(expected, actual_version)
+
+    target_bin = (
+        Path(binary_path)
+        if binary_path is not None
+        else locate_fractalpus_native(env=env, repo_root=repo_root, platform_name=platform_name)
+    )
+    if target_bin is None:
+        return {
+            "ok": False,
+            "drifted": True,
+            "reasons": ["binary_not_found"],
+            "expected": expected,
+            "actual": None,
+        }
+
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+    }
+    if _is_windows(platform_name):
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if creationflags:
+            run_kwargs["creationflags"] = creationflags
+
+    try:
+        proc = subprocess.run([str(target_bin), "version", "--json"], check=False, **run_kwargs)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "ok": False,
+            "drifted": True,
+            "reasons": [f"version_probe_failed:{type(exc).__name__}"],
+            "expected": expected,
+            "actual": None,
+        }
+
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "drifted": True,
+            "reasons": [f"version_probe_nonzero_exit:{proc.returncode}"],
+            "expected": expected,
+            "actual": None,
+        }
+
+    try:
+        parsed_actual = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError:
+        return {
+            "ok": False,
+            "drifted": True,
+            "reasons": ["version_probe_invalid_json"],
+            "expected": expected,
+            "actual": None,
+        }
+    if not isinstance(parsed_actual, dict):
+        return {
+            "ok": False,
+            "drifted": True,
+            "reasons": ["version_probe_invalid_payload"],
+            "expected": expected,
+            "actual": None,
+        }
+    return evaluate_native_stamp_drift(expected, parsed_actual)
 
 
 def locate_blood(

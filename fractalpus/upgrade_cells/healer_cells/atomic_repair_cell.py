@@ -66,9 +66,8 @@ def write_bytes_atomic(
             os.fsync(handle.fileno())
         last_exc: BaseException | None = None
         for attempt in range(1, attempts + 1):
-            if expected_bytes is not None:
-                if path.read_bytes() != expected_bytes:
-                    raise RuntimeError("concurrent_modification_before_write")
+            if expected_bytes is not None and path.read_bytes() != expected_bytes:
+                raise RuntimeError("concurrent_modification_before_write")
             try:
                 facade.os.replace(tmp_path, path)
                 tmp_path = None
@@ -142,7 +141,7 @@ def remove_path_resilient(
                 "already_missing": False,
                 "attempts": attempt,
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - caller-supplied remove_fn may raise arbitrary errors
             if is_missing_path_error(exc):
                 if not target.exists() and not is_link(target):
                     return {
@@ -177,10 +176,8 @@ def remove_path_resilient(
                 and attempt < attempts
             ):
                 lock_callback_fired = True
-                try:
+                with contextlib.suppress(Exception):
                     on_lock_callback(exc)
-                except Exception:
-                    pass
             if attempt < attempts and retry_delay_s > 0:
                 facade.time.sleep(retry_delay_s)
 
@@ -292,7 +289,7 @@ def recycle_mcp_pids(
                         str(lp_cmd or "").strip(),
                         str(lp_start or "").strip(),
                     )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - injected process_lister may fail with arbitrary errors
             list_error = str(exc) or type(exc).__name__
             failed.append(pid)
             continue
@@ -312,7 +309,7 @@ def recycle_mcp_pids(
             continue
         try:
             ok = bool(killer(int(pid)))
-        except Exception:
+        except Exception:  # noqa: BLE001 - injected process_killer may fail with arbitrary errors
             ok = False
         if ok:
             recycled.append(pid)
@@ -349,8 +346,7 @@ def reconcile_ops_lockfile(
             return
         sibling = path if path.name.lower().endswith(".lock") else path.with_name(path.name + ".lock")
         sibling.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(sibling, "a+b")
-        try:
+        with open(sibling, "a+b") as fh:
             if os.name == "nt":
                 import msvcrt
 
@@ -378,8 +374,6 @@ def reconcile_ops_lockfile(
                         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
                     except OSError:
                         pass
-        finally:
-            fh.close()
 
     with _sibling_lock(lock_path):
         return reconcile_ops_lockfile_unlocked(
@@ -456,7 +450,7 @@ def reconcile_ops_lockfile_unlocked(
                 if isinstance(parsed_repo_receipt, dict):
                     receipt = parsed_repo_receipt
                     repo_scoped_receipt = True
-        except Exception:
+        except (OSError, ValueError, TypeError, ImportError):
             receipt = None
         if receipt is None:
             try:
@@ -473,7 +467,7 @@ def reconcile_ops_lockfile_unlocked(
                     ):
                         receipt = shared
                         repo_scoped_receipt = True
-            except Exception:
+            except (OSError, ValueError, TypeError, RuntimeError):
                 receipt = None
     else:
         try:
@@ -481,7 +475,7 @@ def reconcile_ops_lockfile_unlocked(
                 repo_root=root,
                 plugins_dir=Path(plugins_dir) if plugins_dir is not None else None,
             )
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError):
             receipt = None
 
     receipt_version_mismatch = False
@@ -541,10 +535,13 @@ def reconcile_ops_lockfile_unlocked(
                 if key in new_data and str(new_data.get(key) or "").strip() != auth_version:
                     changes[key] = {"old": new_data.get(key), "new": auth_version}
                     new_data[key] = auth_version
-    if head_sha:
-        if "commit_sha" in new_data and str(new_data.get("commit_sha") or "").strip() != head_sha:
-            changes["commit_sha"] = {"old": new_data.get("commit_sha"), "new": head_sha}
-            new_data["commit_sha"] = head_sha
+    if (
+        head_sha
+        and "commit_sha" in new_data
+        and str(new_data.get("commit_sha") or "").strip() != head_sha
+    ):
+        changes["commit_sha"] = {"old": new_data.get("commit_sha"), "new": head_sha}
+        new_data["commit_sha"] = head_sha
 
     drifted = bool(changes)
     if not drifted or dry_run:
@@ -757,7 +754,7 @@ def repair_hooks_json(
             canary_result = hook_canary_runner(hooks_path.parent)
             if not isinstance(canary_result, dict):
                 canary_result = {"ok": False, "error": "canary_returned_non_dict"}
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - caller-supplied hook_canary_runner may raise arbitrary errors
             canary_result = {"ok": False, "error": str(exc) or type(exc).__name__}
     else:
         try:
@@ -769,7 +766,7 @@ def repair_hooks_json(
             )
             if not isinstance(canary_result, dict):
                 canary_result = {"ok": False, "error": "canary_returned_non_dict"}
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - canary execution must fail closed into rollback
             canary_result = {"ok": False, "error": str(exc) or type(exc).__name__}
 
     canary_ok = bool(canary_result.get("ok", False))
@@ -813,7 +810,7 @@ def healer_upgrade_lock() -> Iterator[tuple[bool, Path, str | None]]:
         from scripts.upgrade_lock import default_upgrade_lock_path
 
         default_lock_path = Path(default_upgrade_lock_path())
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         default_lock_path = Path(tempfile.gettempdir()) / facade.DEFAULT_UPGRADE_LOCK_NAME
 
     lock_paths: list[Path] = [default_lock_path]

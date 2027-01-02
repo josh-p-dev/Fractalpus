@@ -173,7 +173,7 @@ def _run_post_heal_doctor(
             "counts": doc.get("counts") if isinstance(doc, dict) else None,
             "checks_count": len(checks) if isinstance(checks, list) else 0,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - doctor verification must record any failure in receipt
         summary = str(exc) or type(exc).__name__
         errors.append(f"doctor_check_failed:{summary}")
         return {
@@ -224,7 +224,7 @@ def heal_dirty_install(
             repo_root=resolved_repo,
             plugins_dir=resolved_plugins,
         )
-    except Exception:
+    except (OSError, ValueError, TypeError, RuntimeError):
         receipt_for_mcp = None
     activated_utc = (
         str(receipt_for_mcp.get("activated_utc") or "").strip()

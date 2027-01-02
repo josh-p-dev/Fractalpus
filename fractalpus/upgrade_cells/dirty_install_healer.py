@@ -195,7 +195,7 @@ from fractalpus.upgrade_cells.stale_egg_info_eviction import (
 
 try:
     from fractalpus.doctor_cells.locks import _DEBRIS_RE as _PIP_DEBRIS_RE
-except Exception:
+except ImportError:
     _PIP_DEBRIS_RE = re.compile(
         r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*\.(?:dist-info|egg-info))$",
         re.IGNORECASE,
@@ -203,12 +203,12 @@ except Exception:
 
 try:
     from fractalpus.doctor_cells._common import DEFAULT_UPGRADE_LOCK_NAME
-except Exception:
+except ImportError:
     DEFAULT_UPGRADE_LOCK_NAME = "fractalpus-upgrade.lock"
 
 try:
     from fractalpus.doctor_cells.env_parity import LOCKFILE_VERSION_KEYS
-except Exception:
+except ImportError:
     LOCKFILE_VERSION_KEYS = (
         "installed_version",
         "version",

@@ -10,6 +10,7 @@ Handles:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -59,8 +60,8 @@ def parse_version_key(ver: str) -> Any:
 
         parsed = Version(text)
         return (1, parsed)
-    except Exception:
-        pass
+    except (ImportError, ValueError, TypeError):
+        parsed = None
     m = _SEMVER_KEY_RE.match(text)
     if not m:
         return (0, 0, 0, 0, -1, 0, text)
@@ -211,9 +212,12 @@ def discover_site_packages_dirs(
         if not raw:
             return
         p = Path(raw)
-        if isolate_home and allowed_roots:
-            if not any(is_path_under(p, root) for root in allowed_roots):
-                return
+        if (
+            isolate_home
+            and allowed_roots
+            and not any(is_path_under(p, root) for root in allowed_roots)
+        ):
+            return
         key = os.path.normcase(str(p))
         if key in seen:
             return
@@ -230,26 +234,24 @@ def discover_site_packages_dirs(
         )
         for sp in _site_packages_dirs(resolved_plugins):
             _add(sp)
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError):
+        _ = None
 
     try:
         paths = sysconfig.get_paths()
         _add(paths.get("purelib"))
         _add(paths.get("platlib"))
-    except Exception:
-        pass
+    except (OSError, KeyError, RuntimeError):
+        _ = None
 
     try:
         for sp in site.getsitepackages():
             _add(sp)
-    except Exception:
-        pass
+    except (AttributeError, OSError):
+        _ = None
 
-    try:
+    with contextlib.suppress(AttributeError, OSError):
         _add(site.getusersitepackages())
-    except Exception:
-        pass
 
     return out
 
@@ -324,9 +326,8 @@ def cmdline_matches_ownership(
                 return False
         return True
 
-    if proc_cwd and target_norm:
-        if normalize_scope_path(proc_cwd) == target_norm:
-            return True
+    if proc_cwd and target_norm and normalize_scope_path(proc_cwd) == target_norm:
+        return True
 
     exe_tok = extract_exe_token(cmdline)
     if exe_tok and interpreter_paths:
@@ -358,7 +359,7 @@ def list_stale_mcp_daemon_pids(
     lister = process_lister if process_lister is not None else facade._default_list_mcp_processes
     try:
         raw_procs = lister() or []
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - injected process_lister may fail with arbitrary errors
         return [], str(exc) or type(exc).__name__
 
     ownership_prefixes = build_ownership_prefixes(

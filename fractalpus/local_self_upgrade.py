@@ -1282,9 +1282,20 @@ def _load_upgrade_cell(module_name: str) -> Any:
 # Strangler-Fig cellular re-exports (BH-18B #9588) loaded BEFORE upgrade_cells/__init__.py
 # runs so sibling cells (activation_receipt, local_main_sync) find all symbols regardless
 # of import order.
-_plan_cell = _load_upgrade_cell("local_upgrade_plan")
-_apply_cell = _load_upgrade_cell("local_upgrade_apply")
-_verify_cell = _load_upgrade_cell("local_upgrade_verify")
+if "fractalpus.upgrade_cells" in sys.modules:
+    from fractalpus.upgrade_cells import (
+        local_upgrade_apply as _apply_cell,
+    )
+    from fractalpus.upgrade_cells import (
+        local_upgrade_plan as _plan_cell,
+    )
+    from fractalpus.upgrade_cells import (
+        local_upgrade_verify as _verify_cell,
+    )
+else:
+    _plan_cell = _load_upgrade_cell("local_upgrade_plan")
+    _apply_cell = _load_upgrade_cell("local_upgrade_apply")
+    _verify_cell = _load_upgrade_cell("local_upgrade_verify")
 
 _available_ram_mb = _plan_cell._available_ram_mb
 _cache_built_wheel = _plan_cell._cache_built_wheel

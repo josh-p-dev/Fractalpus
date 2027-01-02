@@ -14,9 +14,6 @@ import inspect
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
-
-import pytest
 
 from fractalpus import local_self_upgrade as lsu
 from fractalpus.upgrade_cells import (
@@ -135,9 +132,8 @@ def test_apply_cell_behavioral_smoke(tmp_path: Path) -> None:
     assert killed == [424242]
 
 
-def test_verify_cell_receipt_and_monkeypatch_compat(
+def test_verify_cell_receipt_and_public_git_boundary(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     receipt_file = tmp_path / ".ops" / "rsi" / "host_upgrade_receipts.jsonl"
     row = {
@@ -159,16 +155,49 @@ def test_verify_cell_receipt_and_monkeypatch_compat(
     assert Path(evt["event_path"]).is_file()
     assert evt["payload"]["event_type"] == "[SELF_UPGRADE_ACTIVATED]"
 
-    def _fake_git(repo_root: Path, *git_args: str, **_: Any) -> subprocess.CompletedProcess[str]:
-        if git_args == ("rev-parse", "--show-toplevel"):
-            return subprocess.CompletedProcess(["git", *git_args], 0, str(repo_root) + "\n", "")
-        if git_args == ("rev-parse", "--abbrev-ref", "HEAD"):
-            return subprocess.CompletedProcess(["git", *git_args], 0, "main\n", "")
-        if git_args == ("rev-parse", "HEAD"):
-            return subprocess.CompletedProcess(["git", *git_args], 0, "cafebabe" * 5 + "\n", "")
-        return subprocess.CompletedProcess(["git", *git_args], 0, "", "")
+    repo_dir = tmp_path / "mini_repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "5.22.0"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "checkout", "-B", "main"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "add", "pyproject.toml"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    expected_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
 
-    monkeypatch.setattr(lsu, "_run_git", _fake_git)
-    info = lsu.verify_local_main(tmp_path, require_main=True)
+    info = lsu.verify_local_main(repo_dir, require_main=True)
     assert info["branch"] == "main"
-    assert info["short_sha"] == "cafebabe"
+    assert info["merge_commit_sha"] == expected_sha
+    assert info["short_sha"] == expected_sha[:8]
+    assert info["is_source_checkout"] is False
+    assert isinstance(info["version"], str) and info["version"]

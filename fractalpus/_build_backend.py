@@ -235,6 +235,15 @@ def _iter_plugin_files(repo_root: Path) -> list[tuple[str, Path]]:
         if abs_path.is_file() and not _is_excluded_file(abs_path.name):
             collected[rel_doc] = abs_path
 
+    # Dynamically bundle user-facing guide docs (e.g. docs/guide/EMERGENT-ONBOARDING.md)
+    # without hardcoding individual filenames.
+    guide_dir = repo_root / "docs" / "guide"
+    if guide_dir.is_dir():
+        for abs_path in sorted(guide_dir.glob("*.md")):
+            if abs_path.is_file() and not _is_excluded_file(abs_path.name):
+                rel_posix = abs_path.relative_to(repo_root).as_posix()
+                collected[rel_posix] = abs_path
+
     return sorted(collected.items(), key=lambda item: item[0])
 
 
@@ -423,67 +432,70 @@ def build_sdist(
         top_prefix: str | None = None
         seen_names: set[str] = set()
 
-        with tarfile.open(sdist_path, "r:gz") as src_tf, open(tmp_path, "wb") as raw_out:
-            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz_out:
-                with tarfile.open(fileobj=gz_out, mode="w", format=tarfile.PAX_FORMAT) as dst_tf:
-                    for member in src_tf.getmembers():
-                        norm_name = _normalize_tar_name(member.name)
-                        if not norm_name:
-                            continue
-                        parts = tuple(p for p in norm_name.split("/") if p)
-                        if not parts:
-                            continue
-                        if top_prefix is None:
-                            top_prefix = parts[0]
-                        rel_parts = parts[1:] if parts[0] == top_prefix else parts
-                        if _should_exclude_sdist_member(rel_parts):
-                            continue
-                        if norm_name in seen_names:
-                            continue
+        with (
+            tarfile.open(sdist_path, "r:gz") as src_tf,
+            open(tmp_path, "wb") as raw_out,
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz_out,
+            tarfile.open(fileobj=gz_out, mode="w", format=tarfile.PAX_FORMAT) as dst_tf,
+        ):
+            for member in src_tf.getmembers():
+                norm_name = _normalize_tar_name(member.name)
+                if not norm_name:
+                    continue
+                parts = tuple(p for p in norm_name.split("/") if p)
+                if not parts:
+                    continue
+                if top_prefix is None:
+                    top_prefix = parts[0]
+                rel_parts = parts[1:] if parts[0] == top_prefix else parts
+                if _should_exclude_sdist_member(rel_parts):
+                    continue
+                if norm_name in seen_names:
+                    continue
 
-                        clean_info = tarfile.TarInfo(name=norm_name)
-                        clean_info.type = member.type
-                        clean_info.mode = member.mode
-                        clean_info.uid = 0
-                        clean_info.gid = 0
-                        clean_info.uname = ""
-                        clean_info.gname = ""
-                        clean_info.mtime = member.mtime
-                        clean_info.linkname = member.linkname
-                        clean_info.size = member.size
+                clean_info = tarfile.TarInfo(name=norm_name)
+                clean_info.type = member.type
+                clean_info.mode = member.mode
+                clean_info.uid = 0
+                clean_info.gid = 0
+                clean_info.uname = ""
+                clean_info.gname = ""
+                clean_info.mtime = member.mtime
+                clean_info.linkname = member.linkname
+                clean_info.size = member.size
 
-                        if member.isfile():
-                            extracted = src_tf.extractfile(member)
-                            if extracted is None:
-                                continue
-                            data = extracted.read()
-                            clean_info.size = len(data)
-                            dst_tf.addfile(clean_info, io.BytesIO(data))
-                        elif member.isdir():
-                            clean_info.size = 0
-                            dst_tf.addfile(clean_info)
-                        else:
-                            dst_tf.addfile(clean_info)
+                if member.isfile():
+                    extracted = src_tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    data = extracted.read()
+                    clean_info.size = len(data)
+                    dst_tf.addfile(clean_info, io.BytesIO(data))
+                elif member.isdir():
+                    clean_info.size = 0
+                    dst_tf.addfile(clean_info)
+                else:
+                    dst_tf.addfile(clean_info)
 
-                        seen_names.add(norm_name)
+                seen_names.add(norm_name)
 
-                    prefix = top_prefix or default_prefix
-                    for rel_posix, abs_path in plugin_files:
-                        arcname = f"{prefix}/{rel_posix}"
-                        if arcname in seen_names:
-                            continue
-                        data = abs_path.read_bytes()
-                        info = tarfile.TarInfo(name=arcname)
-                        info.type = tarfile.REGTYPE
-                        info.mode = _REGULAR_FILE_MODE
-                        info.uid = 0
-                        info.gid = 0
-                        info.uname = ""
-                        info.gname = ""
-                        info.mtime = _TAR_MTIME
-                        info.size = len(data)
-                        dst_tf.addfile(info, io.BytesIO(data))
-                        seen_names.add(arcname)
+            prefix = top_prefix or default_prefix
+            for rel_posix, abs_path in plugin_files:
+                arcname = f"{prefix}/{rel_posix}"
+                if arcname in seen_names:
+                    continue
+                data = abs_path.read_bytes()
+                info = tarfile.TarInfo(name=arcname)
+                info.type = tarfile.REGTYPE
+                info.mode = _REGULAR_FILE_MODE
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.mtime = _TAR_MTIME
+                info.size = len(data)
+                dst_tf.addfile(info, io.BytesIO(data))
+                seen_names.add(arcname)
 
         os.replace(tmp_path, sdist_path)
     except Exception:

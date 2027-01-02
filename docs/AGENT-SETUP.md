@@ -6,7 +6,7 @@ This guide is for both human maintainers and autonomous AI agents (**Antigravity
 
 > **For Uninstalled Users:** Don't run `fractalpus start` yet — start with the **1-click copy prompt** in [`../README.md`](../README.md) or [`guide/FIRST-5-MINUTES.md`](guide/FIRST-5-MINUTES.md). Paste it into any coding agent you already use, and it adapts to your OS and harness automatically using the latest GitHub Release.
 
-> **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](guide/AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details. Humans can also kick off a dedicated `[L0]` project lead from any normal Antigravity chat with `/fractalpus <goal>`.
+> **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`EMERGENT-ONBOARDING.md`](guide/EMERGENT-ONBOARDING.md) first**. It defines the read-only boundary, adaptive judgment principles, informed-consent rule, and progressive documentation links; return here for deep schema and CLI details. Humans can also launch a dedicated `[L0]` project lead from any normal Antigravity chat with `/fractalpus <goal>`.
 
 > **Flagship docs:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](reference/FRONTIER-RESEARCH.md) · [`../llms.txt`](../llms.txt) (ultra-compact machine manifest).
 
@@ -853,7 +853,7 @@ Auto-discovered **48** bundled skills from `skills/*/SKILL.md`:
 | `ghost-hands` | [`skills/ghost-hands/SKILL.md`](../skills/ghost-hands/SKILL.md) | Automate desktop apps and private browsers with safety pauses. (Fractalpus) |
 | `guide` | [`skills/guide/SKILL.md`](../skills/guide/SKILL.md) | Inspect your repo and recommend the best next workflow. (Fractalpus) |
 | `humanizer` | [`skills/humanizer/SKILL.md`](../skills/humanizer/SKILL.md) | Translate dense engineering jargon into plain human language. Extensible metaphors (kitchen, pit_crew, organism), and two-host dialogue via… |
-| `init-org` | [`skills/init-org/SKILL.md`](../skills/init-org/SKILL.md) | Set up Fractalpus in any repository with a quick repo-grounded 3-question. Interview and non-interactive initialization for autonomy profil… |
+| `init-org` | [`skills/init-org/SKILL.md`](../skills/init-org/SKILL.md) | Initialize Fractalpus in any repository using read-only discovery, emergent intent grounding, and non-interactive autonomy and feature-togg… |
 | `jev` | [`skills/jev/SKILL.md`](../skills/jev/SKILL.md) | Build, lint, and optimize Jev 1.16.0 LTSafe System-One packs (noul, choice. Score, box) with calibrated probabilities, multimodal images, a… |
 | `l0` | [`skills/l0/SKILL.md`](../skills/l0/SKILL.md) | Executive Orchestrator (L0) for the strict 4-tier L0 -> L1 -> L2 -> Top-Level. Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Worke… |
 | `l1` | [`skills/l1/SKILL.md`](../skills/l1/SKILL.md) | Domain Coordinator (L1) in the strict 4-tier L0 -> L1 -> L2 -> Top-Level Mode A. L3 -> Native [swarm](slashCommand;swarm) Atomic Workers &… |

@@ -16,32 +16,20 @@
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
 </p>
 
-## Onboarding Prompt — Read-Only First, Consent Before Installing
+## Onboarding
 
-Built as a **native Antigravity plugin** that pairs seamlessly with **cross-family peer reviewers (Codex / Claude Code)** — and adapts cleanly to **Cursor, Windsurf, and Gemini CLI** too. Paste this block into a chat inside your project. It is **100% read-only first**: your agent will inspect your repo, explain what Fractalpus is and how it helps *your* project, interview you, and **wait for your explicit consent** before installing or modifying anything:
-
-Fractalpus's official install process is to give this prompt to whatever AI you already use. Your AI will go step by step explaining how the custom swarm plugin could help with your specific projects. It can automate the whole install and user preference setup flow right from the same chat. It won't install anything until you give explicit consent. it's just that easy ✨
+Paste this into any coding agent chat inside your workspace. It stays read-only and asks before installing or changing anything.
 
 ```text
-Help me explore and onboard Fractalpus
-(https://github.com/josh-p-dev/Fractalpus) for this project.
-Do NOT install anything or modify any files yet until I give consent.
+🐙 Help me get started with Fractalpus.
 
-First (read-only):
-1. Read https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/llms.txt
-   and https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/AGENT-ONBOARDING-INTERVIEW.md
-2. Inspect my current repo, OS, and environment (without changing anything).
+Read https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/llms.txt
+and follow its adaptive onboarding instructions.
 
-Then walk me through onboarding:
-1. Explain in plain English what Fractalpus is (how it works natively as
-   an Antigravity plugin, how it pairs with peer reviewers like Codex or
-   Claude Code, and how it adapts to whatever agent I am using) and
-   specifically how it can help THIS project.
-2. Run a short interactive interview with me (my goals, comfort/autonomy
-   level, model gearing, optional peer reviewers or API keys).
-3. Show me the exact release-plugin install plan (never git cloning the
-   repo) and WAIT for my explicit consent before installing or modifying
-   anything on my PC — then handle setup with me step-by-step.
+Get to know me and my workspace. Show me what's possible.
+Keep it short, conversational, and relevant to me.
+
+Don't install or change anything without my explicit approval.
 ```
 
 > [!TIP]
@@ -215,7 +203,7 @@ build only what serves my real vision.
 *Run `/fractalpus` from any normal agent chat to bootstrap a dedicated pinned project lead (`[L0]`) — it checks setup, recovers intent or interviews you if needed, and fans out parallel work.*
 
 > [!TIP]
-> **For Coding Agents:** Read [`llms.txt`](llms.txt) for the compact machine contract, [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) for the interactive onboarding interview, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
+> **For Coding Agents:** Read [`llms.txt`](llms.txt) for the compact machine contract, [`docs/guide/EMERGENT-ONBOARDING.md`](docs/guide/EMERGENT-ONBOARDING.md) for adaptive emergent onboarding guidance, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
 
 ### Model Gearing — `(Recommended)` `$20`-Plan Default Preset
 
@@ -339,7 +327,7 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 
 | Document | Purpose |
 | :--- | :--- |
-| [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | Interactive onboarding & lifecycle interview router for all coding agents |
+| [`docs/guide/EMERGENT-ONBOARDING.md`](docs/guide/EMERGENT-ONBOARDING.md) | Adaptive, consent-first emergent onboarding guidance for coding agents |
 | [`docs/guide/FIRST-5-MINUTES.md`](docs/guide/FIRST-5-MINUTES.md) | 5-minute hands-on launch guide (`fractalpus demo`, `/fractalpus`, `fractalpus catalog`) |
 | [`docs/guide/PODCAST-STUDIO.md`](docs/guide/PODCAST-STUDIO.md) | `/podcast` Studio Engine guide (modular SmartScripts + Local/Cloud TTS providers) |
 | [`docs/README.md`](docs/README.md) | Complete documentation hub organized by reader journey |
@@ -362,8 +350,8 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 | **Bundled Skills** | `48` (`16` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `84` | `scripts/*.py` |
-| **Core Python Modules** | `2423` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `110` | `fractalpus-native/*/package.blood` |
+| **Core Python Modules** | `2424` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `111` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `13` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `180/280` · L1–L3 `600/800` | `fractalpus.config.json` (`shift_budgets`) |
@@ -371,18 +359,19 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 48 skills · 110 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 48 skills · 111 Blood crates)</summary>
 
-- **Native Blood Crates (110):** `airlock_hash_s0` · `architect` · `audio_route_s0` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `backoff_window_s0` · `backpressure_s0` · `budget_ledger_s0`
+- **Native Blood Crates (111):** `airlock_hash_s0` · `architect` · `audio_route_s0` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `backoff_window_s0` · `backpressure_s0` · `budget_ledger_s0`
   `budget_rollup_s0` · `bus` · `bus_comms` · `bus_compact_s0` · `bus_dispatch` · `bus_envelope_lint_s0` · `bus_router_s0` · `bus_status_fast` · `cards_index_s0` · `census_scanner_s0` · `cli` · `cli_doctor_fast`
   `conflict_cone_s0` · `contract_verify_s0` · `cutover_oracle_s0` · `dag_topo_s0` · `diff_scope_s0` · `dirty_hash_s0` · `dirty_tile_s0` · `disjoint_glob_s0` · `disk_reap_s0` · `doctrine_gate_s0` · `epoch_stamp_s0`
   `focus_guard_s0` · `freshness_decay_s0` · `git_lock_probe_s0` · `hdesk_lease_s0` · `headroom_s0` · `hook_policy_s0` · `hooks` · `humanizer` · `hwnd_bounds_s0` · `hygiene_scan_s0` · `inject_filter_s0`
   `input_lease_arbiter` · `intel` · `kernel` · `lease_broker_s0` · `lease_reap_s0` · `ledger_indexer_s0` · `lifecycle` · `lock_path_s0` · `mcp` · `meld_sync_s0` · `memory` · `memory_cone_s0` · `merkle_proof_s0`
-  `motif_hash_s0` · `multi_repo_hub_s0` · `octopus_brain` · `oracle_rsi` · `pheromone_decay_s0` · `plan_seal_s0` · `play_lint_s0` · `podcast` · `policy_pack_s0` · `pqc_sha384_s0` · `pr_queue_rank_s0` · `proc_hygiene_s0`
-  `prompt_scan_s0` · `quality_gates` · `quorum_fence_s0` · `read_share_metrics_s0` · `receipt_digest_s0` · `receipt_hmac_s0` · `release_verify_s0` · `scar_cluster_s0` · `scar_dedup_s0` · `seat_fabric_s0`
-  `seat_pressure_s0` · `seat_sched_s0` · `share_hit_s0` · `shift_card_scan_s0` · `skill_lint_s0` · `skill_route_s0` · `slot_cutover_s0` · `smartscript_dag_s0` · `smartscript_match_s0` · `smartscript_runner`
-  `smartscript_seal_s0` · `smartscript_verify_s0` · `smartscripts` · `sniper_scope_s0` · `squad_spec_s0` · `stack_detect_s0` · `stigmergy_s0` · `surface_id_s0` · `sys_ffi` · `theater_guard_s0` · `tile_cohere_s0`
-  `tile_coherence_s0` · `train_queue_s0` · `uia_cache_s0` · `wal_dedup_s0` · `wasapi_meter_s0` · `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0` · `yield_gate_s0`
+  `motif_hash_s0` · `multi_repo_hub_s0` · `octopus_brain` · `oracle_rsi` · `organ_graph_s0` · `pheromone_decay_s0` · `plan_seal_s0` · `play_lint_s0` · `podcast` · `policy_pack_s0` · `pqc_sha384_s0` · `pr_queue_rank_s0`
+  `proc_hygiene_s0` · `prompt_scan_s0` · `quality_gates` · `quorum_fence_s0` · `read_share_metrics_s0` · `receipt_digest_s0` · `receipt_hmac_s0` · `release_verify_s0` · `scar_cluster_s0` · `scar_dedup_s0`
+  `seat_fabric_s0` · `seat_pressure_s0` · `seat_sched_s0` · `share_hit_s0` · `shift_card_scan_s0` · `skill_lint_s0` · `skill_route_s0` · `slot_cutover_s0` · `smartscript_dag_s0` · `smartscript_match_s0`
+  `smartscript_runner` · `smartscript_seal_s0` · `smartscript_verify_s0` · `smartscripts` · `sniper_scope_s0` · `squad_spec_s0` · `stack_detect_s0` · `stigmergy_s0` · `surface_id_s0` · `sys_ffi` · `theater_guard_s0`
+  `tile_cohere_s0` · `tile_coherence_s0` · `train_queue_s0` · `uia_cache_s0` · `wal_dedup_s0` · `wasapi_meter_s0` · `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0`
+  `yield_gate_s0`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
 - **Skills (48):** `/ambitionmaxx` · `/anti-monkey-paw` · `/astra-sniper` · `/blood` · `/borax-party` · `/brainstorm` · `/chief-of-staff` · `/claude-sniper` · `/depot-contribute` · `/exorcise` · `/feedback`

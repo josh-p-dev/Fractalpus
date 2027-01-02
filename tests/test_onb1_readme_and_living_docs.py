@@ -45,6 +45,19 @@ def _load_sync_module() -> ModuleType:
     return mod
 
 
+EXPECTED_PROMPT = (
+    "\U0001f419 Help me get started with Fractalpus.\n"
+    "\n"
+    "Read https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/llms.txt\n"
+    "and follow its adaptive onboarding instructions.\n"
+    "\n"
+    "Get to know me and my workspace. Show me what's possible.\n"
+    "Keep it short, conversational, and relevant to me.\n"
+    "\n"
+    "Don't install or change anything without my explicit approval."
+)
+
+
 def _first_prompt_block(markdown: str) -> tuple[int, str]:
     match = re.search(r"```text\r?\n(.*?)\r?\n```", markdown, flags=re.DOTALL)
     assert match is not None, "README.md must include a fenced ```text 1-click copy prompt"
@@ -77,25 +90,12 @@ def test_one_click_agent_prompt_appears_before_fractalpus_start() -> None:
     ]
     assert long_lines == [], f"README.md prompt has unwrapped lines > 78 chars: {long_lines}"
 
-    # Read-only first -> explain & interview -> explicit consent BEFORE install.
+    # Exact byte-for-byte adaptive onboarding prompt (read-only until explicit approval).
+    assert prompt_text == EXPECTED_PROMPT
     lower_prompt = prompt_text.lower()
-    assert "do not install anything or modify any files" in lower_prompt
-    assert "first (read-only):" in lower_prompt
     assert "llms.txt" in lower_prompt
-    assert "docs/guide/agent-onboarding-interview.md" in lower_prompt
-    assert "antigravity" in lower_prompt
-    assert "codex" in lower_prompt
-    assert "claude code" in lower_prompt
-    assert "never git cloning" in lower_prompt
-    assert "explicit consent" in lower_prompt
-
-    readonly_pos = lower_prompt.find("first (read-only):")
-    explain_pos = lower_prompt.find("explain in plain english")
-    interview_pos = lower_prompt.find("interactive interview")
-    consent_pos = lower_prompt.find("wait for my explicit consent")
-    setup_pos = lower_prompt.find("handle setup with me")
-    assert -1 not in (readonly_pos, explain_pos, interview_pos, consent_pos, setup_pos)
-    assert readonly_pos < explain_pos < interview_pos < consent_pos < setup_pos
+    assert "adaptive onboarding instructions" in lower_prompt
+    assert "don't install or change anything without my explicit approval" in lower_prompt
 
 
 def test_readme_has_zero_slash_command_leaks_and_zero_pip_install_fractalpus() -> None:
@@ -108,15 +108,9 @@ def test_readme_has_zero_slash_command_leaks_and_zero_pip_install_fractalpus() -
 
 def test_readme_explicitly_supports_all_six_harnesses() -> None:
     content = _read_readme()
-    _, prompt_text = _first_prompt_block(content)
 
     for harness in REQUIRED_HARNESSES:
         assert harness in content, f"README.md must explicitly mention {harness!r}"
-
-    for core in ("Antigravity", "Codex", "Claude Code"):
-        assert core in prompt_text, (
-            f"Onboarding prompt must explicitly name {core!r}"
-        )
 
 
 def test_readme_uses_github_release_install_and_bold_value_proposition() -> None:

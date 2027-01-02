@@ -206,7 +206,7 @@ def test_warm_start_formatter_handles_optional_tools_without_jargon() -> None:
         next_steps=[{"command": "fractalpus status", "why": "Check workspace health."}],
         harness={"id": "codex", "label": "Codex", "tip": "Ask Codex to get started."},
     )
-    assert "Welcome to Fractalpus" in text
+    assert "Fractalpus — Post-Install Quickstart & Readiness Check" in text
     assert "Codex" in text
     assert "Ready now: GitHub CLI (gh)" in text
     assert "Not installed (optional): Blood Runtime" in text

@@ -15,6 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from .pixel_audio_evidence_verifier import (
+    compute_sha384_hex,
+    verify_media_evidence_receipt,
+)
 from .types import (
     assert_privacy_safe_path,
     scrub_local_path,
@@ -295,6 +299,7 @@ class DeliverableVerificationReceipt:
     asset_refs: tuple[str, ...]
     summary: str
     schema_version: str = DELIVERABLE_SCHEMA_VERSION
+    evidence_sha384: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a privacy-scrubbed JSON-compatible dictionary."""
@@ -310,6 +315,7 @@ class DeliverableVerificationReceipt:
                 "failure_reasons": list(self.failure_reasons),
                 "asset_refs": list(self.asset_refs),
                 "summary": self.summary,
+                "evidence_sha384": self.evidence_sha384,
             }
         )
 
@@ -761,6 +767,26 @@ def verify_deliverable_pair(
         ok = True
 
     safe_reasons = tuple(scrub_local_path(r) for r in reasons)
+    evidence_parts: list[bytes] = []
+    if pixel is not None:
+        if isinstance(pixel, (bytes, bytearray)):
+            evidence_parts.append(bytes(pixel))
+        else:
+            px_path = Path(pixel)
+            if px_path.is_file():
+                try:
+                    evidence_parts.append(px_path.read_bytes())
+                except OSError:
+                    pass
+    if audio is not None:
+        au_path = Path(audio)
+        if au_path.is_file():
+            try:
+                evidence_parts.append(au_path.read_bytes())
+            except OSError:
+                pass
+    evidence_sha384 = compute_sha384_hex(b"".join(evidence_parts)) if evidence_parts else None
+
     summary = (
         f"PASS: deliverable pair verified ({', '.join(refs)})."
         if ok and status == "PASS"
@@ -776,6 +802,7 @@ def verify_deliverable_pair(
         failure_reasons=safe_reasons,
         asset_refs=tuple(scrub_local_path(r) for r in refs),
         summary=scrub_local_path(summary),
+        evidence_sha384=evidence_sha384,
     )
 
 
@@ -787,6 +814,7 @@ __all__ = [
     "PixelDeliverableResult",
     "verify_audio_deliverable",
     "verify_deliverable_pair",
+    "verify_media_evidence_receipt",
     "verify_pixel_deliverable",
     "verify_pixel_deliverable_bytes",
 ]

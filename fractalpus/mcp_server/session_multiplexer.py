@@ -20,9 +20,8 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from .http_transport import (
     LOOPBACK_HOST,
@@ -33,6 +32,9 @@ from .http_transport import (
     _validate_loopback_host,
 )
 from .server import JSONRPC_PARSE_ERROR, MCPServer, _error_response
+
+if TYPE_CHECKING:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN_BYTES_LEN = 48  # 384-bit entropy for SHA-384 / CNSA 2.0 alignment.
 DEFAULT_GRACE_SECONDS = 30.0
@@ -222,29 +224,35 @@ class SessionMultiplexer:
         return record
 
 
-class _MultiplexedLoopbackHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-    request_queue_size = 256
+def _make_multiplexed_server(
+    server_address: tuple[str, int],
+    handler_cls: type[BaseHTTPRequestHandler],
+    *,
+    mcp_server: MCPServer,
+    multiplexer: SessionMultiplexer,
+    allowed_origins: frozenset[str],
+) -> ThreadingHTTPServer:
+    from http.server import ThreadingHTTPServer
 
-    def __init__(
-        self,
-        server_address: tuple[str, int],
-        handler_cls: type[BaseHTTPRequestHandler],
-        *,
-        mcp_server: MCPServer,
-        multiplexer: SessionMultiplexer,
-        allowed_origins: frozenset[str],
-    ) -> None:
-        super().__init__(server_address, handler_cls)
-        self.mcp_server = mcp_server
-        self.multiplexer = multiplexer
-        self.allowed_origins = allowed_origins
+    class _MultiplexedLoopbackHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+        request_queue_size = 256
+
+        def __init__(self) -> None:
+            super().__init__(server_address, handler_cls)
+            self.mcp_server = mcp_server
+            self.multiplexer = multiplexer
+            self.allowed_origins = allowed_origins
+
+    return _MultiplexedLoopbackHTTPServer()
 
 
 def _make_multiplexed_handler() -> type[BaseHTTPRequestHandler]:
+    from http.server import BaseHTTPRequestHandler
+
     class MultiplexedMCPHTTPHandler(BaseHTTPRequestHandler):
-        server: _MultiplexedLoopbackHTTPServer
+        server: Any
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -393,7 +401,7 @@ class MultiplexedMCPHTTPTransport:
             for item in allowed_origins:
                 base_origins.add(_normalize_origin(item))
         self._allowed_origins = frozenset(base_origins)
-        self._httpd: _MultiplexedLoopbackHTTPServer | None = None
+        self._httpd: Any = None
         self._thread: threading.Thread | None = None
 
     @property
@@ -409,7 +417,7 @@ class MultiplexedMCPHTTPTransport:
     def start(self) -> MultiplexedMCPHTTPTransport:
         if self._httpd is not None:
             return self
-        httpd = _MultiplexedLoopbackHTTPServer(
+        httpd = _make_multiplexed_server(
             (self.host, self.requested_port),
             _make_multiplexed_handler(),
             mcp_server=self.mcp_server,

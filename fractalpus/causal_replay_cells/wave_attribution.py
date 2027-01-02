@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -71,6 +72,19 @@ _VALID_RSI_ACTIONS = frozenset(
         "hold_inconclusive",
     }
 )
+
+
+_DEFAULT_EVALUATE_ROUTING_POLICY_DR_OPE = evaluate_routing_policy_dr_ope
+
+
+def _resolve_dr_ope_fn() -> Any:
+    """Honor runtime monkeypatches of ``evaluate_routing_policy_dr_ope`` on facade or cell."""
+    facade = sys.modules.get("fractalpus.causal_replay")
+    if facade is not None:
+        facade_fn = getattr(facade, "evaluate_routing_policy_dr_ope", None)
+        if facade_fn is not None and facade_fn is not _DEFAULT_EVALUATE_ROUTING_POLICY_DR_OPE:
+            return facade_fn
+    return evaluate_routing_policy_dr_ope
 
 
 def _direction_from_shapley(shapley_value: float) -> str:
@@ -290,7 +304,7 @@ def attribute_wave_outcome(
             else:
                 primary_action = "default"
 
-            ope_res = evaluate_routing_policy_dr_ope(
+            ope_res = _resolve_dr_ope_fn()(
                 norm_traces,
                 {"default": primary_action},
                 baseline_value=baseline_outcome,

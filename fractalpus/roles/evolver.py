@@ -16,6 +16,10 @@ from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json, atomic_write_text
 from fractalpus.roles.outcomes import load_bandit_state, load_role_outcomes
+from fractalpus.roles.smartscript_roi_feedback import (
+    compute_smartscript_roi_metrics,
+    render_roi_smartscript_recommendations,
+)
 
 try:
     from fractalpus.roles import registry as _roles_registry  # type: ignore[import-not-found]
@@ -358,6 +362,7 @@ def evolve_role(
     rollback_cmd: str = "",
     touched_paths: Sequence[str] = (),
     max_chars: int = MAX_ROLE_CHARS,
+    recommended_smartscripts: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Shadow-verify and promote or reject a role evolution ``vN -> vN+1``.
 
@@ -450,6 +455,10 @@ def evolve_role(
         "bai": bai_result,
         "promoted_utc": _utc_iso(),
     }
+    if recommended_smartscripts:
+        receipt["recommended_smartscripts"] = [
+            dict(item) for item in recommended_smartscripts if isinstance(item, Mapping)
+        ]
 
     rendered = _render_role_markdown(new_fm, candidate_body)
     atomic_write_text(role_path, rendered)
@@ -546,14 +555,48 @@ def autophagy_prune(
     return {"pruned": pruned, "kept": kept}
 
 
+def recommend_role_smartscript_upgrades(
+    repo_root: pathlib.Path | str,
+    *,
+    ledger_path: pathlib.Path | str | None = None,
+    receipts_path: pathlib.Path | str | None = None,
+    min_invocations: int = 1,
+    min_effective_rate: float = 0.5,
+    top_n: int = 5,
+    max_chars: int = 400,
+) -> dict[str, Any]:
+    """Compute proven SmartScript ROI upgrades suitable for specialist role evolution."""
+    roi = compute_smartscript_roi_metrics(
+        repo_root,
+        ledger_path=ledger_path,
+        receipts_path=receipts_path,
+        min_invocations=min_invocations,
+        min_effective_rate=min_effective_rate,
+        top_n=top_n,
+    )
+    recommended = roi.get("recommended_smartscripts") or []
+    snippet = render_roi_smartscript_recommendations(recommended, max_chars=max_chars)
+    return {
+        "has_evidence": bool(roi.get("has_evidence")),
+        "total_skills_scored": int(roi.get("total_skills_scored") or 0),
+        "metrics": roi.get("metrics") or [],
+        "recommended_smartscripts": recommended,
+        "snippet": snippet,
+    }
+
+
 def maybe_evolve_roles(
     repo_root: pathlib.Path | str,
     *,
     now_utc: datetime | None = None,
+    ledger_path: pathlib.Path | str | None = None,
+    receipts_path: pathlib.Path | str | None = None,
 ) -> dict[str, Any]:
     """Amortized entry point invoked from retire telemetry.
 
-    Inspects bandit state for roles breaching scar/CI triggers and runs autophagy pruning.
+    Inspects bandit state for roles breaching scar/CI triggers, runs autophagy
+    pruning, and surfaces proven high-ROI SmartScript recommendations from the
+    capability ledger.
     """
     root = _resolve_repo_root(repo_root)
     bandit = load_bandit_state(root)
@@ -570,11 +613,19 @@ def maybe_evolve_roles(
             candidates.append(role_id)
 
     prune_summary = autophagy_prune(root, now_utc=now_utc)
+    roi_upgrades = recommend_role_smartscript_upgrades(
+        root,
+        ledger_path=ledger_path,
+        receipts_path=receipts_path,
+    )
     return {
         "ran": True,
         "evolution_candidates": sorted(candidates),
         "pruned_count": len(prune_summary.get("pruned") or []),
         "pruned": prune_summary.get("pruned") or [],
+        "smartscript_roi_has_evidence": bool(roi_upgrades["has_evidence"]),
+        "recommended_smartscripts": list(roi_upgrades["recommended_smartscripts"]),
+        "smartscript_upgrade_snippet": str(roi_upgrades["snippet"]),
     }
 
 

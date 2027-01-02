@@ -344,9 +344,36 @@ def _remove_linked_worktrees_and_branch(
 
 
 _GH_ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)")
+_GHA_LOG_PREFIX_RE = re.compile(
+    r"^(?:[^\t\r\n]*\t)*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\s+"
+)
+_GIT_REF_LINE_RE = re.compile(
+    r"^(?:"
+    r"\*\s+\[(?:new branch|new tag|new ref|updated|deleted|pruned|rejected)\]\s+"
+    r"|From\s+(?:https?://|ssh://|git@|file://)"
+    r"|\+?\s*[0-9a-f]{7,40}\.{2,3}[0-9a-f]{7,40}\s+\S+\s*->\s*\S+"
+    r"|HEAD is now at\s+[0-9a-f]{7,40}\b"
+    r"|Switched to (?:a new )?branch\s+"
+    r"|branch\s+'.+'\s+set up to track\s+"
+    r"|(?:[^\s]+\s+){0,3}->\s*origin/\S+\s*$"
+    r")"
+)
 _FAILING_LINE_RE = re.compile(
     r"(?i)(error|failed|failure|exception|traceback|assertionerror|fatal|timeout|exit code [1-9])"
 )
+
+
+def _strip_git_ref_lines(log_text: str) -> str:
+    """Drop git fetch/checkout ref-listing lines (including GHA timestamped lines)."""
+    if not log_text:
+        return ""
+    kept: list[str] = []
+    for raw_line in log_text.splitlines():
+        stripped = _GHA_LOG_PREFIX_RE.sub("", raw_line).strip()
+        if _GIT_REF_LINE_RE.match(stripped):
+            continue
+        kept.append(raw_line)
+    return "\n".join(kept)
 
 
 def _extract_failing_lines(log_text: str, *, limit: int = 20) -> list[str]:
@@ -1172,18 +1199,23 @@ def _fleet_ci_inspect_and_classify(
                 for c in failed_checks
             )
 
-    lower = log_text.lower()
+    filtered_log_text = _strip_git_ref_lines(log_text)
+    lower = filtered_log_text.lower()
     flaky_markers = (
         "timeout",
         "timed out",
+        "etimedout",
         "rate limit",
         "econnreset",
         "connection reset",
         "temporarily unavailable",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
     )
     is_flaky = any(m in lower for m in flaky_markers)
     classification = "flaky" if is_flaky else "deterministic"
-    failing_lines = _extract_failing_lines(log_text)
+    failing_lines = _extract_failing_lines(filtered_log_text)
     fallback_summary = (
         f"{classification} failure ({len(failing_lines)} key line(s)): {failing_lines[0]}"
         if failing_lines
@@ -1191,7 +1223,7 @@ def _fleet_ci_inspect_and_classify(
     )
     triage = _run_3gear_triage(
         task="ci-unblock root-cause triage",
-        context_text="\n".join(failing_lines) or log_text[:3500],
+        context_text="\n".join(failing_lines) or filtered_log_text[:3500],
         fallback_summary=fallback_summary,
         cwd=root,
     )

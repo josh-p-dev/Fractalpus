@@ -356,6 +356,34 @@ def _run_route_model_bounded(
     if "exc" in outcome:
         raise outcome["exc"]
     model, policy = outcome["result"]
+    if str(model or "").strip() and isinstance(policy, dict):
+        is_native_policy = _route_cache.is_verified_native_policy(policy)
+        sr = policy.get("selection_receipt") if isinstance(policy.get("selection_receipt"), dict) else None
+        fb_reason: str | None = None
+        if not is_native_policy:
+            raw_fb = str(policy.get("fallback_reason") or "").strip()
+            if not raw_fb and sr is not None:
+                raw_fb = str(sr.get("fallback_reason") or "").strip()
+            fb_reason = raw_fb or None
+        eff_sha = binary_sha256
+        if not eff_sha:
+            for src in (policy, sr, policy.get("wire_mesh")):
+                if isinstance(src, dict) and src.get("binary_sha256"):
+                    eff_sha = str(src["binary_sha256"]).strip().lower()
+                    break
+        _route_cache.append_routing_receipt(
+            cwd,
+            routing_engine="native" if is_native_policy else "python_fallback",
+            level=norm_bus_lvl,
+            role=pcp_role,
+            model=model,
+            gear=gear_key,
+            topology=str(sr.get("topology") or "") if sr is not None else "",
+            fallback_reason=fb_reason,
+            binary_sha256=eff_sha,
+            cache_hit=False,
+            source="single_prepare_live",
+        )
     if use_memo and memo_key is not None and str(model or "").strip():
         with _ROUTE_MEMO_LOCK:
             _ROUTE_MEMO_CACHE[memo_key] = (

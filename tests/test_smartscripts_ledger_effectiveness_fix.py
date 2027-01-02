@@ -45,17 +45,13 @@ def test_post_retire_noop_emits_no_receipt_and_failure_is_recorded(
         "run_post_retire_hooks",
         lambda **kwargs: {"ok": True},
     )
-    monkeypatch.setattr(
-        retire_mod,
-        "_record_closed_loop_retire_outcomes",
-        lambda **kwargs: {},
-    )
 
     retire_mod._run_post_retire_hooks(
         repo_root=tmp_path,
         ops_dir=ops_dir,
         retired_cids=[],
         dry_run=False,
+        context={"sync_sweeps": True},
     )
     receipts_path = ops_dir / "smartscripts" / "exec_receipts.jsonl"
     assert _read_jsonl(receipts_path) == []
@@ -71,6 +67,7 @@ def test_post_retire_noop_emits_no_receipt_and_failure_is_recorded(
         ops_dir=ops_dir,
         retired_cids=[],
         dry_run=False,
+        context={"sync_sweeps": True},
     )
     rows = _read_jsonl(receipts_path)
     assert len(rows) == 1
@@ -137,6 +134,7 @@ def test_direct_noop_and_legacy_bus_retire_receipts_suppressed(
         "skill_id": "retire-and-prune",
         "execution_id": "rp-good-1",
         "success": True,
+        "verified": True,
         "execution_mode": "live",
         "provenance": "live_execution",
         "tokens_saved_est": 120,
@@ -167,7 +165,7 @@ def test_ledger_over_1mb_retains_old_effective_records_and_warm_cache_fast(
         "state": "effective",
         "execution_id": "exec-early-1",
         "provenance": "live_execution",
-        "detail": {"success": True, "execution_mode": "live"},
+        "detail": {"success": True, "verified": True, "execution_mode": "live"},
     }
     filler_entry = {
         "ts_utc": "2026-01-02T00:00:00Z",
@@ -203,7 +201,7 @@ def test_ledger_over_1mb_retains_old_effective_records_and_warm_cache_fast(
         "state": "effective",
         "execution_id": "exec-early-2",
         "provenance": "live_execution",
-        "detail": {"success": True, "execution_mode": "live"},
+        "detail": {"success": True, "verified": True, "execution_mode": "live"},
     }
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(new_entry) + "\n")

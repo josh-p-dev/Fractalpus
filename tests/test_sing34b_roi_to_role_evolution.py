@@ -32,7 +32,7 @@ def _record(
     baseline_latency_ms: float = 4500.0,
     latency_ms: float = 500.0,
     execution_mode: str = "live",
-    provenance: str = "live",
+    provenance: str = "live_execution",
 ) -> None:
     receipt = {
         "skill_id": skill_id,
@@ -158,7 +158,7 @@ def test_real_execution_receipts_rank_by_roi_and_exclude_failing_skills(
 
     by_id = {m["skill_id"]: m for m in roi["metrics"]}
     ranked_ids = [m["skill_id"] for m in roi["metrics"]]
-    assert ranked_ids == ["fast-verify", "mid-helper", "flaky-skill", "broken-skill"]
+    assert ranked_ids == ["fast-verify", "mid-helper", "broken-skill", "flaky-skill"]
 
     fv = by_id["fast-verify"]
     assert fv["invoked"] == 3
@@ -171,18 +171,18 @@ def test_real_execution_receipts_rank_by_roi_and_exclude_failing_skills(
 
     mh = by_id["mid-helper"]
     assert mh["invoked"] == 2
-    assert mh["effective"] == 2
+    assert mh["effective"] == 1
     assert mh["verified"] == 1
-    assert mh["effective_rate"] == 1.0
-    assert mh["saved_tokens"] == 400
-    assert mh["saved_ms"] == 2000.0
+    assert mh["effective_rate"] == 0.5
+    assert mh["saved_tokens"] == 200
+    assert mh["saved_ms"] == 1000.0
 
     fl = by_id["flaky-skill"]
     assert fl["invoked"] == 3
-    assert fl["effective"] == 1
-    assert fl["effective_rate"] == round(1 / 3, 6)
-    assert fl["saved_tokens"] == 100
-    assert fl["saved_ms"] == 500.0
+    assert fl["effective"] == 0
+    assert fl["effective_rate"] == 0.0
+    assert fl["saved_tokens"] == 0
+    assert fl["saved_ms"] == 0.0
 
     br = by_id["broken-skill"]
     assert br["invoked"] == 2

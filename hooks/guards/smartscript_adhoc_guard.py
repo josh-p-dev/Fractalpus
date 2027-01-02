@@ -384,6 +384,20 @@ def _has_ops_or_config(ws_path: Path, *, allow_config: bool = False) -> bool:
     return False
 
 
+def _should_soften_deny(payload: Any, decision: Any) -> bool:
+    """Return True when a deny must soften to advisory so agents are never trapped."""
+    if str(getattr(decision, "mode", "advisory") or "advisory").strip().lower() != "enforce":
+        return True
+    if isinstance(payload, dict):
+        for flag in ("smartscript_ran", "after_smartscript", "partial_coverage", "smartscript_completed"):
+            if payload.get(flag) is True:
+                return True
+        raw_os = payload.get("objective_status")
+        if isinstance(raw_os, str) and raw_os.strip().lower() in {"partial", "blocked"}:
+            return True
+    return False
+
+
 def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """Standalone PreToolUse entrypoint for SmartScript ad-hoc shell interception."""
     harness_str = "antigravity"
@@ -418,6 +432,8 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         reason = str(getattr(decision, "reason", "") or "").strip()
 
         if action == "deny":
+            if _should_soften_deny(payload, decision):
+                return _format_advisory(reason, harness_str)
             return _format_deny(reason, harness_str)
         if action == "advisory":
             return _format_advisory(reason, harness_str)
@@ -478,7 +494,7 @@ def _handle_pre_tool_use(ctx: Any) -> dict[str, Any] | None:
         )
         action = str(getattr(decision, "action", "allow") or "allow").strip().lower()
         # run_phase stops on any response, including an advisory allow envelope.
-        if action != "deny":
+        if action != "deny" or _should_soften_deny(getattr(ctx, "payload", None), decision):
             return None
 
         reason = str(getattr(decision, "reason", "") or "").strip()

@@ -96,7 +96,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ),
     ProbeSpec(
         id="jev.gates_offline",
-        expected_level="LIVE_VERIFIED",
+        expected_level="OFFLINE_READY",
         budget_ms=25,
         failure_code="JEV_GATES_FAILED",
         remediation="Check scripts/jev_gates.py offline dry-run gate evaluation.",
@@ -128,7 +128,7 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ),
     ProbeSpec(
         id="memory.prior_art_consult",
-        expected_level="LIVE_VERIFIED",
+        expected_level="OFFLINE_READY",
         budget_ms=30,
         failure_code="PRIOR_ART_CONSULT_FAILED",
         remediation="Check scripts/graveyard_graph.py consult_prior_art(include_gh=False).",
@@ -293,7 +293,7 @@ NETWORK_PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ),
     ProbeSpec(
         id="network.blood_toolchain",
-        expected_level="LIVE_VERIFIED",
+        expected_level="CLI_REACHABLE",
         budget_ms=1800,
         failure_code="NETWORK_BLOOD_TOOLCHAIN_FAILED",
         remediation="Install the Blood toolchain or ensure 'blood' is on PATH.",
@@ -613,7 +613,7 @@ def _probe_jev_gates_offline(repo_root: Path, temp_dir: Path, env: dict[str, str
         ledger_path=ledger,
     )
     assert isinstance(res, dict)
-    return "LIVE_VERIFIED", "", ""
+    return "OFFLINE_READY", "", ""
 
 
 def _probe_jev_tile_search(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
@@ -699,7 +699,7 @@ def _probe_memory_prior_art_consult(repo_root: Path, temp_dir: Path, env: dict[s
     )
     assert isinstance(report, dict)
     assert len(report.get("graveyard_matches", report.get("matches", []))) >= 1
-    return "LIVE_VERIFIED", "", ""
+    return "OFFLINE_READY", "", ""
 
 
 def _probe_ops_org_vitals(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
@@ -811,17 +811,22 @@ def _probe_smartscript_pre_pr_verify(repo_root: Path, temp_dir: Path, env: dict[
         timeout_s=min(max(0.2, timeout_s), 1.5),
     )
     if timed_out:
-        return (
-            "TIMED_OUT",
-            "SMARTSCRIPT_EXEC_TIMEOUT",
-            f"SmartScript entrypoint {entry_rel} --help timed out.",
-        )
+        return "TIMED_OUT", "SMARTSCRIPT_EXEC_TIMEOUT", f"SmartScript entrypoint {entry_rel} --help timed out."
     if rc != 0:
-        return (
-            "FAILED",
-            "SMARTSCRIPT_EXEC_FAILED",
-            f"SmartScript entrypoint {entry_rel} --help exited {rc}.",
-        )
+        return "FAILED", "SMARTSCRIPT_EXEC_FAILED", f"SmartScript entrypoint {entry_rel} --help exited {rc}."
+    # --help alone only proves CLI_REACHABLE/AVAILABLE; execute without --help in isolated temp_dir.
+    run_timed_out, run_rc, _run_out, run_err = run_subprocess_with_timeout(
+        [sys.executable, "-B", "-S", str(entry_path)],
+        env=env,
+        cwd=temp_dir,
+        timeout_s=min(max(0.2, timeout_s), 1.5),
+    )
+    if run_timed_out:
+        return "AVAILABLE", "SMARTSCRIPT_REAL_EXEC_TIMEOUT", f"{entry_rel} passed --help only; real execution timed out."
+    if run_rc != 0:
+        tail = (run_err or "").strip().splitlines()
+        hint = f" ({tail[-1][:120]})" if tail else ""
+        return "FAILED", "SMARTSCRIPT_EXEC_FAILED", f"{entry_rel} passed --help but real execution exited {run_rc}{hint}."
     return "LIVE_VERIFIED", "", ""
 
 
@@ -1087,7 +1092,7 @@ def _probe_network_blood_toolchain(repo_root: Path, temp_dir: Path, env: dict[st
     if timed_out:
         return "TIMED_OUT", "BLOOD_TOOLCHAIN_TIMEOUT", f"blood --version timed out after {t_lim:.2f}s."
     if rc == 0:
-        return "LIVE_VERIFIED", "", ""
+        return "CLI_REACHABLE", "", "blood --version succeeded; compile/test execution not verified by version check."
     return "FAILED", f"BLOOD_EXIT_{rc}", f"blood --version exited with code {rc}."
 
 

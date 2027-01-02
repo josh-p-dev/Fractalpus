@@ -34,7 +34,7 @@ def _ensure_wheel_pkg_on_path(hooks_dir: Path) -> None:
     if (pkg_parent / "fractalpus" / "__init__.py").is_file():
         sp = str(pkg_parent)
         if sp not in sys.path:
-            sys.path.insert(0, sp)
+            sys.path = [sp, *sys.path]
 
 
 _ensure_wheel_pkg_on_path(_HOOKS_DIR)

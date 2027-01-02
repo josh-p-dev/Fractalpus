@@ -20,6 +20,9 @@ from typing import Any
 HONESTY_LEVELS: tuple[str, ...] = (
     "UNAVAILABLE",
     "PRESENT_ONLY",
+    "AVAILABLE",
+    "CLI_REACHABLE",
+    "OFFLINE_READY",
     "UNIT_VERIFIED",
     "LIVE_VERIFIED",
     "FAILED",

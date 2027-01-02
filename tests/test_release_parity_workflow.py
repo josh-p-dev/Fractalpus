@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 from types import ModuleType
 
 import pytest
-
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check_release_parity.py"
@@ -349,3 +348,69 @@ def test_feature_pr_count_regression_and_version_mismatch_still_fail_closed(
     assert ver_result["exit_code"] == 1
     assert ver_result["status"] == "mismatch"
     assert any(item["file"] == "docs/AGENT-SETUP.md" for item in ver_result["mismatches"])
+
+
+def _job_script_flags(job: dict, script_path: str) -> set[str]:
+    """Extract CLI flags passed to ``script_path`` across all parsed steps of a workflow job."""
+    import shlex
+
+    flags: set[str] = set()
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        run_cmd = step.get("run") or ""
+        for raw_line in run_cmd.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or script_path not in line:
+                continue
+            try:
+                tokens = shlex.split(line)
+            except ValueError:
+                tokens = line.split()
+            if script_path not in tokens:
+                continue
+            idx = tokens.index(script_path)
+            for tok in tokens[idx + 1 :]:
+                if tok.startswith("--"):
+                    flags.add(tok)
+    return flags
+
+
+def test_release_workflow_blocks_on_windows_live_gate_and_selftests() -> None:
+    yaml = pytest.importorskip("yaml")
+    workflow_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    parsed = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    assert isinstance(parsed, dict)
+    jobs = parsed.get("jobs") or {}
+
+    win_job = jobs.get("verify-windows-live-install-upgrade")
+    assert isinstance(win_job, dict), "Missing verify-windows-live-install-upgrade job"
+    assert win_job.get("runs-on") == "windows-latest"
+
+    release_job = jobs.get("release")
+    assert isinstance(release_job, dict), "Missing release job"
+    release_needs = release_job.get("needs") or []
+    if isinstance(release_needs, str):
+        release_needs = [release_needs]
+    assert {"verify-windows-live-install-upgrade"}.issubset(release_needs)
+
+    for job_name, job in (("verify-windows-live-install-upgrade", win_job), ("release", release_job)):
+        for script in ("scripts/gh_board.py", "hooks/guard_universal_safety.py"):
+            flags = _job_script_flags(job, script)
+            assert {"--self-test"}.issubset(flags), (
+                f"{job_name} must run {script} --self-test (got flags={sorted(flags)})"
+            )
+
+    gate_steps = [
+        step
+        for step in (win_job.get("steps") or [])
+        if isinstance(step, dict) and "install" in (step.get("name") or "").lower() and "swap" in (step.get("name") or "").lower()
+    ]
+    assert len(gate_steps) == 1, f"Expected 1 Windows live install/swap gate step, got {len(gate_steps)}"
+    gate_env = gate_steps[0].get("env") or {}
+    assert {"VERSION"}.issubset(gate_env)
+    gate_run = gate_steps[0].get("run") or ""
+    assert all(
+        sym in gate_run
+        for sym in ("empty_cwd", "FRACTALPUS_ROOT", "PLUGIN_ROOT", "PYTHONPATH", "_robocopy_mirror", "activate_staged_plugin")
+    )

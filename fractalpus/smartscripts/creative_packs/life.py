@@ -5,6 +5,7 @@ Zero third-party dependencies, zero network/LLM calls, and every output is
 derived strictly from real inputs, repository files, or upstream ports.
 """
 
+# cli-only-intentional: reason=On-demand user-invoked SmartScript pack dispatched via fractalpus smartscripts run / fractalpus.commands expiry=2027-07-01
 from __future__ import annotations
 
 import csv
@@ -644,6 +645,8 @@ def run_repo_onboarding_tutor(
         "ok": True,
         "pack_id": pack_id,
         "cost_tier": "s0_deterministic",
+        "scope": "local_repo_onboarding_artifacts",
+        "unverified_remaining": ["visual_browser_rendering", "interactive_slide_clicks"],
         "ports": {
             "HtmlArtifact": {
                 "title": tour_title,
@@ -659,6 +662,8 @@ def run_repo_onboarding_tutor(
             f"{total_commits} commits, {module_count} modules, {deck_slide_count} slides."
         ),
         "receipts": {
+            "scope": "local_repo_onboarding_artifacts",
+            "unverified_remaining": ["visual_browser_rendering", "interactive_slide_clicks"],
             "repo_root": str(root),
             "focus_path": focus_path,
             "total_commits": total_commits,
@@ -932,6 +937,8 @@ def run_voice_braindump_to_action(
         "ok": True,
         "pack_id": pack_id,
         "cost_tier": "s0_deterministic",
+        "scope": "text_extraction_only",
+        "unverified_remaining": ["audio_transcription", "task_tracker_sync"],
         "ports": {
             "DecisionList": {
                 "items": items,
@@ -946,6 +953,8 @@ def run_voice_braindump_to_action(
             f"workstream(s) (P0={priority_counts['P0']}, P1={priority_counts['P1']}, P2={priority_counts['P2']})."
         ),
         "receipts": {
+            "scope": "text_extraction_only",
+            "unverified_remaining": ["audio_transcription", "task_tracker_sync"],
             "source": source,
             "input_chars": len(raw_text),
             "filler_tokens_removed": filler_removed,
@@ -1296,6 +1305,8 @@ def run_meeting_or_video_to_playbook(
         "ok": True,
         "pack_id": pack_id,
         "cost_tier": "s0_deterministic",
+        "scope": "text_playbook_compilation",
+        "unverified_remaining": ["video_audio_transcription", "command_execution"],
         "ports": {
             "MarkdownBrief": md_brief,
         },
@@ -1304,6 +1315,8 @@ def run_meeting_or_video_to_playbook(
             f"{len(steps)} step(s), and {len(commands)} command hint(s)."
         ),
         "receipts": {
+            "scope": "text_playbook_compilation",
+            "unverified_remaining": ["video_audio_transcription", "command_execution"],
             "playbook_slug": slug,
             "source": source,
             "action_item_count": len(action_items),
@@ -1906,6 +1919,8 @@ def run_cross_app_pipeline(
         "ok": True,
         "pack_id": pack_id,
         "cost_tier": "s0_deterministic",
+        "scope": "local_data_pipeline",
+        "unverified_remaining": ["visual_browser_rendering", "external_app_sync"],
         "ports": {
             "HtmlArtifact": html_artifact,
             "MarkdownBrief": obsidian_md,
@@ -1915,6 +1930,8 @@ def run_cross_app_pipeline(
             f"({dataset['source_format']}) into visual HTML summary and Obsidian note."
         ),
         "receipts": {
+            "scope": "local_data_pipeline",
+            "unverified_remaining": ["visual_browser_rendering", "external_app_sync"],
             "source": dataset["source"],
             "source_format": dataset["source_format"],
             "row_count": dataset["row_count"],

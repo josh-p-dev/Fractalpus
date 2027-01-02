@@ -391,11 +391,144 @@ def compile_all_harnesses(
     return {name: TARGET_EMITTERS[name](normalized) for name in selected}
 
 
+_MANAGED_PREFIX_MARKERS: tuple[str, ...] = (
+    "hooks/guards/",
+    "fractalpus/hooks/",
+    "plugins/fractalpus/",
+    "fractalpus-hook",
+)
+
+
+def _derive_managed_command_markers() -> tuple[str, ...]:
+    """Derive Fractalpus-managed hook script markers dynamically from repo hooks and default spec."""
+    markers: set[str] = set(_MANAGED_PREFIX_MARKERS)
+    repo_root = Path(__file__).resolve().parents[2]
+    hooks_dir = repo_root / "hooks"
+    if hooks_dir.is_dir():
+        for py_file in hooks_dir.glob("*.py"):
+            if not py_file.name.startswith("_"):
+                markers.add(f"hooks/{py_file.name}".lower())
+    for entry in default_canonical_spec().hooks:
+        norm = _normalize_cmd(entry.command).lower()
+        for token in norm.split():
+            if token.startswith("hooks/") and token.endswith(".py"):
+                markers.add(token)
+    return tuple(sorted(markers))
+
+
+def _normalize_cmd(cmd: Any) -> str:
+    return str(cmd).strip().replace("\\", "/") if isinstance(cmd, str) else ""
+
+
+def _is_managed_command(cmd: str, compiled_commands: set[str]) -> bool:
+    norm = _normalize_cmd(cmd)
+    if not norm:
+        return False
+    if norm in compiled_commands:
+        return True
+    low = norm.lower()
+    return any(marker in low for marker in _derive_managed_command_markers())
+
+
+def _is_managed_hook_dict(obj: Mapping[str, Any], compiled_commands: set[str]) -> bool:
+    for owner_key in ("managed_by", "_managed_by", "owner"):
+        val = obj.get(owner_key)
+        if isinstance(val, str) and val.strip().lower() == "fractalpus":
+            return True
+    cmd = obj.get("command")
+    if isinstance(cmd, str) and _is_managed_command(cmd, compiled_commands):
+        return True
+    return False
+
+
+def _filter_user_hook_entry(entry: Any, compiled_commands: set[str]) -> Any | None:
+    """Return ``entry`` with Fractalpus-managed hooks removed, or ``None`` if fully managed."""
+    if not isinstance(entry, Mapping):
+        return entry
+    # Direct flat hook object (Antigravity, Cursor, Windsurf, or bare command object).
+    nested = entry.get("hooks")
+    if isinstance(nested, list):
+        kept_nested = [
+            item
+            for item in nested
+            if not (isinstance(item, Mapping) and _is_managed_hook_dict(item, compiled_commands))
+        ]
+        if not kept_nested:
+            return None
+        if len(kept_nested) != len(nested):
+            updated = dict(entry)
+            updated["hooks"] = kept_nested
+            return updated
+        return entry
+    if _is_managed_hook_dict(entry, compiled_commands):
+        return None
+    return entry
+
+
+def _collect_compiled_commands(compiled_hooks: Mapping[str, Any]) -> set[str]:
+    cmds: set[str] = set()
+    for entries in compiled_hooks.values():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            cmd = entry.get("command")
+            if isinstance(cmd, str) and cmd.strip():
+                cmds.add(_normalize_cmd(cmd))
+            nested = entry.get("hooks")
+            if isinstance(nested, list):
+                for item in nested:
+                    if isinstance(item, Mapping):
+                        icmd = item.get("command")
+                        if isinstance(icmd, str) and icmd.strip():
+                            cmds.add(_normalize_cmd(icmd))
+    return cmds
+
+
 def _merge_payload(existing: Mapping[str, Any] | None, compiled: Mapping[str, Any]) -> dict[str, Any]:
-    """Non-destructively merge compiled hook keys into existing user settings."""
+    """Non-destructively merge compiled Fractalpus hooks into existing user settings.
+
+    Replaces only Fractalpus-managed hook entries within each event array and
+    preserves 100% of user-authored hook entries (flat or nested matcher shape)
+    as well as unrelated top-level keys.
+    """
     merged: dict[str, Any] = dict(existing) if existing is not None else {}
     for key, value in compiled.items():
-        merged[key] = value
+        if key != "hooks" or not isinstance(value, Mapping):
+            merged[key] = value
+            continue
+        existing_hooks = merged.get("hooks")
+        if not isinstance(existing_hooks, Mapping):
+            merged["hooks"] = dict(value)
+            continue
+        compiled_commands = _collect_compiled_commands(value)
+        merged_hooks: dict[str, Any] = {}
+        # Preserve all existing events (stripping only Fractalpus-managed entries from events we also compile).
+        for event_name, event_entries in existing_hooks.items():
+            if not isinstance(event_entries, list):
+                merged_hooks[event_name] = event_entries
+                continue
+            if event_name in value:
+                kept = [
+                    filtered
+                    for item in event_entries
+                    if (filtered := _filter_user_hook_entry(item, compiled_commands)) is not None
+                ]
+                merged_hooks[event_name] = kept
+            else:
+                merged_hooks[event_name] = list(event_entries)
+        # Append newly compiled Fractalpus entries for each event (idempotent on repeat sync).
+        for event_name, compiled_entries in value.items():
+            if not isinstance(compiled_entries, list):
+                merged_hooks[event_name] = compiled_entries
+                continue
+            current = merged_hooks.get(event_name)
+            if isinstance(current, list):
+                merged_hooks[event_name] = [*current, *compiled_entries]
+            else:
+                merged_hooks[event_name] = list(compiled_entries)
+        merged["hooks"] = merged_hooks
     return merged
 
 

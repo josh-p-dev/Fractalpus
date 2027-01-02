@@ -162,6 +162,8 @@ def smartscript_ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "FRACTALPUS_EMERGENCY_DEBUG",
     ):
         monkeypatch.delenv(var, raising=False)
+    # Default mode is now "advisory" (EI-5); opt in explicitly to test enforce-mode rules.
+    monkeypatch.setenv("FRACTALPUS_ADHOC_INTERCEPTOR_MODE", "enforce")
     ws = _seed_smartscripts_workspace(tmp_path / "repo")
     yield ws
     clear_health_cache()

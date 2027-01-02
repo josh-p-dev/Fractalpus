@@ -173,7 +173,7 @@ BUILTIN_TOOL_DEFS: tuple[tuple[str, str, dict[str, Any], bool, tuple[str, ...], 
     ),
     (
         "fractalpus_smartscript_run",
-        "Inspect, dry-run validate, or execute a registered SmartScript with strict safety checks.",
+        "Inspect, dry-run validate, or execute a registered SmartScript with strict safety checks. A 0 exit code confirms only that its declared steps ran (operational_ok), not that the user's end-to-end objective is verified.",
         {
             "type": "object",
             "properties": {
@@ -264,7 +264,7 @@ BUILTIN_TOOL_DEFS: tuple[tuple[str, str, dict[str, Any], bool, tuple[str, ...], 
     ),
     (
         "fractalpus_do",
-        "Semantic door to route, compose, or execute Fractalpus intents via fractalpus.do_router.",
+        "Semantic door to route, compose, or execute Fractalpus intents via fractalpus.do_router. A 0 exit code confirms only that its declared steps ran (operational_ok), not that the user's end-to-end objective is verified.",
         {
             "type": "object",
             "properties": {

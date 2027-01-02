@@ -579,12 +579,27 @@ def build_action_time_capability_index_uncached(
             f"invoked={ledger_summary['invoked']}, "
             f"effective={ledger_summary['effective']}"
         )
-        if ledger_summary["effective"] > 0 and savings_summary.get("tokens_saved", 0) > 0:
+        savings_basis = str(savings_summary.get("savings_basis") or "").strip().lower()
+        if ledger_summary["effective"] > 0 and savings_basis == "measured_baseline" and (
+            savings_summary.get("tokens_saved", 0) > 0
+            or savings_summary.get("ms_saved", 0.0) > 0.0
+        ):
             ledger_hint += (
-                f" (saved ~{savings_summary['tokens_saved']} tok / "
+                f" (measured saved: {savings_summary['tokens_saved']} tok / "
                 f"{savings_summary['ms_saved']:.0f}ms / "
                 f"${savings_summary['usd_saved']:.4f})"
             )
+        elif ledger_summary["effective"] > 0 and savings_basis in ("estimated", "mixed") and (
+            savings_summary.get("tokens_saved", 0) > 0
+            or savings_summary.get("ms_saved", 0.0) > 0.0
+        ):
+            ledger_hint += (
+                f" (est. ~{savings_summary['tokens_saved']} tok / "
+                f"{savings_summary['ms_saved']:.0f}ms / "
+                f"${savings_summary['usd_saved']:.4f}; unverified baseline)"
+            )
+        else:
+            ledger_hint += " (savings: unmeasured)"
         decision_hints.append(ledger_hint)
     if active_peer_reviewers:
         decision_hints.append(

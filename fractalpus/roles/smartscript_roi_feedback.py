@@ -87,6 +87,7 @@ class SmartScriptRoiMetric:
     saved_ms: float
     saved_usd: float
     roi_score: float
+    savings_basis: str = "unmeasured"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,6 +100,7 @@ class SmartScriptRoiMetric:
             "saved_ms": self.saved_ms,
             "saved_usd": self.saved_usd,
             "roi_score": self.roi_score,
+            "savings_basis": self.savings_basis,
         }
 
 
@@ -144,6 +146,9 @@ def compute_smartscript_roi_metrics(
         saved_tokens = _safe_nonneg_int(raw_bucket.get("tokens_saved"))
         saved_ms = round(_safe_nonneg_float(raw_bucket.get("ms_saved")), 2)
         saved_usd = round(_safe_nonneg_float(raw_bucket.get("usd_saved")), 6)
+        raw_basis = str(raw_bucket.get("savings_basis") or "").strip().lower()
+        if not raw_basis:
+            raw_basis = "unmeasured" if (saved_tokens == 0 and saved_ms == 0.0) else "estimated"
         roi_score = _compute_roi_score(
             invoked=invoked,
             effective=effective,
@@ -162,6 +167,7 @@ def compute_smartscript_roi_metrics(
                 saved_ms=saved_ms,
                 saved_usd=saved_usd,
                 roi_score=roi_score,
+                savings_basis=raw_basis,
             )
         )
 
@@ -190,6 +196,7 @@ def compute_smartscript_roi_metrics(
         for m in metrics
         if m.invoked >= eff_min_invocations
         and m.effective >= 1
+        and m.verified >= 1
         and m.effective_rate >= eff_min_rate
         and m.roi_score > 0.0
     ]
@@ -223,6 +230,10 @@ def render_roi_smartscript_recommendations(
     for item in recommendations:
         if not isinstance(item, Mapping):
             continue
+        if item.get("quarantined") is True:
+            continue
+        if "verified" in item and _safe_nonneg_int(item.get("verified")) <= 0:
+            continue
         skill_id = str(item.get("skill_id") or "").strip()
         if not skill_id:
             continue
@@ -230,9 +241,14 @@ def render_roi_smartscript_recommendations(
         saved_tokens = _safe_nonneg_int(item.get("saved_tokens"))
         saved_ms = _safe_nonneg_float(item.get("saved_ms"))
         roi_score = _safe_nonneg_float(item.get("roi_score"))
+        savings_basis = str(item.get("savings_basis") or "").strip().lower()
+        if savings_basis == "unmeasured" or (saved_tokens == 0 and saved_ms == 0.0):
+            savings_text = "savings=unmeasured"
+        else:
+            savings_text = f"saved={saved_tokens}tok/{saved_ms:.0f}ms"
         bullet = (
             f"- `{skill_id}`: eff={effective_rate:.0%}, "
-            f"saved={saved_tokens}tok/{saved_ms:.0f}ms, roi={roi_score:.2f}"
+            f"{savings_text}, roi={roi_score:.2f}"
         )
         candidate_len = used_chars + 1 + len(bullet)
         if candidate_len > max_chars:

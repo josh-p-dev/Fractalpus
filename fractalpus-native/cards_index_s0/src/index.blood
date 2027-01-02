@@ -8,7 +8,7 @@ pub struct CardIndexEntry {
     pub done_present: bool,
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct CardsIndexSummary {
     pub active: u64,
     pub retired: u64,
@@ -56,8 +56,10 @@ priv fn strip_utf8_bom(data: [u8]) -> str {
         out.push(data[i])
         i += 1u64
     }
-    std.bytes.Bytes.from_vec(move out).to_str() catch {
-        std.Malformed { .. } => ""
+    let res = try std.bytes.Bytes.from_vec(move out).to_str()
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "",
     }
 }
 
@@ -142,10 +144,10 @@ priv fn join_path(dir: str, name: str) -> str {
 }
 
 priv fn str_field(obj: std.json.Value, key: str) -> str {
-    try {
-        obj.get(key)?.as_str() ?? ""
-    } catch {
-        std.NotFound { .. } => ""
+    let res = try obj.get(key)
+    match res {
+        .Ok(v) => v.as_str() ?? "",
+        .Err(_) => "",
     }
 }
 

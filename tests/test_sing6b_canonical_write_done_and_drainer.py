@@ -220,7 +220,8 @@ def test_drain_done_audit_recheck_queue_classifies_and_archives_atomically(tmp_p
         for line in archive_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(archived_entries) == 5
+    expected_archived = len(rows) - 1
+    assert len(archived_entries) == expected_archived
     assert all("drainer_classification" in e and "drained_utc" in e for e in archived_entries)
 
     remaining_entries = [

@@ -70,7 +70,7 @@ def test_scan_repo_languages_and_workflow_blob(tmp_path: Path) -> None:
     (tmp_path / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
     wf_dir = tmp_path / ".github" / "workflows"
     wf_dir.mkdir(parents=True)
-    (wf_dir / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (wf_dir / "checks.yml").write_text("name: SampleChecks\n", encoding="utf-8")
 
     langs = helpers.scan_repo_languages(tmp_path)
     assert langs["python"] is True
@@ -78,8 +78,8 @@ def test_scan_repo_languages_and_workflow_blob(tmp_path: Path) -> None:
     assert langs["go"] is False
     assert cd._scan_repo_languages(tmp_path) == langs
 
-    blob = cd._workflow_text_blob(tmp_path, ["ci.yml", "missing.yml"])
-    assert "name: ci" in blob
+    blob = cd._workflow_text_blob(tmp_path, ["checks.yml", "missing.yml"])
+    assert "samplechecks" in blob
 
 
 def test_assemble_capability_context_packet_filters_unhealthy() -> None:

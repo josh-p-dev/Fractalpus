@@ -1,6 +1,8 @@
-"""Unified Ghost Hands package exports.
+"""Unified Ghost Hands package exports via PEP 562 lazy facade.
 
-Exposes the 8 cohesive, app-agnostic core modules:
+Exposes the core modules and symbols on demand without eager top-level
+submodule imports, preventing ``_ModuleLock`` 2-cycles during concurrent
+cold imports:
 - ``seat_runtime``
 - ``perception``
 - ``world_state``
@@ -13,163 +15,159 @@ Exposes the 8 cohesive, app-agnostic core modules:
 
 from __future__ import annotations
 
-from fractalpus.ghost_hands import (
-    browser_farm,
-    closed_loop_agent,
-    hardware_choreographer,
-    mosaic_recorder,
-    orchestrator,
-    perception,
-    safety_walls,
-    seat_runtime,
-    world_state,
+import importlib
+from typing import Any
+
+_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "browser_farm",
+        "closed_loop_agent",
+        "hardware_choreographer",
+        "mosaic_recorder",
+        "orchestrator",
+        "perception",
+        "safety_walls",
+        "seat_runtime",
+        "world_state",
+    }
 )
-from fractalpus.ghost_hands.browser_farm import (
-    BrowserFarm,
-    BrowserFarmError,
-    BrowserProfileLease,
-    HardwareActionReceipt,
-    HeadroomSnapshot,
-    TabGroupSpec,
-    dispatch_browser_farm,
-    probe_browser_headroom,
-)
-from fractalpus.ghost_hands.closed_loop_agent import (
-    CLOSED_LOOP_HARD_WALLS,
-    ClosedLoopAgent,
-    ClosedLoopStepResult,
-    DeltaVerificationResult,
-    InputActionSpec,
-    ObservationFrame,
-    PopupDetectionResult,
-    compute_pixel_delta_ratio,
-    detect_hard_wall,
-    detect_unexpected_popup,
-    redact_png_regions,
-)
-from fractalpus.ghost_hands.hardware_choreographer import (
-    BANNED_SHORTCUT_PATTERNS,
-    STAGE_B_ISSUE,
-    STAGE_B_PAUSED,
-    VALID_HARDWARE_INPUT_KINDS,
-    BannedShortcutViolation,
-    ChoreographyReport,
-    ChoreographyStatus,
-    ChoreographyStep,
-    ChoreographyStepReceipt,
-    HardwareChoreographer,
-    HardwareInputKind,
-    PerceptualDelta,
-    PerceptualFrame,
-    StageBPausedError,
-    assert_stage_b_not_activated,
-    check_hardware_input_purity,
-    compute_perceptual_delta,
-)
-from fractalpus.ghost_hands.mosaic_recorder import (
-    MosaicConfig,
-    MosaicRecorder,
-    MosaicRecorderError,
-    MosaicRecordingReceipt,
-    PrivacyRailError,
-    SeatFrameInput,
-    dispatch_mosaic_recorder,
-)
-from fractalpus.ghost_hands.native_focus_guard_bridge import (
-    evaluate_focus_guard,
-    evaluate_focus_guard_stdlib,
-    find_focus_guard_binary,
-)
-from fractalpus.ghost_hands.native_hdesk_lease_bridge import (
-    classify_hdesk_lease,
-    find_hdesk_lease_binary,
-    validate_hdesk_leases,
-    validate_hdesk_leases_python,
-)
-from fractalpus.ghost_hands.native_yield_gate_bridge import (
-    evaluate_yield_gate,
-    evaluate_yield_gate_stdlib,
-    find_yield_gate_binary,
-)
-from fractalpus.ghost_hands.orchestrator import (
-    GhostHandsOrchestrator,
-    OrchestratorConfig,
-    OrchestratorRunReport,
-    compute_headroom_budget,
-    dispatch_orchestrator,
-    run_multi_agent_task,
-)
-from fractalpus.ghost_hands.perception import (
-    AxElement,
-    JevGroundingReceipt,
-    PixelDeltaResult,
-    SomAnnotationResult,
-    SomMark,
-    build_som_index,
-    capture_normalized_frame,
-    compute_pixel_delta,
-    decode_png,
-    dispatch_perception,
-    encode_png,
-    extract_readonly_ax_elements,
-    ground_with_hosted_jev,
-    redact_sensitive_regions,
-)
-from fractalpus.ghost_hands.safety_walls import (
-    FIVE_IMMUTABLE_HARD_WALLS,
-    INPUT_PURITY_EXIT_CODE,
-    ActionTier,
-    AuthGateError,
-    BlockedOriginError,
-    BridgeBackpressureError,
-    BridgeError,
-    BridgeFrameSizeError,
-    BudgetExhaustedError,
-    GhostHandsError,
-    InputPurityVerdict,
-    InputPurityViolation,
-    KillSwitchError,
-    PermissionDeniedError,
-    PolicyDecision,
-    PrivatePathViolationError,
-    RetryableUIError,
-    SafetyWallGate,
-    StaleLocatorError,
-    TerminalUIError,
-    TierPolicy,
-    TransientUIError,
-    assert_hardware_input_only,
-    check_five_immutable_hard_walls,
-    fence_untrusted_web_content,
-    is_budget_error,
-    is_fenced_web_content,
-    is_inside_git_repo_or_worktree,
-    is_retryable_error,
-    is_terminal_error,
-    redact_sensitive_regions_black,
-    validate_private_capture_path,
-    validate_private_output_dir,
-    verify_input_purity,
-    verify_redacted_regions_black,
-)
-from fractalpus.ghost_hands.seat_runtime import (
-    CanonLawViolationError,
-    CapturedFrame,
-    HardwareInputEvent,
-    HardwareInputReceipt,
-    IsolatedDisplayContainerSeat,
-    NativeWindowsVirtualDesktopSeat,
-    SeatRuntimeManager,
-    SeatSurface,
-    SystemHeadroom,
-    dispatch_seat_runtime,
-    probe_system_headroom,
-)
-from fractalpus.ghost_hands.world_state import (
-    WorldStateEntry,
-    WorldStateFabric,
-    WorldStateTelemetry,
-)
+
+_SYMBOL_TO_MODULE: dict[str, str] = {
+    # browser_farm
+    "BrowserFarm": "browser_farm",
+    "BrowserFarmError": "browser_farm",
+    "BrowserProfileLease": "browser_farm",
+    "HardwareActionReceipt": "browser_farm",
+    "HeadroomSnapshot": "browser_farm",
+    "TabGroupSpec": "browser_farm",
+    "dispatch_browser_farm": "browser_farm",
+    "probe_browser_headroom": "browser_farm",
+    # closed_loop_agent
+    "CLOSED_LOOP_HARD_WALLS": "closed_loop_agent",
+    "ClosedLoopAgent": "closed_loop_agent",
+    "ClosedLoopStepResult": "closed_loop_agent",
+    "DeltaVerificationResult": "closed_loop_agent",
+    "InputActionSpec": "closed_loop_agent",
+    "ObservationFrame": "closed_loop_agent",
+    "PopupDetectionResult": "closed_loop_agent",
+    "compute_pixel_delta_ratio": "closed_loop_agent",
+    "detect_hard_wall": "closed_loop_agent",
+    "detect_unexpected_popup": "closed_loop_agent",
+    "redact_png_regions": "closed_loop_agent",
+    # hardware_choreographer
+    "BANNED_SHORTCUT_PATTERNS": "hardware_choreographer",
+    "STAGE_B_ISSUE": "hardware_choreographer",
+    "STAGE_B_PAUSED": "hardware_choreographer",
+    "VALID_HARDWARE_INPUT_KINDS": "hardware_choreographer",
+    "BannedShortcutViolation": "hardware_choreographer",
+    "ChoreographyReport": "hardware_choreographer",
+    "ChoreographyStatus": "hardware_choreographer",
+    "ChoreographyStep": "hardware_choreographer",
+    "ChoreographyStepReceipt": "hardware_choreographer",
+    "HardwareChoreographer": "hardware_choreographer",
+    "HardwareInputKind": "hardware_choreographer",
+    "PerceptualDelta": "hardware_choreographer",
+    "PerceptualFrame": "hardware_choreographer",
+    "StageBPausedError": "hardware_choreographer",
+    "assert_stage_b_not_activated": "hardware_choreographer",
+    "check_hardware_input_purity": "hardware_choreographer",
+    "compute_perceptual_delta": "hardware_choreographer",
+    # mosaic_recorder
+    "MosaicConfig": "mosaic_recorder",
+    "MosaicRecorder": "mosaic_recorder",
+    "MosaicRecorderError": "mosaic_recorder",
+    "MosaicRecordingReceipt": "mosaic_recorder",
+    "PrivacyRailError": "mosaic_recorder",
+    "SeatFrameInput": "mosaic_recorder",
+    "dispatch_mosaic_recorder": "mosaic_recorder",
+    # native_focus_guard_bridge
+    "evaluate_focus_guard": "native_focus_guard_bridge",
+    "evaluate_focus_guard_stdlib": "native_focus_guard_bridge",
+    "find_focus_guard_binary": "native_focus_guard_bridge",
+    # native_hdesk_lease_bridge
+    "classify_hdesk_lease": "native_hdesk_lease_bridge",
+    "find_hdesk_lease_binary": "native_hdesk_lease_bridge",
+    "validate_hdesk_leases": "native_hdesk_lease_bridge",
+    "validate_hdesk_leases_python": "native_hdesk_lease_bridge",
+    # native_yield_gate_bridge
+    "evaluate_yield_gate": "native_yield_gate_bridge",
+    "evaluate_yield_gate_stdlib": "native_yield_gate_bridge",
+    "find_yield_gate_binary": "native_yield_gate_bridge",
+    # orchestrator
+    "GhostHandsOrchestrator": "orchestrator",
+    "OrchestratorConfig": "orchestrator",
+    "OrchestratorRunReport": "orchestrator",
+    "compute_headroom_budget": "orchestrator",
+    "dispatch_orchestrator": "orchestrator",
+    "run_multi_agent_task": "orchestrator",
+    # perception
+    "AxElement": "perception",
+    "JevGroundingReceipt": "perception",
+    "PixelDeltaResult": "perception",
+    "SomAnnotationResult": "perception",
+    "SomMark": "perception",
+    "build_som_index": "perception",
+    "capture_normalized_frame": "perception",
+    "compute_pixel_delta": "perception",
+    "decode_png": "perception",
+    "dispatch_perception": "perception",
+    "encode_png": "perception",
+    "extract_readonly_ax_elements": "perception",
+    "ground_with_hosted_jev": "perception",
+    "redact_sensitive_regions": "perception",
+    # safety_walls
+    "FIVE_IMMUTABLE_HARD_WALLS": "safety_walls",
+    "INPUT_PURITY_EXIT_CODE": "safety_walls",
+    "ActionTier": "safety_walls",
+    "AuthGateError": "safety_walls",
+    "BlockedOriginError": "safety_walls",
+    "BridgeBackpressureError": "safety_walls",
+    "BridgeError": "safety_walls",
+    "BridgeFrameSizeError": "safety_walls",
+    "BudgetExhaustedError": "safety_walls",
+    "GhostHandsError": "safety_walls",
+    "InputPurityVerdict": "safety_walls",
+    "InputPurityViolation": "safety_walls",
+    "KillSwitchError": "safety_walls",
+    "PermissionDeniedError": "safety_walls",
+    "PolicyDecision": "safety_walls",
+    "PrivatePathViolationError": "safety_walls",
+    "RetryableUIError": "safety_walls",
+    "SafetyWallGate": "safety_walls",
+    "StaleLocatorError": "safety_walls",
+    "TerminalUIError": "safety_walls",
+    "TierPolicy": "safety_walls",
+    "TransientUIError": "safety_walls",
+    "assert_hardware_input_only": "safety_walls",
+    "check_five_immutable_hard_walls": "safety_walls",
+    "fence_untrusted_web_content": "safety_walls",
+    "is_budget_error": "safety_walls",
+    "is_fenced_web_content": "safety_walls",
+    "is_inside_git_repo_or_worktree": "safety_walls",
+    "is_retryable_error": "safety_walls",
+    "is_terminal_error": "safety_walls",
+    "redact_sensitive_regions_black": "safety_walls",
+    "validate_private_capture_path": "safety_walls",
+    "validate_private_output_dir": "safety_walls",
+    "verify_input_purity": "safety_walls",
+    "verify_redacted_regions_black": "safety_walls",
+    # seat_runtime
+    "CanonLawViolationError": "seat_runtime",
+    "CapturedFrame": "seat_runtime",
+    "HardwareInputEvent": "seat_runtime",
+    "HardwareInputReceipt": "seat_runtime",
+    "IsolatedDisplayContainerSeat": "seat_runtime",
+    "NativeWindowsVirtualDesktopSeat": "seat_runtime",
+    "SeatRuntimeManager": "seat_runtime",
+    "SeatSurface": "seat_runtime",
+    "SystemHeadroom": "seat_runtime",
+    "dispatch_seat_runtime": "seat_runtime",
+    "probe_system_headroom": "seat_runtime",
+    # world_state
+    "WorldStateEntry": "world_state",
+    "WorldStateFabric": "world_state",
+    "WorldStateTelemetry": "world_state",
+}
 
 __all__ = [
     "BANNED_SHORTCUT_PATTERNS",
@@ -304,3 +302,21 @@ __all__ = [
     "verify_redacted_regions_black",
     "world_state",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SUBMODULES:
+        mod = importlib.import_module(f".{name}", package=__name__)
+        globals()[name] = mod
+        return mod
+    mod_name = _SYMBOL_TO_MODULE.get(name)
+    if mod_name is not None:
+        mod = importlib.import_module(f".{mod_name}", package=__name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

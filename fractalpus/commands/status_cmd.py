@@ -184,15 +184,28 @@ def build_status_triage_overlay(
     }
 
 
-def format_status_triage_lines(overlay: dict[str, Any]) -> list[str]:
-    """Render compact human-readable lines for degraded organ split, HUD, and scar proposals."""
+def format_status_triage_lines(overlay: dict[str, Any], *, verbose: bool = True) -> list[str]:
+    """Render status triage lines (plain English when ``verbose=False``, raw telemetry when ``True``)."""
     counts = overlay.get("degraded_organs_count") or {}
     live = int(counts.get("live", 0))
     historical = int(counts.get("historical", 0))
     total_records = int(counts.get("total_records", 0))
-    lines = [
-        f"Degraded organs: live={live} historical={historical} (records={total_records})"
-    ]
+    if verbose:
+        lines = [
+            f"Degraded organs: live={live} historical={historical} (records={total_records})"
+        ]
+    elif live == 0:
+        if historical > 0:
+            plural = "s" if historical != 1 else ""
+            lines = [
+                f"Health: all clear right now ({historical} older issue{plural} resolved or stale)"
+            ]
+        else:
+            lines = ["Health: all clear right now"]
+    else:
+        issue_word = "issue needs" if live == 1 else "issues need"
+        older_note = f" ({historical} older)" if historical > 0 else ""
+        lines = [f"Health: {live} active {issue_word} attention{older_note}"]
     operator_status = overlay.get("operator_status")
     if isinstance(operator_status, dict):
         from fractalpus.hud.live_operator_status import (
@@ -202,12 +215,25 @@ def format_status_triage_lines(overlay: dict[str, Any]) -> list[str]:
         lines.extend(format_live_operator_status_lines(operator_status))
     proposals = overlay.get("scar_sniper_proposals") or []
     if proposals:
-        lines.append("Scar-to-PR Sniper Proposals:")
-        for prop in proposals:
-            lines.append(
-                f"  [{prop['priority']}] {prop['family']} ({prop['occurrences']}x): "
-                f"{prop['sniper_command']}"
-            )
+        if verbose:
+            lines.append("Scar-to-PR Sniper Proposals:")
+            for prop in proposals:
+                lines.append(
+                    f"  [{prop['priority']}] {prop['family']} ({prop['occurrences']}x): "
+                    f"{prop['sniper_command']}"
+                )
+        else:
+            lines.append("Suggested quick fixes:")
+            for prop in proposals:
+                label = str(prop["family"]).replace("_", " ")
+                fix = str(prop.get("suggested_fix") or prop.get("title") or "").strip()
+                if fix:
+                    lines.append(
+                        f"  [{prop['priority']}] {label} (seen {prop['occurrences']}x) - {fix}"
+                    )
+                else:
+                    lines.append(f"  [{prop['priority']}] {label} (seen {prop['occurrences']}x)")
+            lines.append("  Run with --verbose for technical details and fix commands.")
     return lines
 
 
@@ -261,7 +287,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         rc = int(run_snapshot(repo_root))
         if rc == 0:
             overlay = build_status_triage_overlay(repo_root)
-            for line in format_status_triage_lines(overlay):
+            for line in format_status_triage_lines(overlay, verbose=False):
                 print(line)
         return rc
 

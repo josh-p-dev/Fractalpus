@@ -760,7 +760,7 @@ test "integration: post_tool_use DONE push preserves normal inbox marks legacy a
 }
 
 test "integration: pre_invocation antigravity injectSteps and codex hookSpecificOutput" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text("{\"conversationId\":\"cid-0\",\"invocationNum\":0,\"level\":\"L0\"}")
         let rc = run_pre_invocation()
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -768,7 +768,7 @@ test "integration: pre_invocation antigravity injectSteps and codex hookSpecific
         assert out.contains("injectSteps")
     }
 
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
         std.sys.write_text("/repo/.ops/shifts/cid-l2.json", "{\"level\":\"L2\"}")?
         std.sys.Stdio.Capture.feed_text("{\"hook_event_name\":\"PreInvocation\",\"cwd\":\"/repo\",\"session_id\":\"cid-l2\",\"invocation_num\":0}")
@@ -1266,7 +1266,7 @@ priv fn bb1_replay_quarter(first: u64) -> bool needs { std.sys.Random } fails { 
                     allow_count += 1
                     bb1_json_decision_matches(resp, true)
                 } else if slot == 42 {
-                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_yellow\",\"conversationId\":\"cid-y\",\"level\":\"L1\",\"initialNumSteps\":920,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_yellow\",\"conversationId\":\"cid-y\",\"level\":\"L1\",\"initialNumSteps\":500,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
                     allow_count += 1
                     bb1_json_decision_matches(resp, true) && resp.contains("SHIFT_STALENESS_YELLOW")
                 } else if slot == 43 {

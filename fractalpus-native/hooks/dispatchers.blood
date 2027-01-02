@@ -1470,13 +1470,18 @@ priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clo
     emit_json_line("{}")
 }
 
-priv fn prepare_pre_invocation_payload_with_global(trimmed: str, global_dir: str) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+priv fn prepare_pre_invocation_payload_with_global(trimmed: str, global_dir: str) -> HookDelivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let .Some(root) = parse_json_opt(trimmed) else { return immediate_response("{}") }
     if root.is_empty() { return immediate_response("{}") }
     let event = extract_hook_event(root)
     let level = resolve_caller_level(event, "L0")
     let msg = evaluate_topology_pre_invocation(level, event.invocation_num, event.post_compact, 20)
-    let stale_banner = evaluate_staleness_banner_for_level(root, event, level)
+    let stale_res = sg_eval_with_state(root, event, level)
+    if !msg.is_empty() {
+        let live_zone = ascii_upper(stale_res.zone)
+        msg = msg.replace(" | GREEN | ", " | $live_zone | ")
+    }
+    let stale_banner = sg_format_banner(stale_res)
     let pending = ge_prepare_l2_nudge(event, level)
     let nudge = pending.output.clone()
     if !nudge.is_empty() {
@@ -1490,21 +1495,21 @@ priv fn prepare_pre_invocation_payload_with_global(trimmed: str, global_dir: str
     move pending
 }
 
-priv fn prepare_pre_invocation_payload(trimmed: str) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+priv fn prepare_pre_invocation_payload(trimmed: str) -> HookDelivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     prepare_pre_invocation_payload_with_global(trimmed, "")
 }
 
-priv fn run_pre_invocation_with_global(global_dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn run_pre_invocation_with_global(global_dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let .Some(raw) = read_stdin_text() else { return emit_json_line("{}") }
     write_delivery(prepare_pre_invocation_payload_with_global(strip_utf8_bom(raw).trim(), global_dir))
 }
 
-priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     run_pre_invocation_with_global("")
 }
 
 test "PreInvocation: broken stdout keeps the pending L2 nudge for one successful retry" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         let path = "/art/scratch/.topology_l2_state.json"
         let payload = "{\"conversationId\":\"c2\",\"cwd\":\"/repo\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L2\",\"invocationNum\":2}"
         std.sys.Fs.make_dir_all("/repo")?

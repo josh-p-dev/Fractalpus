@@ -20,6 +20,8 @@ Pure Python 3.10+ stdlib only. Zero polling loops, zero sleeps, zero threads,
 zero invented concurrency caps, and zero ETA estimates.
 """
 
+# cli-only-intentional: reason="on-demand non-polling stalled-worker detector CLI (fractalpus watchdog); live heartbeat_supervisor wiring tracked as follow-up" expiry=2027-02-01
+
 from __future__ import annotations
 
 import json

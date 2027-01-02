@@ -142,3 +142,71 @@ def test_aggregate_jev_three_outcomes_empty_and_populated() -> None:
     agg = helpers_mod.aggregate_jev_three_outcomes([receipt])
     assert agg["aggregate_outcome"] == "act"
     assert agg["per_mind_outcomes"]["m1"] == "act"
+
+
+def test_live_entrypoint_hyper_squad_runner_exercises_helpers() -> None:
+    calls: list[dict[str, object]] = []
+    sleeps: list[float] = []
+
+    def fake_client(payload: dict[str, object]) -> dict[str, object]:
+        calls.append(payload)
+        if len(calls) == 1:
+            raise HTTPError(
+                url="https://example.invalid/chat",
+                code=429,
+                msg="Too Many Requests",
+                hdrs={"Retry-After": "0.0"},  # type: ignore[arg-type]
+                fp=None,
+            )
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '```json\n'
+                            '{"confidence": 0.95, "disagreement": 0.05, "perturbation_delta": 0.02}\n'
+                            '```'
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+
+    runner = runner_mod.HyperSquadRunner(
+        daily_budget_usd="uncapped",
+        model="demo-model",
+        endpoint="https://example.invalid/chat",
+        max_retries=2,
+        redact_egress=True,
+    )
+    result = runner.run(
+        [
+            {
+                "context_slice": "live entrypoint check",
+                "task_input": {"probe": "bh11c"},
+                "persona_code": "+-+-+",
+                "mind_id": "m-live-1",
+            }
+        ],
+        client_fn=fake_client,
+        sleep_fn=lambda delay: sleeps.append(delay),
+        available_ram_mb=512,
+    )
+
+    assert result.ok is True
+    assert result.succeeded_minds == 1
+    assert result.failed_minds == 0
+    assert result.accounting.retries_429 == 1
+    assert sleeps == [0.0]
+    assert result.portal_chain_verified is True
+    assert result.receipts[0].output == {
+        "confidence": 0.95,
+        "disagreement": 0.05,
+        "perturbation_delta": 0.02,
+    }
+    assert result.aggregate_outcome == "act"
+    assert result.outcome_counts["act"] == 1
+    assert result.backpressure_telemetry["rate_limit_events"] == 1
+    assert result.backpressure_telemetry["success_events"] == 1
+

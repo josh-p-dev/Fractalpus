@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import pytest
+
 from fractalpus.rsi.pareto_evolver_verifier import (
     verify_candidate_promotion,
     verify_frontier,
@@ -178,3 +179,45 @@ def test_verify_frontier_transition_rejects_dropped_and_regressed_entry() -> Non
     assert "non_monotonic_frontier_regression" in codes
     assert "after_entry_dominated_by_before" in codes
     assert "transition_protected_regression" in codes
+
+
+def test_rsi_package_and_cli_organs_entrypoint_wire_pareto_evolver_verifier(
+    tmp_path: object,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from pathlib import Path
+
+    import fractalpus.rsi as rsi_pkg
+    from fractalpus.rsi.cli import main as rsi_main
+
+    assert rsi_pkg.verify_frontier is verify_frontier
+    assert rsi_pkg.pareto_evolver_verifier.verify_frontier is verify_frontier
+
+    exit_code = rsi_main(["organs", "--repo-root", str(Path(str(tmp_path))), "--json"])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    entry = next(o for o in payload["organs"] if o["name"] == "pareto_evolver_verifier")
+    assert entry["status"] == "ready"
+    summary = entry["summary"]
+    assert summary["schema_version"] == "fractalpus.rsi.pareto_evolver_verifier.v1"
+    assert summary["sample_ok"] is True
+    assert summary["frontier_size"] == 1
+    assert len(summary["frontier_digest"]) == 64
+
+
+def test_consolidation_overlay_evolver_uses_pareto_evolver_verifier() -> None:
+    from fractalpus.consolidation.overlay_evolver import (
+        verify_overlay_frontier_promotion,
+    )
+
+    res = verify_overlay_frontier_promotion(
+        {"id": "cand-v2", "aggregate_pass_rate": 0.96, "latency_ms": 80.0},
+        [{"id": "base-v1", "aggregate_pass_rate": 0.92, "latency_ms": 100.0}],
+        objective_keys=("aggregate_pass_rate", "latency_ms"),
+        maximize={"aggregate_pass_rate": True, "latency_ms": False},
+        protected_keys=("aggregate_pass_rate",),
+    )
+    assert res.allowed is True
+    assert res.domination_targets == ("base-v1",)
+    assert res.regressed_protected_keys == ()

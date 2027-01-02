@@ -125,6 +125,14 @@ def _resolve_pre_pr_pytest_targets(
     return resolved
 
 
+def _has_explicit_xdist_flag(args: Sequence[str]) -> bool:
+    """Return True if args already specify an explicit xdist ``-n`` or ``--numprocesses`` flag."""
+    for arg in args:
+        if arg in ("-n", "--numprocesses") or arg.startswith(("-n=", "--numprocesses=")):
+            return True
+    return False
+
+
 def _build_pytest_command(
     root: Path,
     resolved_targets: list[str],
@@ -133,12 +141,20 @@ def _build_pytest_command(
 ) -> list[str] | None:
     """Build a spoof-resistant pytest invocation, or ``None`` when no verified runner exists."""
     abs_root = str(root.resolve())
+    is_windows = os.name == "nt" or sys.platform == "win32"
+    xdist_available = bool(resolved_targets and has_xdist_fn())
+    explicit_xdist = _has_explicit_xdist_flag(resolved_targets)
+
     if _has_installed_pytest(root):
-        extra = (
-            ["-n", "auto", "--dist", "worksteal"]
-            if (resolved_targets and has_xdist_fn() and len(resolved_targets) > 1)
-            else []
-        )
+        if not xdist_available or explicit_xdist:
+            extra: list[str] = []
+        elif is_windows:
+            # Avoid nested xdist worker-pool pipe deadlocks on concurrent Windows worktrees.
+            extra = ["-n", "0"]
+        elif len(resolved_targets) > 1:
+            extra = ["-n", "auto", "--dist", "worksteal"]
+        else:
+            extra = []
         return [
             sys.executable,
             "-I",
@@ -156,6 +172,8 @@ def _build_pytest_command(
     pytest_bin = _resolve_external_pytest_bin(root)
     if pytest_bin:
         cmd = [pytest_bin, "-p", "no:cacheprovider"]
+        if is_windows and xdist_available and not explicit_xdist:
+            cmd.extend(["-n", "0"])
         if not _consumer_configures_pytest_pythonpath(root):
             cmd.extend(["-o", "pythonpath=."])
         cmd.extend(["-q", *resolved_targets])

@@ -1279,12 +1279,18 @@ def _base_advance_is_disjoint(
     resolved_cwd: str,
     base: _PrBase,
     pr_files: list[str] | tuple[str, ...] | None,
+    rec_base: str = "",
 ) -> bool:
-    """Return True iff base.merge_sha..base.sha modifies no files in pr_files (fail-closed)."""
+    """Return True iff rec_base is in base.merge_sha..base.sha and advance is disjoint from pr_files."""
     if not resolved_cwd or not base.merge_sha or not base.sha or pr_files is None:
         return False
     if base.merge_sha == base.sha:
-        return True
+        return False
+    if rec_base and rec_base != base.merge_sha and not (
+        _is_git_ancestor(resolved_cwd, base.merge_sha, rec_base)
+        and _is_git_ancestor(resolved_cwd, rec_base, base.sha)
+    ):
+        return False
     try:
         proc = subprocess.run(
             ["git", "-C", resolved_cwd, "diff", "--name-only", "-z", f"{base.merge_sha}..{base.sha}"],
@@ -1356,7 +1362,7 @@ def _has_valid_shift_left_astra_receipt(
                 if rec_base != base.sha:
                     if not (
                         base.merge_sha
-                        and _base_advance_is_disjoint(resolved_cwd, base, pr_files)
+                        and _base_advance_is_disjoint(resolved_cwd, base, pr_files, rec_base=rec_base)
                     ):
                         detail = "mismatched base_sha"
                         continue
@@ -2019,9 +2025,10 @@ def _check_pre_pr_receipt_guard(
         if explicit_repo_raw:
             target_repo = _normalize_gh_repo(explicit_repo_raw)
             checkout_repo = _resolve_checkout_gh_repo(resolved_cwd, active_cfg)
+            mismatched_target = not checkout_repo or target_repo != checkout_repo
+            explicit_opt_out = _explicit_require_create_receipt(active_cfg) is False
             if not target_repo or (
-                not explicit_flag_repo_raw
-                and (not checkout_repo or target_repo != checkout_repo)
+                mismatched_target and (not explicit_flag_repo_raw or explicit_opt_out)
             ):
                 require_create_receipt = True
 
@@ -2916,6 +2923,7 @@ def _run_self_test() -> int:
                         "head_sha": head_sha,
                         "timestamp_utc": "2026-12-25T07:00:00Z",
                         "all_passed": True,
+                        "executed_checks": 1,
                     }
                 ),
                 encoding="utf-8",
@@ -2934,7 +2942,14 @@ def _run_self_test() -> int:
                 sha = fixture_git("commit-tree", fixture_git("write-tree"), "-p", "HEAD", "-m", name)
                 fixture_git("update-ref", "HEAD", sha)
                 (receipts_dir / f"{sha}.json").write_text(
-                    json.dumps({"head_sha": sha, "all_passed": True, "timestamp_utc": "2026-12-25T07:00:00Z"}),
+                    json.dumps(
+                        {
+                            "head_sha": sha,
+                            "all_passed": True,
+                            "executed_checks": 1,
+                            "timestamp_utc": "2026-12-25T07:00:00Z",
+                        }
+                    ),
                     encoding="utf-8",
                 )
                 return sha

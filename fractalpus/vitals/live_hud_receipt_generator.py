@@ -47,6 +47,58 @@ HUD_SECTIONS: tuple[str, ...] = (
 )
 _PYPROJECT_VERSION_RE = re.compile(r'^\s*version\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 _COMMAND_SPEC_RE = re.compile(r"\b(COMMAND_SPEC|register_command)\b")
+_GEAR_TOKEN_RE = re.compile(r"[^a-z0-9]+")
+_PLUMBING_SKILL_IDS: frozenset[str] = frozenset({"worktree-forge", "retire-and-prune"})
+
+
+def _is_plumbing_receipt(row: Mapping[str, Any]) -> bool:
+    """Return True for internal plumbing receipts excluded from adoption %."""
+    kind_val = str(row.get("kind") or "").strip().lower()
+    if kind_val == "plumbing":
+        return True
+    detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+    if str(detail.get("kind") or "").strip().lower() == "plumbing":
+        return True
+    for key in ("skill_id", "smartscript_name", "capability_id", "organ", "name"):
+        val = str(row.get(key) or detail.get(key) or "").strip().lower()
+        if val in _PLUMBING_SKILL_IDS:
+            return True
+    return False
+
+
+def _infer_gear(row: Mapping[str, Any]) -> str | None:
+    """Infer execution gear (S0/S1/S2) from tier, gear, or execution_mode fields."""
+    detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+    for source in (row, detail):
+        raw_gear = source.get("gear") or source.get("tier") or source.get("smartscript_tier")
+        if isinstance(raw_gear, str):
+            gear_key = raw_gear.strip().upper()
+            if gear_key in ("S0", "S1", "S2"):
+                return gear_key
+    kind_val = str(row.get("kind") or "").strip().lower()
+    state_val = str(row.get("state") or "").strip().lower()
+    has_exec_mode = any(
+        str(source.get("execution_mode") or "").strip()
+        for source in (row, detail)
+    )
+    is_ss_event = (
+        (kind_val == "smartscript" and state_val in {"executed", "effective", "verified"})
+        or (row.get("success") is True and bool(row.get("skill_id")))
+        or (has_exec_mode and kind_val in {"", "smartscript"})
+    )
+    if not is_ss_event:
+        return None
+    hint = " ".join(
+        str(source.get(k) or "")
+        for source in (row, detail)
+        for k in ("execution_mode", "model", "s2_model", "s1_model")
+    ).lower()
+    tokens = set(_GEAR_TOKEN_RE.split(hint))
+    if "system2" in hint or "system_2" in hint or "deepseek" in hint or "s2" in tokens:
+        return "S2"
+    if "system1" in hint or "system_1" in hint or "jev" in hint or "s1" in tokens:
+        return "S1"
+    return "S0"
 
 
 def _utc_now(now_utc: datetime | None = None) -> datetime:
@@ -548,6 +600,9 @@ def generate_smartscript_adoption_cockpit(
     ops_dir = root / ".ops"
 
     tier_mix: dict[str, int] = {"S0": 0, "S1": 0, "S2": 0}
+    gear_mix_non_plumbing: dict[str, int] = {"S0": 0, "S1": 0, "S2": 0}
+    plumbing_runs = 0
+    real_workflow_runs = 0
     total_events = 0
     ss_hits = 0
     missed_count = 0
@@ -558,33 +613,6 @@ def generate_smartscript_adoption_cockpit(
     has_usd_uplift = False
     measured = False
     seen_ss_ids: set[str] = set()
-
-    def _infer_gear(row: Mapping[str, Any]) -> str | None:
-        detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
-        for source in (row, detail):
-            raw_gear = source.get("gear") or source.get("tier") or source.get("smartscript_tier")
-            if isinstance(raw_gear, str):
-                gear_key = raw_gear.strip().upper()
-                if gear_key in tier_mix:
-                    return gear_key
-        kind_val = str(row.get("kind") or "").strip().lower()
-        state_val = str(row.get("state") or "").strip().lower()
-        is_ss_event = (
-            (kind_val == "smartscript" and state_val in {"executed", "effective", "verified"})
-            or (row.get("success") is True and bool(row.get("skill_id")))
-        )
-        if not is_ss_event:
-            return None
-        hint = " ".join(
-            str(source.get(k) or "")
-            for source in (row, detail)
-            for k in ("execution_mode", "model", "s2_model", "s1_model")
-        ).lower()
-        if "system2" in hint or "deepseek" in hint or "s2" in hint.split("_"):
-            return "S2"
-        if "jev" in hint or "s1" in hint.split("_"):
-            return "S1"
-        return "S0"
 
     receipt_path = ops_dir / "smartscript_adoption_receipt.json"
     if receipt_path.is_file():
@@ -600,6 +628,8 @@ def generate_smartscript_adoption_cockpit(
                     val = raw_mix.get(gear)
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
                         tier_mix[gear] = int(val)
+                        gear_mix_non_plumbing[gear] = int(val)
+                real_workflow_runs = sum(gear_mix_non_plumbing.values())
             raw_hits = raw.get("ss_hits")
             if isinstance(raw_hits, (int, float)) and not isinstance(raw_hits, bool):
                 ss_hits = max(ss_hits, int(raw_hits))
@@ -643,6 +673,11 @@ def generate_smartscript_adoption_cockpit(
                 tier_mix[gear_key] += 1
                 ss_hits += 1
                 measured = True
+                if _is_plumbing_receipt(row):
+                    plumbing_runs += 1
+                else:
+                    gear_mix_non_plumbing[gear_key] += 1
+                    real_workflow_runs += 1
                 for id_val in (
                     row.get("execution_id"),
                     row.get("event_id"),
@@ -727,6 +762,11 @@ def generate_smartscript_adoption_cockpit(
             ss_hits += 1
             total_events += 1
             measured = True
+            if _is_plumbing_receipt(rec):
+                plumbing_runs += 1
+            else:
+                gear_mix_non_plumbing[gear_key] += 1
+                real_workflow_runs += 1
             for rid in rec_ids:
                 seen_ss_ids.add(rid)
             tok_val = rec.get("tokens_saved")
@@ -755,11 +795,21 @@ def generate_smartscript_adoption_cockpit(
                             crystallized_names.add(item.strip())
                             measured = True
 
-    tier_total = tier_mix["S0"] + tier_mix["S1"] + tier_mix["S2"]
-    denom = max(total_events, tier_total)
-    adoption_pct: float | None = (
-        round((tier_total / denom) * 100.0, 2) if (measured and denom > 0) else None
+    non_plumbing_total = (
+        gear_mix_non_plumbing["S0"]
+        + gear_mix_non_plumbing["S1"]
+        + gear_mix_non_plumbing["S2"]
     )
+    non_plumbing_events = max(0, total_events - plumbing_runs)
+    denom = max(non_plumbing_events, non_plumbing_total)
+    if not measured:
+        adoption_pct: float | None = None
+    elif non_plumbing_total == 0:
+        adoption_pct = 0.0
+    else:
+        adoption_pct = (
+            round((non_plumbing_total / denom) * 100.0, 2) if denom > 0 else 0.0
+        )
     sorted_names = sorted(crystallized_names)
 
     return {
@@ -769,6 +819,9 @@ def generate_smartscript_adoption_cockpit(
         "adoption_pct": adoption_pct,
         "ss_hits": ss_hits,
         "tier_mix": tier_mix,
+        "plumbing_runs": plumbing_runs,
+        "real_workflow_runs": real_workflow_runs,
+        "gear_mix_non_plumbing": gear_mix_non_plumbing,
         "pareto_token_uplift": round(token_uplift_sum, 3) if has_token_uplift else None,
         "pareto_usd_uplift": round(usd_uplift_sum, 6) if has_usd_uplift else None,
         "missed_smartscript_count": missed_count,

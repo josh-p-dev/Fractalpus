@@ -823,6 +823,32 @@ def run_sandboxed_hook(
     )
 
 
+def verify_sandbox_isolation_pqc(
+    policy: HookSandboxPolicy,
+    *,
+    valid_command: Sequence[str] | str,
+    escape_probes: Sequence[Any],
+    cwd: Path | str | None = None,
+    probe_env: Mapping[str, str] | None = None,
+    execute_valid_hook: bool = True,
+    now: datetime | None = None,
+) -> Any:
+    """Run fail-closed CNSA 2.0 SHA-384 sandbox isolation verification."""
+    from fractalpus.security.hook_sandbox_pqc_verifier import (
+        assert_hook_sandbox_isolation,
+    )
+
+    return assert_hook_sandbox_isolation(
+        policy,
+        valid_command=valid_command,
+        escape_probes=escape_probes,
+        cwd=cwd,
+        probe_env=probe_env,
+        execute_valid_hook=execute_valid_hook,
+        now=now,
+    )
+
+
 __all__ = [
     "DEFAULT_FORBIDDEN_PATH_PATTERNS",
     "DEFAULT_SECRET_ENV_PATTERNS",
@@ -842,4 +868,5 @@ __all__ = [
     "run_sandboxed_hook",
     "scrub_sandbox_env",
     "validate_hook_command",
+    "verify_sandbox_isolation_pqc",
 ]

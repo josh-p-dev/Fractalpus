@@ -2470,6 +2470,7 @@ def verify_dirty_install_heal_parity(
     run_doctor_check: bool = False,
     receipt_path: Path | str | None = None,
     timestamp_utc: str | None = None,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
     remove_fn: Callable[[Path], Any] | None = None,
     move_fn: Callable[[Path, Path], Any] | None = None,
 ) -> dict[str, Any]:
@@ -2486,6 +2487,7 @@ def verify_dirty_install_heal_parity(
         run_doctor_check=run_doctor_check,
         receipt_path=receipt_path,
         timestamp_utc=timestamp_utc,
+        process_lister=process_lister,
         remove_fn=remove_fn,
         move_fn=move_fn,
     )

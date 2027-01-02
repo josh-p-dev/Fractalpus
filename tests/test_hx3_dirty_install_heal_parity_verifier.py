@@ -307,11 +307,6 @@ def test_dirty_install_healer_delegator_runs_live_parity_check(
     monkeypatch.setattr(tempfile, "tempdir", str(lock_tmp))
     monkeypatch.setattr(
         dirty_install_healer,
-        "_default_list_mcp_processes",
-        list,
-    )
-    monkeypatch.setattr(
-        dirty_install_healer,
         "scan_path_shadow_binaries",
         lambda **_kw: {"ok": True, "shadows": [], "binaries": []},
     )
@@ -324,6 +319,7 @@ def test_dirty_install_healer_delegator_runs_live_parity_check(
         run_doctor_check=False,
         receipt_path=receipt_path,
         timestamp_utc="2027-01-01T00:00:00Z",
+        process_lister=list,
     )
 
     assert "pre_scan" in result

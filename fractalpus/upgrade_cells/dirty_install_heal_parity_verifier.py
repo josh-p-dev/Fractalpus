@@ -565,6 +565,7 @@ def run_and_verify_dirty_install_heal(
     run_doctor_check: bool = False,
     receipt_path: Path | str | None = None,
     timestamp_utc: str | None = None,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
     remove_fn: Callable[[Path], Any] | None = None,
     move_fn: Callable[[Path, Path], Any] | None = None,
 ) -> dict[str, Any]:
@@ -586,6 +587,7 @@ def run_and_verify_dirty_install_heal(
         plugins_dir=plugins_dir,
         site_packages_dirs=site_packages_dirs,
         run_doctor_check=run_doctor_check,
+        process_lister=process_lister,
         remove_fn=remove_fn,
         move_fn=move_fn,
     )

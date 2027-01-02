@@ -510,9 +510,35 @@ def _build_receipt(
     )
 
 
+def verify_receipt_grounding(
+    receipt: FourGearUXReceipt,
+    *,
+    required_gears: Sequence[str] | None = None,
+    require_rubric_citations: bool = True,
+    require_live_media_grounding: bool = True,
+    media_modalities: Sequence[str] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> Any:
+    """Delegate grounding validation of a :class:`FourGearUXReceipt`."""
+    from fractalpus.multimodal_qa.four_gear_ux_grounding_verifier import (
+        CANONICAL_GEAR_SEQUENCE,
+        verify_four_gear_receipt_grounding,
+    )
+
+    return verify_four_gear_receipt_grounding(
+        receipt,
+        required_gears=required_gears if required_gears is not None else CANONICAL_GEAR_SEQUENCE,
+        require_rubric_citations=require_rubric_citations,
+        require_live_media_grounding=require_live_media_grounding,
+        media_modalities=media_modalities,
+        metadata=metadata,
+    )
+
+
 __all__ = [
     "FourGearUXReceipt",
     "GearSignal",
     "verify_four_gear_ux_receipt",
+    "verify_receipt_grounding",
     "verify_ux_four_gear",
 ]

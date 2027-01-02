@@ -71,6 +71,10 @@ _BARE_LEADING_PYTHON_RE = re.compile(
     r"^(\s*)(?:python(?:\d+(?:\.\d+)*)?)(?:\.exe)?(?=\s+|$)",
     re.IGNORECASE,
 )
+_BARE_LEADING_NATIVE_RE = re.compile(
+    r"^(\s*)(?:fractalpus-nativew?)(?:\.exe)?(?=\s+|$)",
+    re.IGNORECASE,
+)
 
 _FORBIDDEN_SHELL_CHARS = frozenset(
     {";", "|", "&", "`", "$", "\n", "\r", "\x00", "<", ">", "(", ")", '"', "'"}
@@ -436,12 +440,94 @@ def resolve_absolute_python_exe(
     return candidate
 
 
+def _split_or_chain(command: str) -> list[str]:
+    """Split a shell command on unquoted ``||`` operators."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    idx = 0
+    length = len(command)
+    while idx < length:
+        ch = command[idx]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            idx += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch == "|" and idx + 1 < length and command[idx + 1] == "|":
+            segments.append("".join(buf))
+            buf = []
+            idx += 2
+            continue
+        buf.append(ch)
+        idx += 1
+    segments.append("".join(buf))
+    return segments
+
+
+def _is_python_fallback_segment(segment: str) -> bool:
+    """Return True when ``segment`` invokes Python (bare or quoted absolute)."""
+    if _BARE_LEADING_PYTHON_RE.match(segment):
+        return True
+    stripped = segment.lstrip()
+    if stripped.startswith(('"', "'")):
+        q = stripped[0]
+        end = stripped.find(q, 1)
+        if end > 1:
+            exe = stripped[1:end].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            return bool(re.match(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", exe))
+    return False
+
+
+def _rewrite_command_bare_executables(
+    command: str,
+    quoted_exe: str,
+) -> tuple[str, bool]:
+    """Rewrite bare ``python*`` (and drop bare ``fractalpus-native`` when a Python fallback follows)."""
+    if "||" not in command:
+        new_cmd, count = _BARE_LEADING_PYTHON_RE.subn(
+            lambda m: f"{m.group(1)}{quoted_exe}",
+            command,
+            count=1,
+        )
+        return (new_cmd, count > 0 and new_cmd != command)
+
+    raw_segments = [seg.strip() for seg in _split_or_chain(command)]
+    rewritten: list[str] = []
+    seen: set[str] = set()
+    for idx, seg in enumerate(raw_segments):
+        if not seg:
+            continue
+        if _BARE_LEADING_NATIVE_RE.match(seg):
+            if any(_is_python_fallback_segment(later) for later in raw_segments[idx + 1 :]):
+                continue
+            new_seg = seg
+        else:
+            py_match = _BARE_LEADING_PYTHON_RE.match(seg)
+            new_seg = f"{quoted_exe}{seg[py_match.end() :]}" if py_match else seg
+        if new_seg in seen:
+            continue
+        seen.add(new_seg)
+        rewritten.append(new_seg)
+
+    if not rewritten:
+        return command, False
+    final_cmd = " || ".join(rewritten)
+    return final_cmd, final_cmd != command
+
+
 def stamp_hooks_config_python_exe(
     hooks_config: Mapping[str, Any],
     *,
     python_exe: str | None = None,
 ) -> tuple[dict[str, Any], int]:
-    """Rewrite bare leading ``python``/``python3`` tokens across ALL sections.
+    """Rewrite bare ``python``/``python3`` (and chained ``fractalpus-native``) across ALL sections.
 
     Returns ``(stamped_config, commands_rewritten)``. Idempotent: commands
     that already start with a quoted executable path are left untouched.
@@ -458,12 +544,8 @@ def stamp_hooks_config_python_exe(
             cmd = entry.get("command")
             if not isinstance(cmd, str):
                 continue
-            new_cmd, count = _BARE_LEADING_PYTHON_RE.subn(
-                lambda m: f"{m.group(1)}{quoted_exe}",
-                cmd,
-                count=1,
-            )
-            if count > 0 and new_cmd != cmd:
+            new_cmd, changed = _rewrite_command_bare_executables(cmd, quoted_exe)
+            if changed:
                 entry["command"] = new_cmd
                 stamped_count += 1
 

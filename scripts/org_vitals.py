@@ -440,9 +440,9 @@ def run_fast_vitals(
                     check_timings_ms[name] = elapsed
 
         t = threading.Thread(target=_target, daemon=True)
+        t.start()
         with state_lock:
             threads[name] = t
-        t.start()
 
     deadline = time.monotonic() + timeout_s
     _launch("observer", lambda: reconcile_observer_events(ops_dir=ops_dir))
@@ -533,6 +533,8 @@ def run_fast_vitals(
             shifts_dir=shifts_dir,
             runs_dir=runs_dir,
         )
+        if time.monotonic() >= deadline:
+            return topo_res, topo_al
         cold_day1_repo = _is_cold_day1_repo(root, ops_dir, topo_res)
         ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
         _launch(
@@ -622,11 +624,39 @@ def run_fast_vitals(
             return _error_check(name, errors_snap[name])
         return _timeout_check(name)
 
+    def _unpack_topology_dependent(name: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
+        if name in results_snap or name in errors_snap:
+            return _unpack_pair(name)
+        if "topology_parallelism" in errors_snap:
+            topo_exc = errors_snap["topology_parallelism"]
+            fallback: dict[str, Any] = {
+                "status": "skipped",
+                "ok": False,
+                "reason": "dependency_failed",
+                "dependency": "topology_parallelism",
+                "error": (
+                    f"Skipped {name}: dependency topology_parallelism failed "
+                    f"({type(topo_exc).__name__}: {topo_exc})"
+                ),
+                "alarms": [
+                    {
+                        "code": "VITALS_DEPENDENCY_FAILED",
+                        "severity": "warning",
+                        "detail": (
+                            f"Vitals check '{name}' skipped because dependency "
+                            f"'topology_parallelism' failed ({type(topo_exc).__name__}: {topo_exc})."
+                        ),
+                    }
+                ],
+            }
+            return fallback, list(fallback["alarms"])
+        return _unpack_pair(name)
+
     topo_check, topo_alarms = _unpack_pair("topology_parallelism")
     alarms.extend(topo_alarms)
     config_keys_check, config_keys_alarms = _unpack_pair("config_keys")
     alarms.extend(config_keys_alarms)
-    jev_live_check, jev_live_alarms = _unpack_pair("jev_live")
+    jev_live_check, jev_live_alarms = _unpack_topology_dependent("jev_live")
     alarms.extend(jev_live_alarms)
     showcase_check: dict[str, Any] = {"status": "skipped", "reason": "fast_local_only"}
     backlog_check, backlog_alarms = _unpack_pair("backlog_queue")
@@ -657,7 +687,7 @@ def run_fast_vitals(
     alarms.extend(organ_activation_alarms)
     hygiene_check = _unpack_dict("registry_worktree_hygiene")
     alarms.extend(hygiene_check.get("alarms", []))
-    astra_coverage_check, astra_coverage_alarms = _unpack_pair("astra_coverage")
+    astra_coverage_check, astra_coverage_alarms = _unpack_topology_dependent("astra_coverage")
     alarms.extend(astra_coverage_alarms)
     if "observer" in results_snap:
         observer = results_snap["observer"]

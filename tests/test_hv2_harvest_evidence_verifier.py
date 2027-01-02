@@ -120,3 +120,44 @@ def test_rsi_package_entrypoint_verifies_harvest_evidence() -> None:
     assert report["duplicate_count"] == 0
     assert report["digest_issue_count"] == 0
     assert report["ordering_violation_count"] == 0
+
+
+def test_close_wave_harvest_evidence_seam_verifies_snapshots(tmp_path) -> None:
+    import argparse
+    import json
+
+    from fractalpus.bus import close_wave
+
+    args = argparse.Namespace(wave="wave-hv2", repo_root=str(tmp_path), ops_dir=str(tmp_path / ".ops"))
+
+    missing = close_wave._verify_wave_harvest_evidence(args)
+    assert missing["ok"] is True
+    assert missing["skipped"] is True
+    assert missing["reason"] == "no_wave_snapshots"
+
+    rsi_dir = tmp_path / ".ops" / "rsi"
+    rsi_dir.mkdir(parents=True)
+    snap_path = rsi_dir / "wave_snapshots.jsonl"
+
+    clean = [
+        _signed_record("snap-01", "2027-01-01T00:00:01Z", 1),
+        _signed_record("snap-02", "2027-01-01T00:00:02Z", 2),
+    ]
+    snap_path.write_text("\n".join(json.dumps(r) for r in clean) + "\n", encoding="utf-8")
+    ok_res = close_wave._verify_wave_harvest_evidence(args)
+    assert ok_res["ok"] is True
+    assert ok_res["require_digests"] is True
+    assert ok_res["duplicate_count"] == 0
+    assert ok_res["digest_issue_count"] == 0
+    assert ok_res["stream_sha384"] == compute_stream_sha384(clean)
+
+    tampered = dict(clean[1])
+    tampered["deltas"] = {"total_new_lines": 999}
+    snap_path.write_text(
+        "\n".join(json.dumps(r) for r in (clean[0], tampered)) + "\n",
+        encoding="utf-8",
+    )
+    bad_res = close_wave._verify_wave_harvest_evidence(args)
+    assert bad_res["ok"] is False
+    assert bad_res["digest_issue_count"] == 1
+    assert bad_res["digest_issues"][0]["status"] == "mismatch"

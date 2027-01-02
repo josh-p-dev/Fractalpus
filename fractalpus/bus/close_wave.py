@@ -161,6 +161,34 @@ def _record_wave_scorecard(
         return {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}", "wave_id": wave, "dry_run": is_dry}
 
 
+def _verify_wave_harvest_evidence(
+    args: argparse.Namespace, *, repo_root: pathlib.Path | str | None = None,
+    ops_dir: pathlib.Path | str | None = None, wave_id: str | None = None,
+) -> dict[str, Any]:
+    """Verify wave harvest snapshots for dedup, ordering, and SHA-384 digests (fail-open)."""
+    wave = str((wave_id if wave_id is not None else getattr(args, "wave", "")) or "").strip() or "wave-current"
+    try:
+        from fractalpus.rsi.harvest_evidence_verifier import verify_harvest_evidence
+
+        _, ops = _resolve_repo_and_ops(args, repo_root=repo_root, ops_dir=ops_dir)
+        snap_path = ops / "rsi" / "wave_snapshots.jsonl"
+        if not snap_path.is_file():
+            return {"ok": True, "skipped": True, "reason": "no_wave_snapshots", "wave_id": wave}
+        records: list[dict[str, Any]] = []
+        for raw_line in snap_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if isinstance(item, dict):
+                records.append(item)
+        require_digests = any(isinstance(r.get("evidence_sha384"), str) and r.get("evidence_sha384") for r in records)
+        report = verify_harvest_evidence(records, require_digests=require_digests)
+        return {"ok": bool(report["ok"]), "wave_id": wave, "require_digests": require_digests, **report}
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, ImportError) as exc:
+        return {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}", "wave_id": wave}
+
+
 def _run_wave_frontier_inquisition(
     args: argparse.Namespace, *, repo_root: pathlib.Path | str | None = None,
     ops_dir: pathlib.Path | str | None = None, wave_id: str | None = None, dry_run: bool | None = None,
@@ -197,7 +225,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
     with contextlib.redirect_stdout(buf):
         rc = resolve_org_bus().cmd_close_wave(args)
 
-    sleep_r = sc_r = inq_r = lease_r = None
+    sleep_r = sc_r = inq_r = hv_r = lease_r = None
     if rc == 0:
         if not bool(getattr(args, "no_retire", False)) and not bool(getattr(args, "dry_run", False)):
             try:
@@ -206,6 +234,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
             except Exception as exc:
                 lease_r = {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
         sleep_r, sc_r, inq_r = run_post_wave_consolidation(args, _force=True), _record_wave_scorecard(args), _run_wave_frontier_inquisition(args)
+        hv_r = _verify_wave_harvest_evidence(args)
 
     raw_stdout = buf.getvalue()
     parsed = None
@@ -217,7 +246,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
     if sleep_r is not None and isinstance(parsed, dict):
         parsed["post_wave_consolidation"] = sleep_r
         parsed.update({k: sleep_r[k] for k in ("legible_scoreboard_line", "semantic_state_digest") if isinstance(sleep_r, dict) and k in sleep_r})
-        parsed.update({k: v for k, v in (("wave_scorecard", sc_r), ("frontier_inquisition", inq_r)) if v is not None})
+        parsed.update({k: v for k, v in (("wave_scorecard", sc_r), ("frontier_inquisition", inq_r), ("harvest_evidence", hv_r)) if v is not None})
         if lease_r and (lease_r.get("released") or lease_r.get("ok") is False):
             parsed["lease_teardown"] = lease_r
         print(json.dumps(parsed, indent=2), flush=True)

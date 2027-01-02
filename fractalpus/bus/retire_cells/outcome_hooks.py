@@ -295,13 +295,19 @@ def _record_active_bai_and_specialist_memory_on_retire(
                     "persona_pair_id": persona_pair_id,
                 },
             )
-            _ro_res = record_role_outcome(target_ops.parent, _rec)
+            _ro_res = record_role_outcome(
+                target_ops.parent,
+                _rec,
+                trigger_auto_evolve=True,
+            )
             out["role_outcome_recorded"] = bool(_ro_res.get("recorded"))
             out["role_outcome_effective"] = bool(_ro_res.get("effective"))
             out["role_outcome_bandit_entry"] = _ro_res.get("bandit_entry")
+            out["role_outcome_auto_evolve"] = _ro_res.get("auto_evolve")
             out["bai_racer_updated"] = bool(_ro_res.get("recorded"))
             out["specialist_memory_recorded"] = bool(_ro_res.get("recorded"))
-        except (OSError, ValueError, TypeError, ImportError) as exc:
+        except (OSError, ValueError, TypeError, ImportError, RuntimeError) as exc:
+            out["role_outcome_error"] = f"{type(exc).__name__}: {exc}"
             _log_degraded_hook("roles.outcomes.record_role_outcome", exc, ops_dir=target_ops)
 
     # 2. Live personality_chemistry trait evolution -> <ops_dir>/specialization/personas.jsonl (state='ACTIVE')

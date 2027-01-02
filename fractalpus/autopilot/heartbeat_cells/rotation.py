@@ -16,6 +16,11 @@ from typing import Any
 from fractalpus.autopilot.multi_repo_hub import resolve_repo_scoped_parent_cid
 from fractalpus.bus.reap_orphans import card_worktree
 from fractalpus.bus_io import file_lock
+from fractalpus.capsules.handoff import (
+    MAX_HANDOFF_JSON_BYTES,
+    MAX_HANDOFF_MD_BYTES,
+    reap_orphaned_staleness_locks,
+)
 from fractalpus.slash_command_format import format_slash_command
 
 from ._common import (
@@ -193,8 +198,8 @@ class _RotationMixin:
             "red_steps": 270.0 if is_l0 else 250.0,
             "yellow_turns": 38.0 if is_l0 else 36.0,
             "red_turns": 50.0 if is_l0 else 48.0,
-            "yellow_context_pct": 0.32,
-            "red_context_pct": 0.40,
+            "yellow_context_pct": 0.55,
+            "red_context_pct": 0.70,
             "context_window_tokens": 1_000_000.0,
             "yellow_transcript_mb": 4.0,
             "red_transcript_mb": 8.0,
@@ -467,8 +472,8 @@ class _RotationMixin:
             ctx_window = float(thresholds.get("context_window_tokens", 1_000_000.0))
             approx_tokens = latest_token_total if latest_token_total is not None else (total_text_bytes / 4.0)
             ctx_pct = (approx_tokens / ctx_window) if ctx_window > 0 else 0.0
-            red_ctx = float(thresholds.get("red_context_pct", 0.40))
-            yellow_ctx = float(thresholds.get("yellow_context_pct", 0.32))
+            red_ctx = float(thresholds.get("red_context_pct", 0.70))
+            yellow_ctx = float(thresholds.get("yellow_context_pct", 0.55))
             if ctx_pct >= red_ctx:
                 red_reasons.append(f"context={ctx_pct * 100:.0f}% >= {red_ctx * 100:.0f}%")
             elif ctx_pct >= yellow_ctx:
@@ -624,6 +629,7 @@ class _RotationMixin:
         cw_fn = _f("card_worktree", card_worktree)
 
         ops_dir = self.repo_root / ".ops"
+        reap_orphaned_staleness_locks(ops_dir)
         handoff_dir = ops_dir / "shifts" / f"auto_handoff_{safe_cid_fn(cid)}"
         handoff_dir.mkdir(parents=True, exist_ok=True)
         handoff_md_path = handoff_dir / "SHIFT_HANDOFF.md"
@@ -764,6 +770,17 @@ class _RotationMixin:
             "board_audit": board_audit,
             "autopilot_health": autopilot_health,
         }
+        try:
+            from fractalpus.consolidation.full_session_handoff_organ import (
+                cap_handoff_json_payload,
+                cap_handoff_markdown,
+            )
+
+            handoff_payload = cap_handoff_json_payload(
+                handoff_payload, max_bytes=MAX_HANDOFF_JSON_BYTES
+            )
+        except Exception:
+            cap_handoff_markdown = None
         write_atomic(handoff_json_path, handoff_payload)
 
         ap_running = autopilot_health.get("running", "unknown")
@@ -829,8 +846,11 @@ class _RotationMixin:
         if current_md_excerpt:
             md_lines.extend(["", "## `.ops/CURRENT.md` Snapshot", current_md_excerpt])
 
+        md_text = "\n".join(md_lines) + "\n"
+        if cap_handoff_markdown is not None:
+            md_text = cap_handoff_markdown(md_text, max_bytes=MAX_HANDOFF_MD_BYTES)
         tmp_md = handoff_md_path.with_suffix(".md.tmp")
-        tmp_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        tmp_md.write_text(md_text, encoding="utf-8")
         tmp_md.replace(handoff_md_path)
         return handoff_md_path, handoff_json_path, handoff_payload
 

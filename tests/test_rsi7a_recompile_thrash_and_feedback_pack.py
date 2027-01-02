@@ -32,6 +32,7 @@ def _write_missing_symbol_pack(
     skill_id: str,
     *,
     module_name: str = "nonexistent_rsi7a_module_xyz",
+    callable_name: str = "run",
     workflow_name: str = "rsi7a missing symbol pack",
 ) -> Path:
     pack_dir = store_dir / skill_id
@@ -51,8 +52,8 @@ def _write_missing_symbol_pack(
                 step_index=0,
                 step_kind="python_callable",
                 modality="python",
-                action=f"{module_name}:run",
-                params={"module": module_name, "callable": "run"},
+                action=f"{module_name}:{callable_name}",
+                params={"module": module_name, "callable": callable_name},
             )
         ],
     )
@@ -137,6 +138,7 @@ def test_missing_target_symbol_quarantines_after_one_failure_and_resumes_on_chan
         tmp_path,
         skill_id,
         module_name="json",
+        callable_name="dumps",
         workflow_name="rsi7a fixed pack",
     )
 

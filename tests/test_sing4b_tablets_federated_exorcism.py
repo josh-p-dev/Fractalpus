@@ -35,7 +35,7 @@ SURVIVOR_MODULES = (
 def test_only_survivor_modules_remain_on_disk() -> None:
     pkg_dir = REPO_ROOT / "fractalpus" / "tablets_federated"
     remaining = sorted(p.name for p in pkg_dir.glob("*.py"))
-    assert remaining == ["schema.py", "scrubber.py"]
+    assert remaining == ["__init__.py", "schema.py", "scrubber.py"]
     assert not (REPO_ROOT / "tests" / "test_tablets_federated_scrubber_signing_edges.py").exists()
     assert not (REPO_ROOT / "tests" / "test_cw3_federated_genius_capsule_transplant.py").exists()
 

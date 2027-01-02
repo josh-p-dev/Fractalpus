@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from fractalpus.commands import get_command_spec, register_all_commands
 from fractalpus.commands.worktree_gc_cmd import (
     COMMAND_SPEC,
     cmd_worktree_gc,
@@ -125,3 +126,34 @@ def test_active_detached_worktree_is_protected(tmp_path: Path) -> None:
     by_path = {Path(w["path"]).resolve(): w for w in report["worktrees"]}
     assert by_path[wt_active.resolve()]["status"] == "active"
     assert by_path[wt_active.resolve()]["action"] == "skipped"
+
+
+def test_live_commands_entrypoint_dispatches_worktree_gc(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _init_repo(tmp_path)
+    wt_detached = tmp_path / "wt-detached-live"
+    _git(repo, "worktree", "add", "--detach", str(wt_detached), "HEAD")
+
+    spec = get_command_spec("worktree-gc")
+    assert spec is not None
+    assert spec.name == "worktree-gc"
+    assert spec.group == "ops"
+    assert spec.handler is cmd_worktree_gc
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="cmd", required=True)
+    registered = register_all_commands(subparsers)
+    assert "worktree-gc" in registered
+
+    args = parser.parse_args(
+        ["worktree-gc", "--repo-root", str(repo), "--dry-run", "--json"]
+    )
+    assert args.func(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema_version"] == "1.0"
+    assert payload["dry_run"] is True
+    assert payload["summary"]["detached"] == 1
+    assert payload["summary"]["removed"] == 0
+    assert wt_detached.exists()

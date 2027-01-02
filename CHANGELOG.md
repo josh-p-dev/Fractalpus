@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.80] - 2027-01-02
+
+**P0 `AUTO-HANDOFF-CURE #9742` (4/4), Operation Singularity Wave 1 (`SING-2/3/4/5/6/7/10A/15B`), Real-RSI `5/6/7/8`, P0 Security `RSI-8A` & Pure-Blood `cards_index_s0` (`HYP-2`)** (**36/36 consecutive published green micro-releases!**) shipping **43 merged commits** since `v5.21.79` (removing **22,500+ dead LOC**)!
+
+### Fixed — P0 `AUTO-HANDOFF-CURE #9742` (4/4) & P0 Security (`RSI-8A`)
+- **`AHC-1` Staleness Union & Hard-Gate (`#9745`, `#9776`):** Active union triggers, compaction #1 hard-gate, unknown diagnostic & banner parity.
+- **`AHC-2` Calibrated Shift Budgets (`#9746`, `#9756`):** Realistic watermarks across config, defaults & watchdog.
+- **`AHC-3` `<10s` Fast Lossless Shift Handoff (`#9747`, `#9786`):** Bounded lossless shift handoff synthesis.
+- **`AHC-4` Pure-Blood PreInvocation Staleness Parity (`#9749`, `#9755`):** Native Blood staleness guard parity wired into `fractalpus-native`.
+- **`RSI-8A` P0 Security (`#9706`, `#9751`):** Fail-closed `fractalpus depot verify` on forged, tampered, or unsigned FIPS 205 packs.
+
+### Added, Accelerated & Exorcised — Operation Singularity Wave 1 & Real-RSI `3..8`
+- **Native Blood `cards_index_s0`, Build-SHA Stamp & Binary Store (`HYP-2 #9713`, `SING-7A/B #9737 #9753`, `SING-15B #9788`):** Pure-Blood `cards_index_s0` crate (`cards-index`/`retire-index`), single content-addressed binary store, native build-SHA version stamp & telemetry parity, and `status_reader`/`install_status_cell`/`org_bus` native bridge.
+- **Massive Dead-Code Exorcism (`SING-4A/B #9752 #9754`, `RSI-3C #9687`, `RSI-5C #9779`, `RSI-6C #9710`):** Removed unreachable `crystallizer/**`, `tablets_federated/**`, legacy Stage-A proof/telemetry scripts, and dead benchmarks (`-22,500+` LOC).
+- **10x–80x Speedups (`SING-2A/B/C #9772 #9739 #9780`, `SING-10A #9787`, `RSI-3A #9685`, `RSI-5A #9711`, `RSI-6B #9709`, `HYP #9686`):** `org_bus` cached dispatch index, `launch-one` `88.9s -> 4.8s`, `anti_theater_guard` 80x speedup, `autopilot_hub.pid` cold-boot race fix, and lazy CLI imports.
+- **Shift-Left Quality, Canonical `write-done` & Real-RSI (`SING-3A/C #9774 #9775`, `SING-5B #9740`, `SING-6B/C #9769 #9743`, `RSI-4..8`):** Pre-PR `anti_theater_guard`, canonical schema v2.0 `write-done` & drainer, real bandit learning loop, pre-push CI bounce guards, `hygiene-scan` `python -I` fix (`RSI-8B #9750`), and `outcome_hooks` ImportError cure (`RSI-8C #9732`).
+
 ## [5.21.79] - 2027-01-02
 
 **`wheel_subpackage_parity` Cure (`#9581`), Windows UTF-8 `status` Fix (`#9585`), `SendMessage` 404 Recovery (`BH-16A`), `BH-9` (3/3), `BH-12C`, `BH-16B` & `BH-17` (3/3)** (**35/35 consecutive published green micro-releases!**) shipping **10 merged commits** since `v5.21.78`!

@@ -17,7 +17,7 @@ def test_config_removes_obsolete_sniper_max_files() -> None:
     assert cfg.get("schema_version") == "1.0"
     assert "sniper_max_files" not in cfg.get("topology", {})
     assert "sniper_max_files" not in cfg.get("adaptive_topology", {})
-    assert cfg.get("shift_budgets", {}).get("context_first_when_tokens_present") is True
+    assert cfg.get("shift_budgets", {}).get("context_first_when_tokens_present") is False
 
 
 def test_config_passes_loader_validation() -> None:
@@ -32,7 +32,7 @@ def test_config_passes_loader_validation() -> None:
 
     assert isinstance(loaded, dict)
     assert loaded.get("schema_version") == "1.0"
-    assert loaded.get("shift_budgets", {}).get("context_first_when_tokens_present") is True
+    assert loaded.get("shift_budgets", {}).get("context_first_when_tokens_present") is False
 
 
 def _collect_dict_keys(obj: object) -> set[str]:
@@ -60,7 +60,7 @@ def test_config_shift_budgets_and_no_nested_sniper_max_files() -> None:
         assert isinstance(value, int) and not isinstance(value, bool) and value > 0
     assert budgets["yellow_turns"] < budgets["red_turns"]
     assert budgets["yellow_steps"] < budgets["red_steps"]
-    assert budgets.get("context_first_when_tokens_present") is True
+    assert budgets.get("context_first_when_tokens_present") is False
 
 
 def test_check_public_hygiene_passes_cleanly() -> None:

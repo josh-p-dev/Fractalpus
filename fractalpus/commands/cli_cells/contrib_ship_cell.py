@@ -381,6 +381,7 @@ def cmd_onboard(args: argparse.Namespace) -> int:
             airgap=bool(getattr(args, "airgap", False)),
             target_schema=str(getattr(args, "target_schema", "2.0") or "2.0"),
             dry_run=bool(getattr(args, "dry_run", False)),
+            interactive=False,
         )
         if as_json:
             print(json.dumps(res, indent=2, default=str))
@@ -516,6 +517,7 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         p_onboard = subparsers.add_parser("onboard", help="Onboard a repository to Fractalpus.")
         p_onboard.add_argument("--repo", default=".", help="Target repository directory (default: .).")
         p_onboard.add_argument("--airgap", action="store_true", help="Configure airgap privacy mode.")
+        p_onboard.add_argument("--auto", action="store_true", help="Run non-interactively with safe defaults.")
         p_onboard.add_argument("--target-schema", dest="target_schema", default="2.0", help="Target schema version (default: 2.0).")
         p_onboard.add_argument("--dry-run", dest="dry_run", action="store_true", help="Dry run without writing files.")
         p_onboard.add_argument("--json", action="store_true", help="Emit JSON output.")

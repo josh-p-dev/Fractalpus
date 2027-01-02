@@ -1400,6 +1400,16 @@ def register_preset_parser(subparsers: argparse._SubParsersAction[argparse.Argum
     return p_preset
 
 
+def _add_gear_set_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--scope", default="org", help="Scope: org, epic:<N>, slot:<name>, or path:<glob>.")
+    parser.add_argument("--min-gear", dest="min_gear", help="Minimum gear bound.")
+    parser.add_argument("--max-gear", dest="max_gear", help="Maximum gear bound.")
+    parser.add_argument("--override", action="store_true", help="Explicit human override (may expand envelope).")
+    parser.add_argument("--repo", help="Repository directory whose .ops/fractalpus.json should be updated.")
+    parser.add_argument("--config", help="Explicit target config JSON path.")
+    parser.add_argument("--json", action="store_true", help="Output JSON.")
+
+
 def register_gear_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
     p_gear = subparsers.add_parser("gear", help="Inspect or set automatic transmission gears (eco/cruise/high/overdrive).")
     gear_sub = p_gear.add_subparsers(dest="gear_command", required=True)
@@ -1413,14 +1423,16 @@ def register_gear_parser(subparsers: argparse._SubParsersAction[argparse.Argumen
 
     p_g_set = gear_sub.add_parser("set", help="Set transmission gear and/or [min_gear, max_gear] envelope.")
     p_g_set.add_argument("gear", help="Target gear.")
-    p_g_set.add_argument("--scope", default="org", help="Scope: org, epic:<N>, slot:<name>, or path:<glob>.")
-    p_g_set.add_argument("--min-gear", dest="min_gear", help="Minimum gear bound.")
-    p_g_set.add_argument("--max-gear", dest="max_gear", help="Maximum gear bound.")
-    p_g_set.add_argument("--override", action="store_true", help="Explicit human override (may expand envelope).")
-    p_g_set.add_argument("--repo", help="Repository directory whose .ops/fractalpus.json should be updated.")
-    p_g_set.add_argument("--config", help="Explicit target config JSON path.")
-    p_g_set.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_gear_set_options(p_g_set)
     p_g_set.set_defaults(func=cmd_gear_set)
+
+    for shorthand_gear in ("eco", "cruise", "high", "overdrive"):
+        p_g_short = gear_sub.add_parser(
+            shorthand_gear,
+            help=f"Shorthand for `gear set {shorthand_gear}`.",
+        )
+        _add_gear_set_options(p_g_short)
+        p_g_short.set_defaults(func=cmd_gear_set, gear=shorthand_gear)
 
     p_g_interview = gear_sub.add_parser(
         "interview",

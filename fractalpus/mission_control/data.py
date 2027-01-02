@@ -145,6 +145,7 @@ __all__ = [
     "_summarize_active_waves",
     "_utc_now_iso",
     "_validate_loopback_watch_url",
+    "build_telemetry_hud_summary",
     "clear_snapshot_cache",
     "collect_autopilot_health",
     "collect_backlog_runway",
@@ -555,3 +556,166 @@ def collect_event_delta(
     bridge = create_event_stream_bridge(repo_root)
     frames = bridge.replay_since(last_event_id)
     return [{"seq": frame.seq, "event": frame.event, "data": frame.data} for frame in frames]
+
+
+def _compute_percentile(sorted_vals: list[float], pct: float) -> float | None:
+    """Compute exact linear-interpolated percentile from a sorted list of samples."""
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 2)
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(rank)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = rank - lo
+    val = sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac
+    return round(val, 2)
+
+
+def _load_telemetry_hud_records(ops_dir: Path) -> list[dict[str, Any]]:
+    """Load real telemetry receipt rows from ``ops_dir`` without double-counting."""
+    collected: list[dict[str, Any]] = []
+    cap_path = ops_dir / "capability_ledger.jsonl"
+    if cap_path.is_file():
+        rows, _ = _read_jsonl_tail_safe(cap_path)
+        for row in rows:
+            if isinstance(row, dict) and str(row.get("state") or "").strip().lower() != "invoked":
+                collected.append(row)
+
+    for rel in (
+        Path("smartscripts") / "exec_receipts.jsonl",
+        Path("jev_receipts.jsonl"),
+        Path("openrouter") / "receipts.jsonl",
+    ):
+        path = ops_dir / rel
+        if path.is_file():
+            rows, _ = _read_jsonl_tail_safe(path)
+            for row in rows:
+                if isinstance(row, dict):
+                    collected.append(row)
+    return collected
+
+
+def build_telemetry_hud_summary(
+    repo_root: Path | str | None = None,
+    *,
+    records: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a plain-English token, cache-savings, cost USD, and P50/P95 latency HUD summary.
+
+    When ``records`` is ``None``, reads local receipt JSONL files under the resolved
+    ``.ops/`` directory. Never fabricates latency or cost estimates when empty.
+    """
+    if records is None:
+        root = _resolve_repo_root(repo_root)
+        ops_dir = _prefer_local_ops_dir(root)
+        rows = _load_telemetry_hud_records(ops_dir)
+    else:
+        rows = [r for r in records if isinstance(r, dict)]
+
+    input_tokens = 0
+    output_tokens = 0
+    cache_read_tokens = 0
+    total_tokens = 0
+    cache_savings_tokens = 0
+    cache_savings_usd = 0.0
+    cost_usd = 0.0
+    latencies: list[float] = []
+
+    for row in rows:
+        in_tok = _safe_nonneg_int(
+            row.get("input_tokens") if row.get("input_tokens") is not None else row.get("prompt_tokens"),
+            0,
+        )
+        out_tok = _safe_nonneg_int(
+            row.get("output_tokens") if row.get("output_tokens") is not None else row.get("completion_tokens"),
+            0,
+        )
+        cache_tok = _safe_nonneg_int(
+            row.get("cache_read_tokens")
+            if row.get("cache_read_tokens") is not None
+            else (row.get("cached_tokens") if row.get("cached_tokens") is not None else row.get("cache_hit_tokens")),
+            0,
+        )
+        row_total = row.get("total_tokens")
+        tot_tok = (
+            _safe_nonneg_int(row_total, in_tok + out_tok + cache_tok)
+            if row_total is not None
+            else (in_tok + out_tok + cache_tok)
+        )
+        saved_tok_raw = row.get("cache_savings_tokens")
+        saved_tok = _safe_nonneg_int(saved_tok_raw, cache_tok) if saved_tok_raw is not None else cache_tok
+
+        input_tokens += in_tok
+        output_tokens += out_tok
+        cache_read_tokens += cache_tok
+        total_tokens += tot_tok
+        cache_savings_tokens += saved_tok
+
+        spend_raw = (
+            row.get("cost_usd")
+            if row.get("cost_usd") is not None
+            else (row.get("cost_usd_est") if row.get("cost_usd_est") is not None else row.get("spend_usd"))
+        )
+        spend_num = _safe_finite_float(spend_raw)
+        if spend_num is not None and spend_num >= 0:
+            cost_usd += spend_num
+
+        saved_usd_num = _safe_finite_float(row.get("cache_savings_usd"))
+        if saved_usd_num is not None and saved_usd_num >= 0:
+            cache_savings_usd += saved_usd_num
+
+        lat_raw = (
+            row.get("latency_ms")
+            if row.get("latency_ms") is not None
+            else (row.get("duration_ms") if row.get("duration_ms") is not None else row.get("elapsed_ms"))
+        )
+        lat_num = _safe_finite_float(lat_raw)
+        if lat_num is not None and lat_num >= 0:
+            latencies.append(lat_num)
+
+    latencies.sort()
+    p50 = _compute_percentile(latencies, 50.0)
+    p95 = _compute_percentile(latencies, 95.0)
+    cost_usd = round(cost_usd, 6)
+    cache_savings_usd = round(cache_savings_usd, 6)
+    observed = len(rows) > 0
+
+    if not observed:
+        plain_english = "No telemetry recorded yet."
+    else:
+        lat_part = (
+            f"latency p50={p50:.1f}ms p95={p95:.1f}ms ({len(latencies)} samples)"
+            if p50 is not None and p95 is not None
+            else "latency no samples recorded"
+        )
+        plain_english = (
+            f"{len(rows)} record(s) | "
+            f"tokens total={total_tokens:,} (in={input_tokens:,}, out={output_tokens:,}, cache={cache_read_tokens:,}) | "
+            f"cache savings={cache_savings_tokens:,} tok (${cache_savings_usd:.4f}) | "
+            f"cost=${cost_usd:.4f} | "
+            f"{lat_part}"
+        )
+
+    return {
+        "schema_version": 1,
+        "observed": observed,
+        "record_count": len(rows),
+        "tokens": {
+            "input": input_tokens,
+            "output": output_tokens,
+            "cache_read": cache_read_tokens,
+            "total": total_tokens,
+        },
+        "cache_savings": {
+            "tokens": cache_savings_tokens,
+            "usd": cache_savings_usd,
+        },
+        "cost_usd": cost_usd,
+        "latency_ms": {
+            "sample_count": len(latencies),
+            "p50": p50,
+            "p95": p95,
+        },
+        "plain_english": plain_english,
+    }

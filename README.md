@@ -11,7 +11,7 @@
 </p>
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 5.21.83" src="https://img.shields.io/badge/version-5.21.83-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 5.21.84" src="https://img.shields.io/badge/version-5.21.84-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
 </p>
@@ -85,7 +85,7 @@ If you prefer installing manually instead of using the 1-click agent prompt abov
 ```bash
 # Install the latest pinned GitHub Release wheel (Python 3.10+, zero dependencies)
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.83/fractalpus-5.21.83-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.84/fractalpus-5.21.84-py3-none-any.whl
 
 # Install plugin rules, hooks, and skills (use --mode copy on Windows)
 fractalpus install --mode copy
@@ -98,7 +98,7 @@ fractalpus doctor
 ```
 
 > [!NOTE]
-> **Windows PowerShell note:** Use a single line for the wheel install command (`pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.83/fractalpus-5.21.83-py3-none-any.whl`). Always download from [`releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) when checking for newer builds.
+> **Windows PowerShell note:** Use a single line for the wheel install command (`pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.84/fractalpus-5.21.84-py3-none-any.whl`). Always download from [`releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) when checking for newer builds.
 
 ### Already Installed? 60-Second Quickstart (Offline, $0)
 
@@ -357,13 +357,13 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.21.83` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `241` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Version** | `v5.21.84` | `pyproject.toml` |
+| **Top-Level CLI Commands** | `243` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `48` (`16` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `83` | `scripts/*.py` |
-| **Core Python Modules** | `2395` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `109` | `fractalpus-native/*/package.blood` |
+| **Live Scripts** | `84` | `scripts/*.py` |
+| **Core Python Modules** | `2423` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `110` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `13` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `180/280` · L1–L3 `600/800` | `fractalpus.config.json` (`shift_budgets`) |
@@ -371,9 +371,9 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 48 skills · 109 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 48 skills · 110 Blood crates)</summary>
 
-- **Native Blood Crates (109):** `airlock_hash_s0` · `architect` · `audio_route_s0` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `backoff_window_s0` · `backpressure_s0` · `budget_ledger_s0`
+- **Native Blood Crates (110):** `airlock_hash_s0` · `architect` · `audio_route_s0` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `backoff_window_s0` · `backpressure_s0` · `budget_ledger_s0`
   `budget_rollup_s0` · `bus` · `bus_comms` · `bus_compact_s0` · `bus_dispatch` · `bus_envelope_lint_s0` · `bus_router_s0` · `bus_status_fast` · `cards_index_s0` · `census_scanner_s0` · `cli` · `cli_doctor_fast`
   `conflict_cone_s0` · `contract_verify_s0` · `cutover_oracle_s0` · `dag_topo_s0` · `diff_scope_s0` · `dirty_hash_s0` · `dirty_tile_s0` · `disjoint_glob_s0` · `disk_reap_s0` · `doctrine_gate_s0` · `epoch_stamp_s0`
   `focus_guard_s0` · `freshness_decay_s0` · `git_lock_probe_s0` · `hdesk_lease_s0` · `headroom_s0` · `hook_policy_s0` · `hooks` · `humanizer` · `hwnd_bounds_s0` · `hygiene_scan_s0` · `inject_filter_s0`
@@ -381,8 +381,8 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
   `motif_hash_s0` · `multi_repo_hub_s0` · `octopus_brain` · `oracle_rsi` · `pheromone_decay_s0` · `plan_seal_s0` · `play_lint_s0` · `podcast` · `policy_pack_s0` · `pqc_sha384_s0` · `pr_queue_rank_s0` · `proc_hygiene_s0`
   `prompt_scan_s0` · `quality_gates` · `quorum_fence_s0` · `read_share_metrics_s0` · `receipt_digest_s0` · `receipt_hmac_s0` · `release_verify_s0` · `scar_cluster_s0` · `scar_dedup_s0` · `seat_fabric_s0`
   `seat_pressure_s0` · `seat_sched_s0` · `share_hit_s0` · `shift_card_scan_s0` · `skill_lint_s0` · `skill_route_s0` · `slot_cutover_s0` · `smartscript_dag_s0` · `smartscript_match_s0` · `smartscript_runner`
-  `smartscript_seal_s0` · `smartscript_verify_s0` · `smartscripts` · `sniper_scope_s0` · `squad_spec_s0` · `stack_detect_s0` · `stigmergy_s0` · `surface_id_s0` · `sys_ffi` · `tile_cohere_s0` · `tile_coherence_s0`
-  `train_queue_s0` · `uia_cache_s0` · `wal_dedup_s0` · `wasapi_meter_s0` · `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0` · `yield_gate_s0`
+  `smartscript_seal_s0` · `smartscript_verify_s0` · `smartscripts` · `sniper_scope_s0` · `squad_spec_s0` · `stack_detect_s0` · `stigmergy_s0` · `surface_id_s0` · `sys_ffi` · `theater_guard_s0` · `tile_cohere_s0`
+  `tile_coherence_s0` · `train_queue_s0` · `uia_cache_s0` · `wal_dedup_s0` · `wasapi_meter_s0` · `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0` · `yield_gate_s0`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
 - **Skills (48):** `/ambitionmaxx` · `/anti-monkey-paw` · `/astra-sniper` · `/blood` · `/borax-party` · `/brainstorm` · `/chief-of-staff` · `/claude-sniper` · `/depot-contribute` · `/exorcise` · `/feedback`
@@ -392,7 +392,7 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 
 </details>
 
-Full CLI inventory (241 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (243 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 </details>

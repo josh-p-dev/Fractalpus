@@ -97,6 +97,35 @@ def _verify_causal_memory_integrity(ops_path: Path) -> dict[str, Any]:
         return {"status": "error", "passed": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _verify_scar_pattern_integrity(
+    ops_path: Path,
+    *,
+    repo_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run scar-pattern deduplication, TTL, and syntax verification during post-wave sleep (fail-open)."""
+    try:
+        from fractalpus.rsi.scar_compiler import _read_rules
+        from fractalpus.rsi.scar_pattern_integrity_verifier import (
+            verify_scar_pattern_integrity,
+        )
+    except ImportError:
+        return {"status": "unavailable", "ok": True}
+    try:
+        records = _read_rules(ops_path / "rsi" / "compiled_scar_rules.json")
+        report = verify_scar_pattern_integrity(records, repo_root=repo_path)
+        return {
+            "status": "ok" if report["ok"] else "issues_found",
+            "ok": bool(report["ok"]),
+            "total_records": int(report["total_records"]),
+            "unique_records": int(report["unique_records"]),
+            "duplicate_count": int(report["duplicate_count"]),
+            "ttl_violation_count": int(report["ttl_violation_count"]),
+            "pattern_issue_count": int(report["pattern_issue_count"]),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _run_bounded_octopus_cycle(
     repo_path: Path,
     *,
@@ -328,12 +357,16 @@ def run_post_wave_consolidation(
 
     wave_scorecard_receipt: dict[str, Any] = {"status": "skipped", "written": False}
     causal_memory_integrity_receipt: dict[str, Any] = {"status": "skipped", "passed": True}
+    scar_pattern_integrity_receipt: dict[str, Any] = {"status": "skipped", "ok": True}
     octopus_cycle_receipt: dict[str, Any] = {"status": "skipped", "ran": False}
     if not repo_error and (deadline - _facade("time", time).monotonic()) > 0.0:
         wave_scorecard_receipt = _facade("_emit_post_wave_scorecard", _emit_post_wave_scorecard)(
             repo_path, ops_path, wave_id=str(wave_id), persist=persist
         )
         causal_memory_integrity_receipt = _verify_causal_memory_integrity(ops_path)
+        scar_pattern_integrity_receipt = _verify_scar_pattern_integrity(
+            ops_path, repo_path=repo_path
+        )
         rem_octo = deadline - _facade("time", time).monotonic()
         if persist and enable_octopus_cycle and rem_octo > 0.5:
             if ops_path.resolve() == (repo_path / ".ops").resolve():
@@ -470,6 +503,7 @@ def run_post_wave_consolidation(
         "all_stages_ok": all_stages_ok,
         "wave_scorecard": wave_scorecard_receipt,
         "causal_memory_integrity": causal_memory_integrity_receipt,
+        "scar_pattern_integrity": scar_pattern_integrity_receipt,
         "octopus_brain_cycle": octopus_cycle_receipt,
         "wave_autophagy": wave_autophagy,
         "semantic_state_digest": post_wave_semantic_digest,

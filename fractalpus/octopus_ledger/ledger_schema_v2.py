@@ -296,6 +296,7 @@ def normalize_legacy_row(row: dict[str, Any]) -> CapabilityLedgerEventV2:
     raw_cap = (
         row.get("capability_id")
         or row.get("organ_id")
+        or row.get("organ")
         or row.get("skill_id")
         or row.get("capability")
         or row.get("hook")
@@ -305,7 +306,11 @@ def normalize_legacy_row(row: dict[str, Any]) -> CapabilityLedgerEventV2:
     )
     if not isinstance(raw_cap, str) or not raw_cap.strip():
         event_hint = str(row.get("event") or row.get("kind") or "").strip()
-        if event_hint == "jit_wal_post" or "jit_wal_post" in event_hint:
+        if (
+            event_hint == "jit_wal_post"
+            or "jit_wal_post" in event_hint
+            or event_hint.startswith(("jit_smartscript", "jit_candidate"))
+        ):
             capability_id = "jit_wal_post"
         elif row.get("provider") or row.get("floor_model"):
             capability_id = "s2_deepseek_floor"

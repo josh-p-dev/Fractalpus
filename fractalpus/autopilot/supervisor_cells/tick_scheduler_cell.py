@@ -326,6 +326,7 @@ def finalize_isolated_subsystem(
     *,
     dry_run: bool,
     timeout_s: float,
+    allow_completed_async: bool = False,
 ) -> Any:
     ds = get_facade()
     name = str(state["name"])
@@ -342,7 +343,7 @@ def finalize_isolated_subsystem(
         if isinstance(finished_at, (int, float))
         else (ds.time.perf_counter() - t0)
     )
-    if not finished or elapsed_s > timeout_s:
+    if not finished or (elapsed_s > timeout_s and not allow_completed_async):
         elapsed_ms = round(elapsed_s * 1000.0, 2)
         receipt = ds.SubsystemReceipt(
             name=name,
@@ -491,6 +492,7 @@ def dispatch_async_subsystem(
                 pending,
                 dry_run=dry_run,
                 timeout_s=timeout_s,
+                allow_completed_async=True,
             )
         with sup._in_flight_lock:
             evicted = sup._evict_if_expired_locked(

@@ -7,7 +7,9 @@ Extracted from `fractalpus/causal_replay.py` (SING-18B #9804).
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -44,6 +46,24 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Causal Squad Synergy Attribution Engine
 # ---------------------------------------------------------------------------
+
+_DEFAULT_EVALUATE_ROUTING_POLICY_DR_OPE = evaluate_routing_policy_dr_ope
+
+
+def _resolve_dr_ope_fn() -> Any:
+    """Honor runtime monkeypatches of ``evaluate_routing_policy_dr_ope`` on facade or cell."""
+    facade = sys.modules.get("fractalpus.causal_replay")
+    if facade is None:
+        try:
+            facade = importlib.import_module("fractalpus.causal_replay")
+        except ImportError:
+            facade = None
+    if facade is not None:
+        facade_fn = getattr(facade, "evaluate_routing_policy_dr_ope", None)
+        if facade_fn is not None and facade_fn is not _DEFAULT_EVALUATE_ROUTING_POLICY_DR_OPE:
+            return facade_fn
+    return evaluate_routing_policy_dr_ope
+
 
 _GENERALIST_ARM_LABELS = frozenset({"generalist", "generalist_matched_budget", "baseline"})
 _VALID_MEMBER_STATUSES = frozenset(
@@ -640,7 +660,7 @@ def attribute_squad_synergy(
             else:
                 target_action = resolved_squad_id
 
-            ope_res = evaluate_routing_policy_dr_ope(
+            ope_res = _resolve_dr_ope_fn()(
                 norm_traces,
                 {"default": target_action},
                 baseline_value=best_solo_pass_rate,

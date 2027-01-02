@@ -145,3 +145,105 @@ def test_self_test_and_blame_ledger_roundtrip(tmp_path: Path) -> None:
     assert path.is_file()
     assert len(loaded) == 1
     assert loaded[0]["blame_id"] == rec["blame_id"]
+
+
+def test_facade_monkeypatch_compatibility(tmp_path: Path, monkeypatch: object) -> None:
+    """Monkeypatching facade constants/callables propagates into extracted cells at call time."""
+    from fractalpus.causal_replay_cells.scm_and_ope import OPEResult
+
+    mp = monkeypatch  # pytest.MonkeyPatch
+
+    # 1. Facade CAUSAL_BLAME_LEDGER_FILENAME override must redirect append & load.
+    custom_name = "custom_blame_override.jsonl"
+    mp.setattr(causal_replay, "CAUSAL_BLAME_LEDGER_FILENAME", custom_name)  # type: ignore[attr-defined]
+    rec = causal_replay.build_retire_causal_blame_record(
+        conversation_id="cid-override",
+        wave_id="sing18b-override",
+        role="builder",
+        level="L3",
+        outcome_verified=True,
+        verified_pass=False,
+        ci_passed=False,
+    )
+    written_path = causal_replay.append_causal_blame_record(tmp_path, rec)
+    assert written_path.name == custom_name
+    assert (tmp_path / custom_name).is_file()
+    assert not (tmp_path / "causal_blame.jsonl").exists()
+    loaded = causal_replay.load_causal_blame_records(tmp_path, conversation_id="cid-override")
+    assert len(loaded) == 1
+    assert loaded[0]["blame_id"] == rec["blame_id"]
+
+    # 2. Facade evaluate_routing_policy_dr_ope override must be honored by both cells.
+    calls: list[str] = []
+
+    def fake_dr_ope(
+        _traces: object,
+        policy: dict[str, str],
+        **_kwargs: object,
+    ) -> OPEResult:
+        calls.append(policy.get("default", ""))
+        return OPEResult(
+            ips=0.5,
+            snips=0.5,
+            dm=0.5,
+            dr=0.5,
+            ess=99.0,
+            ci_low=0.4,
+            ci_high=0.6,
+            standard_error=0.05,
+            verdict="PASS",
+            n_traces=5,
+            clipping_rate=0.0,
+            reason="facade_override_sentinel",
+        )
+
+    mp.setattr(causal_replay, "evaluate_routing_policy_dr_ope", fake_dr_ope)  # type: ignore[attr-defined]
+    traces = [
+        causal_replay.LoggedTrace(
+            trace_id=f"tr-{i}",
+            context={"state": "default"},
+            action="ov_x",
+            propensity=0.5,
+            reward=1.0,
+            outcome_pred=0.5,
+        )
+        for i in range(5)
+    ]
+
+    wave_rep = causal_replay.attribute_wave_outcome(
+        {
+            "wave_id": "w-mp",
+            "outcome": 0.9,
+            "baseline_outcome": 0.5,
+            "task_complexity": "high",
+            "specialization_overlay": "ov_x",
+        },
+        historical_traces=traces,
+    )
+    assert wave_rep.confounding_adjusted is True
+    assert wave_rep.dr_ope_summary is not None
+    assert wave_rep.dr_ope_summary["reason"] == "facade_override_sentinel"
+    assert len(calls) == 1
+
+    squad_rep = causal_replay.attribute_squad_synergy(
+        [
+            {
+                "squad_id": "sq-mp",
+                "outcome": 0.9,
+                "members": [
+                    {"member_id": "m1", "base_role": "arch", "overlay_id": "ov_x"},
+                    {"member_id": "m2", "base_role": "impl", "overlay_id": "ov_y"},
+                ],
+            }
+            for _ in range(3)
+        ],
+        [
+            {"member_id": "m1", "base_role": "arch", "overlay_id": "ov_x", "outcome": 0.7},
+            {"member_id": "m2", "base_role": "impl", "overlay_id": "ov_y", "outcome": 0.6},
+        ],
+        historical_traces=traces,
+    )
+    assert squad_rep.confounding_adjusted is True
+    assert squad_rep.dr_ope_summary is not None
+    assert squad_rep.dr_ope_summary["reason"] == "facade_override_sentinel"
+    assert len(calls) == 2

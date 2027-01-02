@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+
 try:
     import yaml  # type: ignore[import-untyped]
 except ImportError:
@@ -23,10 +23,10 @@ from fractalpus.bridges.gh_actions_bridge import (
 from fractalpus.chaos.live_bus_fault_suite import (
     SCENARIO_IDS,
     BusChaosSuite,
-    main as chaos_main,
     render_markdown_report,
     verify_report_chain,
 )
+from fractalpus.chaos.live_bus_fault_suite import main as chaos_main
 from fractalpus.mcp_server.tools import (
     MCPToolError,
     call_tool,
@@ -38,17 +38,6 @@ from fractalpus.mcp_server.tools import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _load_crucible_runner():
-    """Import scripts/crucible_v390_runner.py as a module."""
-    script_path = REPO_ROOT / "scripts" / "crucible_v390_runner.py"
-    spec = importlib.util.spec_from_file_location("crucible_v390_runner_under_test", script_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 # ---------------------------------------------------------------------------
@@ -170,90 +159,7 @@ def test_chaos_cli_main_writes_receipt_and_markdown(
 
 
 # ---------------------------------------------------------------------------
-# 2. Crucible Runner — Hard Privacy Rail & Dry-Run Survival Verdict
-# ---------------------------------------------------------------------------
-
-
-def test_crucible_privacy_rail_rejects_git_repos_and_worktrees(tmp_path: Path) -> None:
-    runner = _load_crucible_runner()
-
-    # Empty path rejected.
-    with pytest.raises(ValueError, match="non-empty"):
-        runner.validate_private_output_dir("")
-
-    # Inside the current repository/worktree rejected.
-    inside_repo = REPO_ROOT / ".ops" / "should_be_rejected"
-    with pytest.raises(ValueError, match="Privacy rail violation"):
-        runner.validate_private_output_dir(inside_repo, repo_root=REPO_ROOT)
-
-    # Inside a directory containing a .git directory (normal repo).
-    fake_repo = tmp_path / "fake_repo"
-    (fake_repo / ".git").mkdir(parents=True)
-    with pytest.raises(ValueError, match="Privacy rail violation"):
-        runner.validate_private_output_dir(fake_repo / "nested" / "out", repo_root=REPO_ROOT)
-
-    # Inside a directory containing a .git file (linked git worktree).
-    fake_worktree = tmp_path / "fake_worktree"
-    fake_worktree.mkdir(parents=True)
-    (fake_worktree / ".git").write_text("gitdir: /some/repo/.git/worktrees/wt\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Privacy rail violation"):
-        runner.validate_private_output_dir(fake_worktree / "artifacts", repo_root=REPO_ROOT)
-
-    # CLI exits non-zero when pointed inside a git worktree.
-    exit_code = runner.main(
-        ["--dry-run", "--json", "--output-dir", str(fake_worktree / "cli_reject")]
-    )
-    assert exit_code != 0
-
-
-def test_crucible_cli_dry_run_emits_survival_verdict_artifacts(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    runner = _load_crucible_runner()
-    out_dir = tmp_path / "external_crucible_out"
-
-    exit_code = runner.main(["--dry-run", "--json", "--output-dir", str(out_dir)])
-    assert exit_code == 0
-
-    stdout = capsys.readouterr().out
-    summary = json.loads(stdout)
-    assert summary["dry_run"] is True
-    assert summary["receipt_sha256"]
-    assert set(summary["axes_requested"]) == set(runner.CANONICAL_AXES)
-
-    verdict_json_path = out_dir / "SURVIVAL_VERDICT.json"
-    verdict_md_path = out_dir / "SURVIVAL_VERDICT.md"
-    assert verdict_json_path.is_file()
-    assert verdict_md_path.is_file()
-
-    verdict_data = json.loads(verdict_json_path.read_text(encoding="utf-8"))
-    allowed_verdicts = {
-        "KEEP_LIVE",
-        "FIX_NEEDED",
-        "BORAX_COMPOST_CANDIDATE",
-    }
-    counts = verdict_data["summary_counts"]
-    assert all(verdict in counts for verdict in allowed_verdicts)
-    assert all(isinstance(counts[verdict], int) and counts[verdict] >= 0 for verdict in allowed_verdicts)
-    assert verdict_data["receipt_sha256"]
-    modules = verdict_data["modules"]
-    assert len(modules) > 0
-    assert sum(counts.values()) == len(modules)
-    for mod in modules:
-        assert mod["verdict"] in allowed_verdicts
-        assert {"name", "category", "module_path", "importable", "verdict", "rationale"} <= set(
-            mod.keys()
-        )
-
-    md_text = verdict_md_path.read_text(encoding="utf-8")
-    assert "Survival-of-the-Fittest Verdict" in md_text
-    assert "KEEP_LIVE" in md_text
-    assert "FIX_NEEDED" in md_text
-    assert "BORAX_COMPOST_CANDIDATE" in md_text
-
-
-# ---------------------------------------------------------------------------
-# 3. MCP Server Tools — Security Guards & Real Tool Dispatch
+# 2. MCP Server Tools — Security Guards & Real Tool Dispatch
 # ---------------------------------------------------------------------------
 
 

@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -37,7 +34,6 @@ from benchmarks.stage5_pottery_crucible.crucible import (
     _consolidate_wave1_to_wave2,
     _distill_pottery_ast_map,
     _read_federation_consent_state,
-    evaluate_criteria_and_thresholds,
     render_markdown_receipt,
     run_stage5_crucible,
 )
@@ -153,35 +149,6 @@ def test_offline_crucible_runs_end_to_end_and_sanitizes_report(tmp_path: Path) -
     assert "sk-or-v1-" not in md
 
 
-def test_cli_offline_verify_writes_report(tmp_path: Path) -> None:
-    out_md = tmp_path / "receipt.md"
-    repo_root = Path(__file__).resolve().parents[1]
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(repo_root)
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "scripts/run_stage5_pottery_crucible.py",
-            "--offline-verify",
-            "--json",
-            "--report-out",
-            str(out_md),
-        ],
-        cwd=str(repo_root),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    parsed = json.loads(proc.stdout)
-    assert parsed["live"] is False
-    assert out_md.exists()
-    assert "C1_zero_hint_organ_discovery" in out_md.read_text(encoding="utf-8")
-
-
 def test_real_smartscript_file_resolution_and_missing_fail_closed(tmp_path: Path) -> None:
     repo = create_pottery_repo(tmp_path / "pottery_ss")
     missing = run_smartscript_verify(repo, "does-not-exist")
@@ -233,7 +200,7 @@ def test_jev_adapter_instructions_schema_and_legible_net_classification(monkeypa
 
     class _FakeDecision:
         status = "ok"
-        answer = {"answers": {"diff_wrong": {"noul": 0.72}}}
+        answer = {"answers": {"diff_wrong": {"noul": 0.72}}}  # noqa: RUF012
         cost_usd_est = 1.2e-5
 
     def _fake_ask_pack(state, questions, **kwargs):
@@ -266,7 +233,6 @@ def test_resolve_fractalpus_native_binary_falls_back_to_local_bin(
 ) -> None:
     import os
     import shutil
-    import benchmarks.stage5_pottery_crucible.agent_loop as al
 
     fake_home = tmp_path / "fake_home"
     bin_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"

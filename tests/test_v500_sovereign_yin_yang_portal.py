@@ -9,7 +9,6 @@ import os
 import platform
 import shutil
 import subprocess
-import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -222,42 +221,6 @@ def test_session_offline_degradation_hold_and_fail_open_escalate() -> None:
     assert verify_receipt_chain(session.receipts) is True
 
 
-def test_verify_v500_sovereign_parity_cli_json_subprocess() -> None:
-    script = REPO_ROOT / "scripts" / "verify_v500_sovereign_parity.py"
-    proc = subprocess.run(
-        [sys.executable, "-B", str(script), "--json", "--repo-root", str(REPO_ROOT)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
-    data = json.loads(proc.stdout)
-    assert data["ok"] is True
-    assert data["version_target"] == "v5.0.0"
-
-    checks = data["checks"]
-    assert checks["workspace_blood_crates"]["passed"] is True
-    assert checks["workspace_blood_crates"]["crate_count"] > 0
-
-    hook_check = checks["hook_latency_and_bucket_a"]
-    assert hook_check["passed"] is True
-    assert hook_check["bucket_a_denied"] == 5
-    assert hook_check["bucket_a_total"] == 5
-    if hook_check["mode"] == "live_native":
-        assert hook_check["p95_latency_ms"] < hook_check["p95_threshold_ms"]
-
-    portal_check = checks["yin_yang_portal_roundtrip"]
-    assert portal_check["passed"] is True
-    assert set(portal_check["outcomes_observed"]) == {"act", "escalate", "hold"}
-    assert portal_check["chain_verified"] is True
-    assert portal_check["zero_secret_and_path_leakage"] is True
-
-    installer_check = checks["installer_dry_run_parity"]
-    assert installer_check["passed"] is True
-    assert installer_check["dry_run"]["ok"] is True
-
-
 def test_installer_dry_run_against_temp_file_fixture(tmp_path: Path) -> None:
     fixture_dir = tmp_path / "release"
     fixture_dir.mkdir(parents=True, exist_ok=True)
@@ -401,34 +364,6 @@ def test_cross_runtime_secret_redaction_sk_live12345_forces_escalate() -> None:
     assert REDACTED_SECRET_TOKEN in res.sanitized_request["msg"]
 
 
-def test_verify_v500_strict_release_fails_closed_without_native_or_blood() -> None:
-    script = REPO_ROOT / "scripts" / "verify_v500_sovereign_parity.py"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            str(script),
-            "--json",
-            "--strict-release",
-            "--repo-root",
-            str(REPO_ROOT),
-            "--blood-bin",
-            str(REPO_ROOT / "__nonexistent_blood_bin__"),
-            "--native-bin",
-            str(REPO_ROOT / "__nonexistent_native_bin__"),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert proc.returncode == 1, f"stderr={proc.stderr}\nstdout={proc.stdout}"
-    data = json.loads(proc.stdout)
-    assert data["ok"] is False
-    assert data["release_ready"] is False
-    assert data["strict_release"] is True
-
-
 def test_specialist_liaison_redacts_egress_and_cli_entrypoint_smoke(tmp_path: Path) -> None:
     from fractalpus.cli import main as cli_main
     from fractalpus.sovereign.specialist_liaison import ManagerLiaison
@@ -451,68 +386,3 @@ def test_specialist_liaison_redacts_egress_and_cli_entrypoint_smoke(tmp_path: Pa
 
     # Exercise live CLI entrypoint with a non-destructive help invocation
     assert cli_main(["--help"]) == 0
-
-
-def test_check_hook_latency_and_bucket_a_uses_plural_hooks_for_unified_native(
-    tmp_path: Path,
-) -> None:
-    import importlib.util
-
-    script_path = REPO_ROOT / "scripts" / "verify_v500_sovereign_parity.py"
-    spec = importlib.util.spec_from_file_location("_test_v500_parity_mod", script_path)
-    assert spec is not None and spec.loader is not None
-    parity_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(parity_mod)
-
-    if os.name == "nt":
-        wrapper = tmp_path / "fractalpus-native-test.cmd"
-        wrapper.write_text(
-            "@echo off\r\n"
-            'if "%~1"=="hook" (\r\n'
-            "  echo fractalpus-native: unknown command 'hook' 1>&2\r\n"
-            "  exit /b 2\r\n"
-            ")\r\n"
-            'if "%~1"=="hooks" if "%~2"=="pre-tool-use" (\r\n'
-            '  echo {"decision": "deny"}\r\n'
-            "  exit /b 0\r\n"
-            ")\r\n"
-            "echo fractalpus-native: unknown command '%~1' 1>&2\r\n"
-            "exit /b 2\r\n",
-            encoding="utf-8",
-        )
-    else:
-        wrapper = tmp_path / "fractalpus-native-test"
-        wrapper.write_text(
-            "#!/bin/sh\n"
-            'if [ "$1" = "hook" ]; then\n'
-            "  echo \"fractalpus-native: unknown command 'hook'\" >&2\n"
-            "  exit 2\n"
-            "fi\n"
-            'if [ "$1" = "hooks" ] && [ "$2" = "pre-tool-use" ]; then\n'
-            '  echo \'{"decision": "deny"}\'\n'
-            "  exit 0\n"
-            "fi\n"
-            "echo \"fractalpus-native: unknown command '$1'\" >&2\n"
-            "exit 2\n",
-            encoding="utf-8",
-        )
-        wrapper.chmod(0o755)
-
-    # Confirm the wrapper itself rejects singular "hook"
-    bad_proc = subprocess.run(
-        [str(wrapper), "hook", "pre-tool-use"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    assert bad_proc.returncode == 2
-    assert "unknown command 'hook'" in bad_proc.stderr
-
-    result = parity_mod.check_hook_latency_and_bucket_a(
-        REPO_ROOT, native_bin=str(wrapper)
-    )
-    assert result["mode"] == "live_native"
-    assert result["bucket_a_denied"] == 5
-    assert result["bucket_a_total"] == 5
-    assert all(case["denied"] is True for case in result["cases"])

@@ -1596,3 +1596,61 @@ def check_media_privacy_rail(
         "ignored_local_count": int(report["ignored_local_count"]),
         "report": report,
     }
+
+
+def check_zero_silent_zero_gate(
+    repo_root: Path | str | None = None,
+    *,
+    files: Sequence[str] | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Run the Zero-Silent-Zero AST gate against repository modules."""
+    from fractalpus.vitals.zero_silent_zero_gate import run_gate
+
+    root = Path(repo_root).expanduser() if repo_root is not None else Path.cwd()
+    report = run_gate(repo_root=root, files=files, strict=strict)
+    ok = bool(report["ok"])
+    violations = list(report["violations"])
+    parse_errors = list(report["parse_errors"])
+    alarms = [
+        {
+            "code": str(item.get("violation_code") or "ZERO_SILENT_ZERO"),
+            "severity": _ADVISORY_SEVERITY,
+            "detail": f"{item.get('file')}:{item.get('line')}: {item.get('reason')}",
+        }
+        for item in violations
+    ]
+    alarms.extend(
+        {
+            "code": "ZERO_SILENT_ZERO_PARSE_ERROR",
+            "severity": _ADVISORY_SEVERITY,
+            "detail": f"{item.get('file')}: {item.get('error')}",
+        }
+        for item in parse_errors
+    )
+    status = "ok" if ok else _ADVISORY_SEVERITY
+    _emit_hygiene_telemetry(
+        ops_dir=root / ".ops",
+        check_name="check_zero_silent_zero_gate",
+        effective=True,
+        behavioral_delta=(
+            f"status={status};scanned={int(report['scanned_files'])};"
+            f"violations={len(violations)};parse_errors={len(parse_errors)}"
+        ),
+        detail={
+            "status": status,
+            "scanned_files": int(report["scanned_files"]),
+            "violation_count": len(violations),
+            "parse_error_count": len(parse_errors),
+            "strict": bool(strict),
+        },
+    )
+    return {
+        "status": status,
+        "ok": ok,
+        "alarms": alarms,
+        "violations": violations,
+        "parse_errors": parse_errors,
+        "scanned_files": int(report["scanned_files"]),
+        "report": report,
+    }

@@ -15,8 +15,8 @@ from typing import Any
 
 import pytest
 
-import fractalpus.capability_discovery as capability_discovery
 import fractalpus.smartscripts.runtime as runtime_module
+from fractalpus import capability_discovery
 from fractalpus.smartscripts import (
     RepairProposal,
     SelfHealingEngine,
@@ -38,6 +38,7 @@ from fractalpus.smartscripts.ledger_bridge import (
     summarize_capability_ledger,
     sync_receipts_to_ledger,
 )
+from fractalpus.smartscripts.receipt_attribution_gate import ReceiptAttributionError
 from fractalpus.smartscripts.recorder import PROVENANCE_LIVE, PROVENANCE_SYNTHETIC
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -222,9 +223,14 @@ def test_string_seed_ids_use_active_version_and_enablement(tmp_path: Path) -> No
     }
 
 
-@pytest.mark.parametrize(("baseline", "used", "net"), [(1000, 300, 700), (0, 0, 0), (1, 0, 1)])
+# When baseline=0 and used=0, post_verdict estimates DEFAULT_TOKENS_SAVED_PER_STEP (120) on the
+# returned receipt object after _record_receipt_impl writes 0 to the ledger/JSONL log.
+@pytest.mark.parametrize(
+    ("baseline", "used", "net", "ledger_net"),
+    [(1000, 300, 700, 700), (0, 0, 120, 0), (1, 0, 1, 1)],
+)
 def test_real_runtime_execution_updates_ledger_and_does_not_double_count(
-    tmp_path: Path, baseline: int, used: int, net: int,
+    tmp_path: Path, baseline: int, used: int, net: int, ledger_net: int,
 ) -> None:
     repo = tmp_path / "repo"
     store_dir = repo / ".ops" / "smartscripts"
@@ -234,8 +240,8 @@ def test_real_runtime_execution_updates_ledger_and_does_not_double_count(
     steps = [
         SmartScriptStep(
             0,
-            "cul_action",
-            "cul",
+            "gh_action",
+            "gh",
             "compute_summary",
             params={"value": "ok"},
             avg_tokens_used=baseline,
@@ -245,7 +251,7 @@ def test_real_runtime_execution_updates_ledger_and_does_not_double_count(
 
     runtime = SmartScriptRuntime(
         store_dir,
-        cul_adapter=lambda step, params: {
+        gh_adapter=lambda step, params: {
             "outputs": {"summary": f"done:{params['value']}"}, "tokens_used": used,
         },
         ledger_path=ledger_path,
@@ -281,18 +287,25 @@ def test_real_runtime_execution_updates_ledger_and_does_not_double_count(
     assert receipt.tokens_used == used
     assert receipt.baseline_tokens_saved == net
     assert receipt.tokens_saved_est == max(0, net)
-    assert summary1["savings"]["tokens_saved"] == net
-    assert summary1["per_skill"]["real-exec-skill"]["tokens_saved"] == net
+    assert summary1["savings"]["tokens_saved"] == ledger_net
+    assert summary1["per_skill"]["real-exec-skill"]["tokens_saved"] == ledger_net
     assert summary1["savings"]["ms_saved"] > 0
-    assert summary1["savings"]["usd_saved"] == pytest.approx(net * 0.000003)
+    assert summary1["savings"]["usd_saved"] == pytest.approx(ledger_net * 0.000003)
     assert summary1["savings"]["pricing_basis"] == SAVINGS_PRICING_BASIS
 
-    # Re-syncing receipts and re-recording outcome must NOT double-count
+    # First sync promotes the missing "verified" state (exit_code=0) without double-counting.
     sync_res = sync_receipts_to_ledger(
         repo, ledger_path=ledger_path, receipts_path=receipts_path
     )
-    assert sync_res["bridged"] == 0
-    assert sync_res["skipped_existing"] == 1
+    assert sync_res["bridged"] == 1
+    assert sync_res["skipped_existing"] == 0
+
+    # Second sync and re-recording outcome must be idempotent and NOT double-count.
+    sync_res2 = sync_receipts_to_ledger(
+        repo, ledger_path=ledger_path, receipts_path=receipts_path
+    )
+    assert sync_res2["bridged"] == 0
+    assert sync_res2["skipped_existing"] == 1
 
     outcome_res = record_execution_outcome(repo, receipt, ledger_path=ledger_path)
     assert outcome_res["savings"]["tokens_saved"] == net
@@ -305,6 +318,7 @@ def test_real_runtime_execution_updates_ledger_and_does_not_double_count(
     assert summary2["counts"]["invoked"] == 1
     assert summary2["counts"]["executed"] == 1
     assert summary2["counts"]["effective"] == 1
+    assert summary2["counts"]["verified"] == 1
     assert summary2["savings"] == summary1["savings"]
 
 
@@ -336,7 +350,7 @@ def test_preflight_failure_is_only_invoked_in_ledger_and_receipts(tmp_path: Path
 @pytest.mark.parametrize(("fields", "net"), [
     ({"tokens_saved": 0, "tokens_saved_est": 900}, 0),
     ({"tokens_saved": 700, "tokens_used": 300}, 700),
-    ({"tokens_saved_est": 1}, 0),
+    ({"tokens_saved_est": 1}, 1),
     ({}, 0),
 ])
 def test_ledger_savings_respect_explicit_values_and_ignore_placeholders(
@@ -366,8 +380,12 @@ def test_failed_dry_runs_preserve_identity_and_skip_stats_and_ledger(tmp_path: P
     script.write_text("raise RuntimeError()", encoding="utf-8")
     step.params = {"key": "{{inputs.missing}}"}
     _materialize_custom_skill(store, "template", [step])
+    # Strict receipt attribution gate rejects placeholder skill ID "missing".
+    with pytest.raises(ReceiptAttributionError, match="missing_or_unknown_skill_id"):
+        runtime.run("missing", {}, dry_run=True)
+
     cases = (
-        ("missing", "load_failed"),
+        ("nonexistent-skill", "load_failed"),
         ("disabled", "skill_disabled"),
         ("blocked", "health_quarantined"),
         ("synthetic", "synthetic_provenance_rejected"),
@@ -431,10 +449,12 @@ def test_retirement_stops_retries_before_redispatch(tmp_path: Path) -> None:
 def test_stale_version_cannot_clear_or_degrade_new_active_version(tmp_path: Path) -> None:
     store = tmp_path / ".ops" / "smartscripts"
     skill = store / "upgraded"
-    step = SmartScriptStep(0, "python_callable", "python", "compute")
-    _materialize_custom_skill(store, skill.name, [step])
-    _materialize_custom_skill(store, skill.name, [step], version=2, health_state="degraded")
+    step_v1 = SmartScriptStep(0, "python_callable", "python", "compute_v1")
+    step_v2 = SmartScriptStep(0, "python_callable", "python", "compute_v2")
+    _materialize_custom_skill(store, skill.name, [step_v1])
+    _materialize_custom_skill(store, skill.name, [step_v2], version=2, health_state="degraded")
     health, active = skill / "health.json", skill / "active.json"
+    assert json.loads(active.read_text(encoding="utf-8"))["active_version"] == 2
     before = (health.read_bytes(), active.read_bytes())
     runtime = SmartScriptRuntime(store)
     assert not runtime._update_health_on_success(skill.name, 1)

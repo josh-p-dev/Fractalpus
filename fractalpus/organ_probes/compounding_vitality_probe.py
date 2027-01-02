@@ -215,10 +215,22 @@ def _inspect_composition_cycles(comp_dir: Path) -> tuple[list[str], int]:
     return cycles, len(records)
 
 
-def _evaluate_loop1_smartscript_adoption(ops_dir: Path) -> dict[str, Any]:
+def _evaluate_loop1_smartscript_adoption(
+    ops_dir: Path,
+    *,
+    auto_reconcile: bool = False,
+) -> dict[str, Any]:
     cockpit_path = ops_dir / "smartscript_adoption_cockpit.json"
     comp_dir = ops_dir / "smartscripts" / "compositions"
     violations: list[str] = []
+    reconciliation_result: dict[str, Any] | None = None
+
+    if auto_reconcile and comp_dir.is_dir():
+        from fractalpus.smartscripts.composition_dag_hygiene import (
+            reconcile_compositions_dir,
+        )
+
+        reconciliation_result = reconcile_compositions_dir(comp_dir)
 
     data, err = _read_json_dict(cockpit_path)
     status_val = ""
@@ -329,6 +341,7 @@ def _evaluate_loop1_smartscript_adoption(ops_dir: Path) -> dict[str, Any]:
         "compositions_inspected": comp_count,
         "composition_cycles": cycles,
         "composition_remediation": composition_remediation,
+        "composition_reconciliation": reconciliation_result,
         "violations": violations,
     }
 
@@ -663,13 +676,17 @@ def evaluate_compounding_vitality(
     min_native_hit_rate: float = DEFAULT_MIN_NATIVE_HIT_RATE,
     native_routing_window_hours: float | None = DEFAULT_NATIVE_ROUTING_WINDOW_HOURS,
     now_utc: datetime | None = None,
+    auto_reconcile: bool = False,
 ) -> dict[str, Any]:
     """Evaluate all 4 live compounding loops for ``repo_root``."""
     root = Path(repo_root).resolve()
     ops_dir = root / ".ops"
     now = now_utc or datetime.now(timezone.utc)
 
-    loop1 = _evaluate_loop1_smartscript_adoption(ops_dir)
+    loop1 = _evaluate_loop1_smartscript_adoption(
+        ops_dir,
+        auto_reconcile=auto_reconcile,
+    )
     loop2 = _evaluate_loop2_specialization(
         root,
         ops_dir,
@@ -897,6 +914,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_NATIVE_ROUTING_WINDOW_HOURS,
         help="Trailing window in hours for Loop 4 native routing receipts (<=0 evaluates all-time history).",
     )
+    parser.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="Idempotently quarantine cyclic SmartScript composition manifests before evaluating Loop 1.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     report = evaluate_compounding_vitality(
@@ -905,6 +927,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         staleness_hours=args.staleness_hours,
         min_native_hit_rate=args.min_native_hit_rate,
         native_routing_window_hours=args.native_routing_window_hours,
+        auto_reconcile=args.reconcile,
     )
     if args.emit_json:
         print(json.dumps(report, indent=2, sort_keys=True))

@@ -174,9 +174,15 @@ def test_live_pack(pack_id, repo, tmp_path):
         "life/meeting-or-video-to-playbook": {"transcript_path": "meeting.txt"},
         "life/voice-braindump-to-action": {"transcript_path": "meeting.txt"},
         "life/cross-app-pipeline": {"input_path": "fruit.csv"},
+        "redteam/api-fuzz-and-contract-breaker": {
+            "schema": {"type": "object", "properties": {"name": {"type": "string"}}}
+        },
     }
     result = run_creative_pack(pack_id, repo_root=repo, **inputs.get(pack_id, {}))
-    assert result["ok"] is True, result.get("summary")
+    if pack_id == "redteam/secrets-and-egress-hunter" and not result["receipts"]["airgap_ok"]:
+        assert result["ok"] is False, "airgap_ok=False must fail honestly"
+    else:
+        assert result["ok"] is True, result.get("summary")
     assert result["pack_id"] == pack_id
     for port in port_names(CATALOG[pack_id]["produces"]):
         assert result["ports"][port], port

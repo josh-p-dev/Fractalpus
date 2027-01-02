@@ -391,20 +391,29 @@ def compile_all_harnesses(
     return {name: TARGET_EMITTERS[name](normalized) for name in selected}
 
 
-_MANAGED_COMMAND_MARKERS: tuple[str, ...] = (
-    "hooks/session_start.py",
-    "hooks/pre_tool_use_dispatcher.py",
-    "hooks/post_tool_use_dispatcher.py",
-    "hooks/pre_invocation_hook.py",
-    "hooks/post_invocation_hook.py",
-    "hooks/pcp_recovery_hook.py",
-    "hooks/stop_truth_check_hook.py",
-    "hooks/fractal_topology_guard.py",
+_MANAGED_PREFIX_MARKERS: tuple[str, ...] = (
     "hooks/guards/",
     "fractalpus/hooks/",
     "plugins/fractalpus/",
     "fractalpus-hook",
 )
+
+
+def _derive_managed_command_markers() -> tuple[str, ...]:
+    """Derive Fractalpus-managed hook script markers dynamically from repo hooks and default spec."""
+    markers: set[str] = set(_MANAGED_PREFIX_MARKERS)
+    repo_root = Path(__file__).resolve().parents[2]
+    hooks_dir = repo_root / "hooks"
+    if hooks_dir.is_dir():
+        for py_file in hooks_dir.glob("*.py"):
+            if not py_file.name.startswith("_"):
+                markers.add(f"hooks/{py_file.name}".lower())
+    for entry in default_canonical_spec().hooks:
+        norm = _normalize_cmd(entry.command).lower()
+        for token in norm.split():
+            if token.startswith("hooks/") and token.endswith(".py"):
+                markers.add(token)
+    return tuple(sorted(markers))
 
 
 def _normalize_cmd(cmd: Any) -> str:
@@ -418,7 +427,7 @@ def _is_managed_command(cmd: str, compiled_commands: set[str]) -> bool:
     if norm in compiled_commands:
         return True
     low = norm.lower()
-    return any(marker in low for marker in _MANAGED_COMMAND_MARKERS)
+    return any(marker in low for marker in _derive_managed_command_markers())
 
 
 def _is_managed_hook_dict(obj: Mapping[str, Any], compiled_commands: set[str]) -> bool:

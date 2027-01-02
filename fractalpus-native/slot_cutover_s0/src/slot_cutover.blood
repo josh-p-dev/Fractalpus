@@ -99,14 +99,20 @@ pub fn eval_cutover(
     }
 }
 
+pub struct RollbackFlags {
+    pub previous_verified: bool,
+    pub health_ok: bool,
+}
+
 pub fn eval_rollback(
     active_slot: str,
     active_epoch: u64,
     previous_slot: str,
     previous_epoch: u64,
-    previous_verified: bool,
-    health_ok: bool,
+    flags: RollbackFlags,
 ) -> RollbackDecision {
+    let previous_verified = flags.previous_verified
+    let health_ok = flags.health_ok
     let rollback_needed = false
     let selected_slot = ""
     let selected_epoch: u64 = 0u64

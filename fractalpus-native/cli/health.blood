@@ -165,7 +165,7 @@ pub fn smoke_slot_cutover_s0() -> bool needs {} {
     let c_same = slot_cutover_s0.eval_cutover("blue", 1u64, "blue", 2u64, true)
     let c_unver = slot_cutover_s0.eval_cutover("blue", 1u64, "green", 2u64, false)
     let c_down = slot_cutover_s0.eval_cutover("blue", 3u64, "green", 2u64, true)
-    let r_sel = slot_cutover_s0.eval_rollback("green", 2u64, "blue", 1u64, true, false)
+    let r_sel = slot_cutover_s0.eval_rollback("green", 2u64, "blue", 1u64, slot_cutover_s0.RollbackFlags { previous_verified: true, health_ok: false })
     c_ok.ok && c_ok.accepted && !c_same.accepted && !c_unver.accepted && !c_down.accepted && r_sel.rollback_needed && r_sel.selected_slot == "blue"
 }
 

@@ -43,7 +43,7 @@ priv fn run_self_test() -> u64 {
     }
 
     // 5. Safe rollback selected on unhealthy active slot
-    let r_sel = eval_rollback("green", 2u64, "blue", 1u64, true, false)
+    let r_sel = eval_rollback("green", 2u64, "blue", 1u64, RollbackFlags { previous_verified: true, health_ok: false })
     if r_sel.ok && r_sel.rollback_needed && r_sel.selected_slot == "blue" && r_sel.selected_epoch == 1u64 && r_sel.reason == "rollback_selected" {
         passed += 1u64
     }
@@ -243,7 +243,7 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
                 std.sys.Stdio.write_out("$out\n")?
                 return 2u8
             }
-            let decision = eval_rollback(active_slot, active_epoch, previous_slot, previous_epoch, previous_verified, health_ok)
+            let decision = eval_rollback(active_slot, active_epoch, previous_slot, previous_epoch, RollbackFlags { previous_verified, health_ok })
             let out = encode_rollback_json(decision)
             std.sys.Stdio.write_out("$out\n")?
             0u8

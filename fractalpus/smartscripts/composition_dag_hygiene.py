@@ -15,12 +15,22 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 SKIP_METADATA_FILENAMES: frozenset[str] = frozenset({"health.json"})
 QUARANTINE_DIRNAME = "_quarantine"
+
+
+class CompositionCycleError(ValueError):
+    """Raised when persisting a composition manifest would violate DAG acyclicity."""
+
+    def __init__(self, message: str, *, cycles: list[str], comp_dir: str) -> None:
+        super().__init__(message)
+        self.cycles = list(cycles)
+        self.comp_dir = comp_dir
 
 
 def _read_json_mapping(path: Path) -> dict[str, Any] | None:
@@ -271,51 +281,127 @@ def would_introduce_cycle(
     base_graph = _build_graph(records)
     existing_cycles = set(_detect_cycles_from_graph(base_graph))
 
-    combined_graph: dict[str, set[str]] = {k: set(v) for k, v in base_graph.items()}
-    cand_nodes: set[str] = set()
+    cand_graph: dict[str, set[str]] = {}
     for src, dst in cand_edges:
-        cand_nodes.add(src)
-        cand_nodes.add(dst)
+        cand_graph.setdefault(src, set()).add(dst)
+    internal_cycles = _detect_cycles_from_graph(cand_graph)
+
+    combined_graph: dict[str, set[str]] = {k: set(v) for k, v in base_graph.items()}
+    for src, dst in cand_edges:
         combined_graph.setdefault(src, set()).add(dst)
 
     all_cycles = _detect_cycles_from_graph(combined_graph)
     new_cycles = [c for c in all_cycles if c not in existing_cycles]
-    if new_cycles:
-        return True, sorted(new_cycles)
-
-    # Also reject self-cycles explicitly even if an identical edge existed on disk.
-    self_loops = [f"self_cycle:{s}->{d}" for s, d in cand_edges if s == d]
-    if self_loops:
-        return True, sorted(set(self_loops))
+    combined_violations = sorted(set(new_cycles) | set(internal_cycles))
+    if combined_violations:
+        return True, combined_violations
 
     return False, []
 
 
-def _record_priority_key(rec: Mapping[str, Any]) -> tuple[int, tuple[tuple[str, str], ...], str]:
-    """Deterministic retention order: higher occurrences first, then canonical edges/name."""
-    edges_canon = tuple(sorted(rec.get("edges", ())))
-    return (-int(rec.get("occurrences", 0)), edges_canon, str(rec.get("name", "")))
+def assert_composition_acyclic(
+    comp_dir: Path | str,
+    candidate_manifest: Mapping[str, Any],
+    *,
+    exclude_filename: str | None = None,
+) -> None:
+    """Fail closed with :class:`CompositionCycleError` if *candidate_manifest* creates a cycle."""
+    cdir = Path(comp_dir)
+    has_cycle, cycles = would_introduce_cycle(
+        cdir,
+        candidate_manifest,
+        exclude_filename=exclude_filename,
+    )
+    if has_cycle:
+        raise CompositionCycleError(
+            f"Refusing to persist cyclic composition manifest in {cdir}: "
+            f"{', '.join(cycles)}",
+            cycles=cycles,
+            comp_dir=str(cdir),
+        )
+
+
+def persist_composition_manifest(
+    comp_dir: Path | str,
+    filename: str,
+    manifest: Mapping[str, Any],
+    *,
+    overwrite: bool = False,
+) -> Path:
+    """Validate strict DAG acyclicity and atomically persist *manifest* under *comp_dir*.
+
+    Raises :class:`CompositionCycleError` before touching disk if *manifest*
+    introduces any self-loop, 2-node mutual recursion, or N-node directed cycle.
+    """
+    cdir = Path(comp_dir)
+    clean_name = Path(filename).name
+    if not clean_name or clean_name != filename:
+        raise ValueError(f"filename must be a single path segment, got {filename!r}")
+    target = cdir / clean_name
+    if target.exists() and not overwrite:
+        raise FileExistsError(
+            f"Composition manifest {clean_name!r} already exists at {target}; "
+            "pass overwrite=True to replace it."
+        )
+    assert_composition_acyclic(
+        cdir,
+        manifest,
+        exclude_filename=clean_name if overwrite else None,
+    )
+    cdir.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(dict(manifest), indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{clean_name}.", suffix=".tmp", dir=str(cdir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _record_priority_key(
+    rec: Mapping[str, Any],
+    *,
+    preferred_edge_set: frozenset[tuple[str, str]] = frozenset(),
+) -> tuple[int, int, tuple[tuple[str, str], ...], str]:
+    """Deterministic retention order: preferred edges first, then higher occurrences, canonical edges/name."""
+    edges_list = rec.get("edges", ())
+    edges_canon = tuple(sorted(edges_list))
+    is_preferred = 0 if (preferred_edge_set and any(e in preferred_edge_set for e in edges_list)) else 1
+    return (is_preferred, -int(rec.get("occurrences", 0)), edges_canon, str(rec.get("name", "")))
 
 
 def reconcile_compositions_dir(
     comp_dir: Path | str,
     *,
     dry_run: bool = False,
+    preferred_edges: Sequence[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Idempotently quarantine cyclic manifests in *comp_dir* until DAG is cycle-free.
 
-    Retains manifests greedily in deterministic priority order (higher
-    ``occurrences`` first, then lexicographically canonical edge list and
-    filename). Any manifest whose edges would create a self-loop, 2-node mutual
-    recursion, or N-node directed cycle against the already-retained set is
-    atomically moved into ``<comp_dir>/_quarantine/<filename>`` so metadata
-    files like ``health.json`` and valid acyclic manifests are never touched.
+    Retains manifests greedily in deterministic priority order (explicit
+    *preferred_edges* first when provided, then higher ``occurrences``, then
+    lexicographically canonical edge list and filename). Any manifest whose edges
+    would create a self-loop, 2-node mutual recursion, or N-node directed cycle
+    against the already-retained set is atomically moved into
+    ``<comp_dir>/_quarantine/<filename>`` so metadata files like ``health.json``
+    and valid acyclic manifests are never touched.
     """
     cdir = Path(comp_dir)
+    quarantine_dir = cdir / QUARANTINE_DIRNAME
     if not cdir.is_dir():
         return {
             "ok": True,
             "comp_dir": str(cdir),
+            "quarantine_dir": str(quarantine_dir),
             "dry_run": bool(dry_run),
             "cycles_before": 0,
             "cycles_after": 0,
@@ -323,6 +409,7 @@ def reconcile_compositions_dir(
             "cycle_details_after": [],
             "quarantined": [],
             "preserved": [],
+            "pruned_edges": [],
             "idempotent_noop": True,
         }
 
@@ -332,6 +419,7 @@ def reconcile_compositions_dir(
         return {
             "ok": True,
             "comp_dir": str(cdir),
+            "quarantine_dir": str(quarantine_dir),
             "dry_run": bool(dry_run),
             "cycles_before": 0,
             "cycles_after": 0,
@@ -339,13 +427,19 @@ def reconcile_compositions_dir(
             "cycle_details_after": [],
             "quarantined": [],
             "preserved": [str(r["name"]) for r in records],
+            "pruned_edges": [],
             "idempotent_noop": True,
         }
 
-    ordered = sorted(records, key=_record_priority_key)
+    preferred_edge_set = frozenset((str(s).strip(), str(d).strip()) for s, d in (preferred_edges or ()))
+    ordered = sorted(
+        records,
+        key=lambda rec: _record_priority_key(rec, preferred_edge_set=preferred_edge_set),
+    )
     retained_graph: dict[str, set[str]] = {}
     preserved_names: list[str] = []
     to_quarantine: list[dict[str, Any]] = []
+    pruned_edges: set[tuple[str, str]] = set()
 
     for rec in ordered:
         edges: list[tuple[str, str]] = rec["edges"]
@@ -359,13 +453,13 @@ def reconcile_compositions_dir(
 
         if _detect_cycles_from_graph(trial_graph):
             to_quarantine.append(rec)
+            pruned_edges.update(edges)
         else:
             retained_graph = trial_graph
             preserved_names.append(str(rec["name"]))
 
     quarantined_names: list[str] = []
     if not dry_run and to_quarantine:
-        quarantine_dir = cdir / QUARANTINE_DIRNAME
         quarantine_dir.mkdir(parents=True, exist_ok=True)
         for rec in to_quarantine:
             src_path: Path = rec["path"]
@@ -381,6 +475,7 @@ def reconcile_compositions_dir(
     return {
         "ok": len(after_cycles) == 0,
         "comp_dir": str(cdir),
+        "quarantine_dir": str(quarantine_dir),
         "dry_run": bool(dry_run),
         "cycles_before": len(before_cycles),
         "cycles_after": len(after_cycles),
@@ -388,6 +483,7 @@ def reconcile_compositions_dir(
         "cycle_details_after": after_cycles,
         "quarantined": sorted(quarantined_names),
         "preserved": sorted(preserved_names),
+        "pruned_edges": [f"{src}->{dst}" for src, dst in sorted(pruned_edges)],
         "idempotent_noop": len(quarantined_names) == 0,
     }
 
@@ -395,10 +491,13 @@ def reconcile_compositions_dir(
 __all__ = [
     "QUARANTINE_DIRNAME",
     "SKIP_METADATA_FILENAMES",
+    "CompositionCycleError",
+    "assert_composition_acyclic",
     "detect_composition_cycles",
     "detect_cycles_involving_node",
     "extract_directed_edges",
     "extract_sequence_edges",
+    "persist_composition_manifest",
     "reconcile_compositions_dir",
     "would_introduce_cycle",
 ]

@@ -199,79 +199,20 @@ def _detect_repo_stacks(repo_root: Path) -> dict[str, Any]:
 
 
 def _inspect_composition_cycles(comp_dir: Path) -> tuple[list[str], int]:
-    """Detect mutual-recursion pairs and directed cycles in meta-compositions."""
+    """Detect mutual-recursion pairs and directed cycles via shared DAG hygiene module."""
     if not comp_dir.is_dir():
         return [], 0
 
-    pairs_seen: dict[tuple[str, str], list[str]] = {}
-    graph: dict[str, set[str]] = {}
-    files_inspected = 0
+    from fractalpus.smartscripts.composition_dag_hygiene import (
+        _build_graph,
+        _detect_cycles_from_graph,
+        _load_composition_records,
+    )
 
-    for path in sorted(comp_dir.glob("*.json")):
-        if path.name.lower() == "health.json":
-            continue
-        data, err = _read_json_dict(path)
-        if err or data is None:
-            continue
-        files_inspected += 1
-        chain_raw = data.get("chain")
-        chain: list[str] = []
-        if isinstance(chain_raw, list):
-            chain = [str(item).strip() for item in chain_raw if str(item).strip()]
-        if not chain:
-            steps = data.get("steps")
-            if isinstance(steps, list):
-                for step in steps:
-                    if isinstance(step, dict):
-                        sub = str(step.get("sub_smartscript") or "").strip()
-                        if sub:
-                            chain.append(sub)
-        if len(chain) < 2:
-            continue
-        for idx in range(len(chain) - 1):
-            src, dst = chain[idx], chain[idx + 1]
-            if not src or not dst:
-                continue
-            graph.setdefault(src, set()).add(dst)
-            pairs_seen.setdefault((src, dst), []).append(path.name)
-
-    cycles: list[str] = []
-    seen_pairs: set[tuple[str, str]] = set()
-
-    # Check direct mutual-recursion pairs (meta-A-to-B <-> meta-B-to-A)
-    for (src, dst) in sorted(pairs_seen.keys()):
-        if src == dst:
-            cycles.append(f"self_cycle:{src}->{dst}")
-            continue
-        if (dst, src) in pairs_seen:
-            canon = (min(src, dst), max(src, dst))
-            if canon not in seen_pairs:
-                seen_pairs.add(canon)
-                cycles.append(f"mutual_recursion:{canon[0]}<->{canon[1]}")
-
-    # General DFS cycle detection for 3+ node cycles
-    color: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
-    path_stack: list[str] = []
-
-    def _dfs(node: str) -> None:
-        color[node] = 1
-        path_stack.append(node)
-        for nxt in sorted(graph.get(node, ())):
-            state = color.get(nxt, 0)
-            if state == 1:
-                cycle_slice = path_stack[path_stack.index(nxt) :]
-                if len(cycle_slice) >= 3:
-                    cycles.append(f"cycle:{'->'.join([*cycle_slice, nxt])}")
-            elif state == 0:
-                _dfs(nxt)
-        path_stack.pop()
-        color[node] = 2
-
-    for node in sorted(graph.keys()):
-        if color.get(node, 0) == 0:
-            _dfs(node)
-
-    return sorted(set(cycles)), files_inspected
+    records = _load_composition_records(comp_dir)
+    graph = _build_graph(records)
+    cycles = _detect_cycles_from_graph(graph)
+    return cycles, len(records)
 
 
 def _evaluate_loop1_smartscript_adoption(ops_dir: Path) -> dict[str, Any]:
@@ -347,6 +288,32 @@ def _evaluate_loop1_smartscript_adoption(ops_dir: Path) -> dict[str, Any]:
     for cyc in cycles:
         violations.append(f"smartscript_adoption:{cyc}")
 
+    composition_remediation: dict[str, Any] = (
+        {
+            "required": True,
+            "reason": "composition_dag_cycles_detected",
+            "comp_dir": str(comp_dir),
+            "cycle_count": len(cycles),
+            "cycles": list(cycles),
+            "action": "reconcile_compositions_dir",
+            "command": (
+                "python -c \"from fractalpus.smartscripts.composition_dag_hygiene "
+                "import reconcile_compositions_dir; "
+                f"print(reconcile_compositions_dir({str(comp_dir)!r}))\""
+            ),
+        }
+        if cycles
+        else {
+            "required": False,
+            "reason": "none",
+            "comp_dir": str(comp_dir),
+            "cycle_count": 0,
+            "cycles": [],
+            "action": "none",
+            "command": None,
+        }
+    )
+
     return {
         "healthy": len(violations) == 0,
         "status": "HEALTHY" if not violations else "UNHEALTHY",
@@ -361,6 +328,7 @@ def _evaluate_loop1_smartscript_adoption(ops_dir: Path) -> dict[str, Any]:
         "api_keys_configured": api_keys_configured,
         "compositions_inspected": comp_count,
         "composition_cycles": cycles,
+        "composition_remediation": composition_remediation,
         "violations": violations,
     }
 
@@ -673,6 +641,12 @@ def format_scorecard(report: dict[str, Any]) -> str:
         f"  [3] Capability Ledger      : {l3.get('status')} (ss_hits={l3.get('ss_hits')}, spec_hits={l3.get('spec_hits')})",
         f"  [4] Native Routing Cutover : {l4.get('status')} (native={l4.get('native_hits')}, fallback={l4.get('python_fallback_hits')}, rate={l4.get('native_hit_rate')})",
     ]
+    remediation = l1.get("composition_remediation") or {}
+    if remediation.get("required"):
+        lines.append(
+            f"  Remediation (DAG cycles={remediation.get('cycle_count', 0)}): "
+            f"{remediation.get('command') or remediation.get('action')}"
+        )
     violations = report.get("violations") or []
     if violations:
         lines.append(f"  Violations ({len(violations)}):")

@@ -589,6 +589,13 @@ priv fn smoke_budget_rollup_s0() -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn smoke_shift_card_scan_s0() -> bool needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = shift_card_scan_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -679,6 +686,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
     if smoke_slot_cutover_s0() { passed_crates.push("slot_cutover_s0") }
     if smoke_hygiene_scan_s0() { passed_crates.push("hygiene_scan_s0") }
     if smoke_cards_index_s0() { passed_crates.push("cards_index_s0") }
+    if smoke_shift_card_scan_s0() { passed_crates.push("shift_card_scan_s0") }
     if smoke_train_queue_s0() { passed_crates.push("train_queue_s0") }
     if smoke_world_state_delta_s0() { passed_crates.push("world_state_delta_s0") }
     if smoke_cutover_oracle_s0() { passed_crates.push("cutover_oracle_s0") }
@@ -733,20 +741,40 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
 
 priv fn run_status_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let json = has_flag(args, "--json")
+    let repo_root_arg = flag_value(args, "--repo-root")
+    let ops_dir_arg = flag_value(args, "--ops-dir")
+    let shifts_dir_arg = flag_value(args, "--shifts-dir")
+    let repo_root = if repo_root_arg.is_empty() { "." } else { repo_root_arg }
+    let ops_dir = if ops_dir_arg.is_empty() { std.path.join(repo_root, ".ops") } else { ops_dir_arg }
+    let shifts_dir = if shifts_dir_arg.is_empty() { std.path.join(ops_dir, "shifts") } else { shifts_dir_arg }
+    let scan_summary = scan_shift_cards_summary(shifts_dir)
     let opts = bus_comms.status.StatusOptions {
-        repo_root: ".",
-        ops_dir: ".ops",
-        shifts_dir: ".ops/shifts",
+        repo_root,
+        ops_dir,
+        shifts_dir,
         ledger_addr: "",
         include_telemetry: false,
     }
     let view = bus_comms.status.read_status_live(opts)
     if json {
-        let body = bus_comms.status.format_json(view)
+        let base_body = bus_comms.status.format_json(view)
+        let scan_body = shift_card_scan_json(scan_summary)
+        let body = inject_shift_card_scan_json(base_body, scan_body)
         std.sys.Stdio.write_out("$body\n")?
     } else {
         let body = bus_comms.status.format_summary(view)
         std.sys.Stdio.write_out("$body\n")?
+        if scan_summary.dir_exists {
+            let total = scan_summary.total_scanned
+            let active = scan_summary.active_count
+            let retired = scan_summary.retired_count
+            let stale = scan_summary.stale_count
+            let corrupt = scan_summary.corrupt_count
+            let ms = std.json.encode(scan_summary.scan_ms)
+            std.sys.Stdio.write_out("[OK] Shift cards (blood_s0): scanned=$total active=$active retired=$retired stale=$stale corrupt=$corrupt (${ms}ms)\n")?
+        } else {
+            std.sys.Stdio.write_out("[OK] Shift cards (blood_s0): missing\n")?
+        }
     }
     0u8
 }
@@ -919,6 +947,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock,
         "airlock-hash-s0" | "airlock_hash_s0" => airlock_hash_s0.run_cli_args(tail.view_of()),
         "skill-route-s0" | "skill_route_s0" => skill_route_s0.run_cli_args(tail.view_of()),
         "hygiene-scan" | "hygiene_scan_s0" => hygiene_scan_s0.run_cli_args(tail.view_of()),
+        "shift-card-scan" | "shift_card_scan_s0" => shift_card_scan_s0.run_cli_args(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

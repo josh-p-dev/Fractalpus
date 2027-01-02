@@ -182,11 +182,7 @@ priv fn slice_to_str(bytes: [u8], start: u64, end: u64) -> Option<str> {
     if (end < start || end > bytes.len()) {
         return .None
     }
-    let out = std.bytes.Bytes.with_capacity(end - start)
-    for i in start..end {
-        out.push_byte(bytes[i])
-    }
-    match (try out.to_str()) {
+    match (try std.text.from_utf8_slice(bytes[start..end])) {
         .Ok(s) => .Some(s)
         .Err(_) => .None
     }
@@ -713,7 +709,16 @@ priv fn path_exists_safe(p: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn check_done_present(dir: str, done_dir: str, conversation_id: str, slot: str) -> bool needs { std.sys.Fs } {
+priv fn has_name(names: [str], target: str) -> bool {
+    for i in 0u64..names.len() {
+        if (names[i] == target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_done_present_fast(dir: str, done_dir: str, subdirs: [str], conversation_id: str, slot: str) -> bool needs { std.sys.Fs } {
     if (!done_dir.is_empty()) {
         if (!conversation_id.is_empty()) {
             let p1 = std.path.join(std.path.join(done_dir, conversation_id), "DONE.json")
@@ -734,7 +739,7 @@ priv fn check_done_present(dir: str, done_dir: str, conversation_id: str, slot: 
             }
         }
     }
-    if (!conversation_id.is_empty()) {
+    if (!conversation_id.is_empty() && has_name(subdirs, conversation_id)) {
         let p4 = std.path.join(std.path.join(dir, conversation_id), "DONE.json")
         if (path_exists_safe(p4)) {
             return true
@@ -758,12 +763,19 @@ pub fn scan_shift_cards(dir: str, done_dir: str) -> Result<ScanResponse, str> ne
     }
 
     let cards: Vec<ShiftCardRecord> = []
+    let subdirs: Vec<str> = []
     let total_scanned: u64 = 0
     let active_count: u64 = 0
     let retired_count: u64 = 0
     let stale_count: u64 = 0
     let corrupt_count: u64 = 0
     let ignored_sidecars: u64 = 0
+
+    for entry in entries {
+        if (entry.kind is .Dir) {
+            subdirs.push(entry.name.clone())
+        }
+    }
 
     for entry in entries {
         match (entry.kind) {
@@ -836,7 +848,7 @@ pub fn scan_shift_cards(dir: str, done_dir: str) -> Result<ScanResponse, str> ne
                     continue
                 }
 
-                let done_present = check_done_present(dir, done_dir, meta.conversation_id, meta.slot)
+                let done_present = check_done_present_fast(dir, done_dir, subdirs.view_of(), meta.conversation_id, meta.slot)
                 let status_low = to_ascii_lower(meta.status)
                 if (status_low == "active" || status_low == "running" || status_low == "in_progress" || status_low == "in-progress") {
                     active_count += 1

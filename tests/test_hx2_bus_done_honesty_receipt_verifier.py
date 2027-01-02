@@ -279,3 +279,44 @@ def test_require_pr_receipts_false_allows_non_pr_unit_check() -> None:
     assert res.approved is True
     assert res.reason_codes == ()
     assert verify_integrity_receipt_digest(res.integrity_receipt) is True
+
+
+def test_org_bus_live_entrypoint_dispatches_done_honesty_receipt_verifier(
+    tmp_path: pathlib.Path,
+) -> None:
+    from scripts import org_bus
+
+    # Valid live_verified payload via live scripts.org_bus PEP 562 dispatch
+    approved = org_bus.verify_done_honesty_receipt(
+        _base_live_payload(),
+        verified_at_utc=_FIXED_TS,
+    )
+    assert approved.approved is True
+    assert approved.verdict == "approved"
+    assert approved.effective_tier == "live_verified"
+    assert approved.reason_codes == ()
+    assert org_bus.verify_integrity_receipt_digest(approved.integrity_receipt) is True
+
+    # Fabricated live_verified claim rejected via live scripts.org_bus dispatch
+    fabricated = _base_live_payload()
+    fabricated.pop("command")
+    fabricated.pop("stdout")
+    fabricated.pop("exit_code")
+    fabricated.pop("provenance")
+    rejected = org_bus.verify_done_honesty_receipt(
+        fabricated,
+        verified_at_utc=_FIXED_TS,
+    )
+    assert rejected.approved is False
+    assert rejected.verdict == "rejected"
+    assert "fabricated_live_verified:missing_live_receipt" in rejected.reason_codes
+    assert org_bus.verify_integrity_receipt_digest(rejected.integrity_receipt) is True
+
+    # File verification via live scripts.org_bus dispatch (UTF-8 BOM safe)
+    done_file = tmp_path / "DONE.json"
+    done_file.write_text(json.dumps(_base_unit_payload()), encoding="utf-8-sig")
+    file_res = org_bus.verify_done_honesty_file(done_file, verified_at_utc=_FIXED_TS)
+    assert file_res.approved is True
+    assert file_res.effective_tier == "unit_verified"
+    assert org_bus.verify_integrity_receipt_digest(file_res.integrity_receipt) is True
+

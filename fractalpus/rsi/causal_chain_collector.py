@@ -13,11 +13,12 @@ import json
 import math
 import os
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.rsi.causal_chain_collector_verifier import verify_causal_chain_integrity
 from fractalpus.rsi.proof_receipt import _check_causal_chain
 
 CAUSAL_CHAINS_REL_PATH = Path(".ops") / "rsi" / "causal_chains.jsonl"
@@ -40,7 +41,16 @@ __all__ = [
     "load_previously_consumed_evidence_ids",
     "mark_evidence_ids_consumed",
     "record_real_causal_chain_receipt",
+    "verify_collected_causal_chains",
 ]
+
+
+def verify_collected_causal_chains(
+    records: Sequence[Mapping[str, Any]],
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Delegate integrity verification of collected causal-chain records."""
+    return verify_causal_chain_integrity(records, **kwargs)
 
 
 def link_root_cause_context(

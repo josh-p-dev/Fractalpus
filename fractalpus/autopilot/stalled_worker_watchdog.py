@@ -24,12 +24,16 @@ zero invented concurrency caps, and zero ETA estimates.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
+import signal
+import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -172,6 +176,402 @@ def _extract_level(card: dict[str, Any]) -> str:
     return raw.strip().lower() if isinstance(raw, str) else ""
 
 
+def _coerce_positive_pid(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _extract_card_pids(card: Mapping[str, Any]) -> list[int]:
+    """Extract deduplicated exact numeric PIDs recorded on a shift card."""
+    found: list[int] = []
+    seen: set[int] = set()
+    for single_key in ("pid", "root_pid", "worker_pid"):
+        pid = _coerce_positive_pid(card.get(single_key))
+        if pid is not None and pid not in seen:
+            seen.add(pid)
+            found.append(pid)
+    for list_key in ("child_pids", "process_pids", "pids"):
+        raw = card.get(list_key)
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+            for item in raw:
+                pid = _coerce_positive_pid(item)
+                if pid is not None and pid not in seen:
+                    seen.add(pid)
+                    found.append(pid)
+    return found
+
+
+def _shift_pids_path(ops_dir: Path, conversation_id: str) -> Path:
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in conversation_id.strip())
+    return ops_dir / "shifts" / "pids" / f"{safe}.json"
+
+
+def record_shift_child_pids(
+    ops_dir: Path | str,
+    conversation_id: str,
+    pids: Sequence[int],
+    *,
+    parent_pid: int | None = None,
+) -> Path:
+    """Atomically record exact numeric child PIDs owned by ``conversation_id``."""
+    cid = _clean_id(conversation_id)
+    if cid is None:
+        raise ValueError("conversation_id must be a valid non-empty string")
+    validated_pids: list[int] = []
+    seen: set[int] = set()
+    for raw_pid in pids:
+        pid = _coerce_positive_pid(raw_pid)
+        if pid is None:
+            raise ValueError(f"child pid must be a positive integer, got {raw_pid!r}")
+        if pid not in seen:
+            seen.add(pid)
+            validated_pids.append(pid)
+    resolved_parent = _coerce_positive_pid(parent_pid) if parent_pid is not None else None
+    path = _shift_pids_path(Path(ops_dir), cid)
+    _atomic_write_json(
+        path,
+        {
+            "schema": WATCHDOG_SCHEMA,
+            "conversation_id": cid,
+            "parent_pid": resolved_parent,
+            "child_pids": validated_pids,
+            "recorded_at": time.time(),
+        },
+    )
+    return path
+
+
+def load_shift_child_pids(ops_dir: Path | str, conversation_id: str) -> list[int]:
+    """Load exact numeric child PIDs recorded for ``conversation_id``."""
+    cid = _clean_id(conversation_id)
+    if cid is None:
+        return []
+    data = _read_json_dict(_shift_pids_path(Path(ops_dir), cid))
+    if not isinstance(data, dict):
+        return []
+    return _extract_card_pids(data)
+
+
+def collect_process_table() -> dict[int, int]:
+    """Return ``{pid: ppid}`` for live processes using pure stdlib OS probes."""
+    table: dict[int, int] = {}
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            th32cs_snapprocess = 0x00000002
+            invalid_handle_value = ctypes.c_void_p(-1).value
+
+            class _ProcessEntry32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", wintypes.LONG),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+            kernel32.Process32FirstW.restype = wintypes.BOOL
+            kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+            kernel32.Process32NextW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+            if snap and snap != invalid_handle_value:
+                try:
+                    entry = _ProcessEntry32W()
+                    entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+                    if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+                        while True:
+                            pid = int(entry.th32ProcessID)
+                            ppid = int(entry.th32ParentProcessID)
+                            if pid > 0:
+                                table[pid] = ppid
+                            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                                break
+                finally:
+                    kernel32.CloseHandle(snap)
+            return table
+        except (AttributeError, OSError, ValueError):
+            return table
+
+    proc_dir = Path("/proc")
+    if proc_dir.is_dir():
+        try:
+            for child in proc_dir.iterdir():
+                if not child.name.isdigit():
+                    continue
+                stat_file = child / "stat"
+                try:
+                    raw = stat_file.read_text(encoding="utf-8", errors="ignore")
+                    end_comm = raw.rfind(")")
+                    if end_comm == -1:
+                        continue
+                    fields = raw[end_comm + 2 :].split()
+                    if len(fields) >= 2:
+                        pid = int(child.name)
+                        ppid = int(fields[1])
+                        if pid > 0:
+                            table[pid] = ppid
+                except (OSError, ValueError):
+                    continue
+            return table
+        except OSError:
+            return table
+
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid=,ppid="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                pid = int(parts[0])
+                ppid = int(parts[1])
+                if pid > 0:
+                    table[pid] = ppid
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return table
+
+
+def find_descendant_pids(
+    root_pids: Sequence[int],
+    ppid_map: Mapping[int, int],
+) -> list[int]:
+    """Return exact numeric descendant PIDs (plus valid roots) in leaves-first order."""
+    children_by_ppid: dict[int, list[int]] = {}
+    for pid, ppid in ppid_map.items():
+        if isinstance(pid, bool) or isinstance(ppid, bool) or pid <= 0 or ppid <= 0:
+            continue
+        children_by_ppid.setdefault(ppid, []).append(pid)
+
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    ordered: list[int] = []
+    visited: set[int] = set()
+    queue: deque[int] = deque()
+
+    for raw_root in root_pids:
+        root = _coerce_positive_pid(raw_root)
+        if root is None or root in visited or root in (self_pid, parent_pid):
+            continue
+        visited.add(root)
+        ordered.append(root)
+        queue.append(root)
+
+    while queue:
+        current = queue.popleft()
+        for child_pid in sorted(children_by_ppid.get(current, ())):
+            if child_pid in visited or child_pid in (self_pid, parent_pid):
+                continue
+            visited.add(child_pid)
+            ordered.append(child_pid)
+            queue.append(child_pid)
+
+    ordered.reverse()
+    return ordered
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Check whether exact numeric ``pid`` is currently running."""
+    checked = _coerce_positive_pid(pid)
+    if checked is None:
+        return False
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            process_query_limited_information = 0x1000
+            still_active = 259
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(process_query_limited_information, False, checked)
+            if not handle:
+                return False
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) == still_active
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return False
+
+    try:
+        os.kill(checked, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def terminate_exact_pid(pid: int, *, timeout_s: float = 2.0) -> bool:
+    """Terminate ONLY the verified exact numeric ``pid`` (never by process name)."""
+    checked = _coerce_positive_pid(pid)
+    if checked is None:
+        raise ValueError(f"pid must be a positive integer, got {pid!r}")
+    if checked in (os.getpid(), os.getppid()):
+        return False
+
+    if not is_pid_alive(checked):
+        return True
+
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            process_terminate = 0x0001
+            synchronize = 0x00100000
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateProcess.restype = wintypes.BOOL
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(process_terminate | synchronize, False, checked)
+            if not handle:
+                return not is_pid_alive(checked)
+            try:
+                ok = bool(kernel32.TerminateProcess(handle, 1))
+                if ok:
+                    wait_ms = max(0, int(max(0.0, float(timeout_s)) * 1000.0))
+                    kernel32.WaitForSingleObject(handle, wait_ms)
+                return not is_pid_alive(checked)
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return not is_pid_alive(checked)
+
+    try:
+        os.kill(checked, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while time.monotonic() < deadline:
+        if not is_pid_alive(checked):
+            return True
+        time.sleep(0.05)
+
+    try:
+        os.kill(checked, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return not is_pid_alive(checked)
+    return not is_pid_alive(checked)
+
+
+def reap_orphan_process_trees(
+    ops_dir: Path | str,
+    lanes: Sequence[Mapping[str, Any]],
+    *,
+    dry_run: bool = True,
+    protected_pids: Sequence[int] = (),
+    timeout_s: float = 2.0,
+    ppid_map: Mapping[int, int] | None = None,
+) -> dict[str, Any]:
+    """Reap exact numeric descendant PIDs belonging ONLY to retired/orphan lanes."""
+    ops_path = Path(ops_dir)
+    process_table = dict(ppid_map) if ppid_map is not None else collect_process_table()
+
+    protected: set[int] = {os.getpid(), os.getppid()}
+    for raw_p in protected_pids:
+        p = _coerce_positive_pid(raw_p)
+        if p is not None:
+            protected.add(p)
+
+    # Protect every PID (and descendant) belonging to active healthy/nudge lanes.
+    active_roots: list[int] = []
+    for lane in lanes:
+        if lane.get("classification") not in (CLASSIFICATION_HEALTHY, CLASSIFICATION_NUDGE_REQUIRED):
+            continue
+        active_roots.extend(_extract_card_pids(lane))
+        cid = _clean_id(lane.get("conversation_id"))
+        if cid is not None:
+            active_roots.extend(load_shift_child_pids(ops_path, cid))
+    for pid in find_descendant_pids(active_roots, process_table):
+        protected.add(pid)
+    for pid in active_roots:
+        protected.add(pid)
+
+    candidate_roots: list[int] = []
+    candidate_cids: list[str] = []
+    for lane in lanes:
+        if lane.get("classification") not in (CLASSIFICATION_READY_TO_RETIRE, CLASSIFICATION_STALE_ORPHAN):
+            continue
+        cid = _clean_id(lane.get("conversation_id"))
+        if cid is not None:
+            candidate_cids.append(cid)
+            candidate_roots.extend(load_shift_child_pids(ops_path, cid))
+        candidate_roots.extend(_extract_card_pids(lane))
+
+    tree_pids = find_descendant_pids(candidate_roots, process_table)
+    would_terminate: list[int] = []
+    terminated: list[int] = []
+    already_exited: list[int] = []
+    skipped_protected: list[int] = []
+    failed: list[int] = []
+
+    for pid in tree_pids:
+        if pid in protected:
+            skipped_protected.append(pid)
+            continue
+        if not is_pid_alive(pid):
+            already_exited.append(pid)
+            continue
+        if dry_run:
+            would_terminate.append(pid)
+            continue
+        if terminate_exact_pid(pid, timeout_s=timeout_s):
+            terminated.append(pid)
+        else:
+            failed.append(pid)
+
+    return {
+        "dry_run": bool(dry_run),
+        "kill_method": "exact_numeric_pid",
+        "candidate_conversation_ids": sorted(set(candidate_cids)),
+        "candidate_root_pids": sorted(set(candidate_roots)),
+        "would_terminate_pids": would_terminate,
+        "terminated_pids": terminated,
+        "already_exited_pids": already_exited,
+        "skipped_protected_pids": skipped_protected,
+        "failed_pids": failed,
+    }
+
+
 def _is_completed_status(card: dict[str, Any]) -> bool:
     if card.get("done") is True:
         return True
@@ -287,6 +687,7 @@ def classify_shift_card(
         "reason": reason,
         "idle_seconds": idle_seconds,
         "has_done_receipt": done_receipt is not None,
+        "child_pids": _extract_card_pids(card),
     }
 
 
@@ -367,6 +768,7 @@ def scan_stalled_workers(
     stale_seconds: float = DEFAULT_STALE_SECONDS,
     orphan_seconds: float = DEFAULT_ORPHAN_SECONDS,
     nudge: bool = False,
+    reap_orphans: bool = False,
     dry_run: bool = False,
     now_ts: float | None = None,
     done_resolver: DoneResolver | None = None,
@@ -420,8 +822,16 @@ def scan_stalled_workers(
             dry_run=dry_run,
         )
 
+    reap_report: dict[str, Any] | None = None
+    if reap_orphans:
+        reap_report = reap_orphan_process_trees(
+            ops_path,
+            lanes,
+            dry_run=dry_run,
+        )
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-    return {
+    result: dict[str, Any] = {
         "schema": WATCHDOG_SCHEMA,
         "ops_dir": str(ops_path),
         "shifts_active_dir": str(active_dir),
@@ -436,3 +846,6 @@ def scan_stalled_workers(
         "nudges_skipped_dedup": nudges_skipped_dedup,
         "lanes": lanes,
     }
+    if reap_report is not None:
+        result["reap_report"] = reap_report
+    return result

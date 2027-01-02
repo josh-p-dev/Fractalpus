@@ -293,9 +293,14 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     if getattr(args, "json", False):
         cli = get_cli_module()
+        plugins_dir = (
+            Path(args.plugins_dir).expanduser().resolve()
+            if getattr(args, "plugins_dir", None)
+            else cli._default_plugins_parent_dir()
+        )
         payload = cli._collect_status(
-            repo=getattr(args, "repo", None),
-            plugins_dir=getattr(args, "plugins_dir", None),
+            repo_dir=repo_root,
+            plugins_dir=plugins_dir,
         )
         overlay = build_status_triage_overlay(repo_root)
         payload["scar_sniper_proposals"] = overlay["scar_sniper_proposals"]

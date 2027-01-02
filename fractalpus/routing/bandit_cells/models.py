@@ -8,6 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.routing.bandit_cells.complexity_bucket_leaf import (
+    _COMPLEXITY_MAP,
+    normalize_complexity_bucket,
+)
+
 BANDIT_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
 
 _DEFAULT_GEAR_PRIORS: dict[str, tuple[float, float]] = {
@@ -15,17 +20,6 @@ _DEFAULT_GEAR_PRIORS: dict[str, tuple[float, float]] = {
     "cruise": (0.05, 35.0),
     "high": (0.12, 55.0),
     "overdrive": (0.25, 80.0),
-}
-
-_COMPLEXITY_MAP: dict[str, str] = {
-    "eco": "low",
-    "low": "low",
-    "cruise": "medium",
-    "medium": "medium",
-    "med": "medium",
-    "high": "high",
-    "overdrive": "critical",
-    "critical": "critical",
 }
 
 _EXT_TO_STACK: dict[str, str] = {
@@ -51,14 +45,6 @@ _MARKER_TO_STACK: tuple[tuple[str, str], ...] = (
     ("tsconfig.json", "ts"),
     ("package.json", "ts"),
 )
-
-
-def normalize_complexity_bucket(value: str | None) -> str:
-    """Normalize a complexity/gear label to ``low|medium|high|critical``."""
-    if value is None:
-        return "medium"
-    norm = str(value).strip().lower()
-    return _COMPLEXITY_MAP.get(norm, "medium")
 
 
 def _norm_token(value: str | None, default: str = "*") -> str:
@@ -282,3 +268,19 @@ class BanditSelection:
             "feature_hash": self.feature_hash,
             "feature_vector": dict(self.feature_vector) if self.feature_vector is not None else None,
         }
+
+
+__all__ = [
+    "BANDIT_GEARS",
+    "_COMPLEXITY_MAP",
+    "_DEFAULT_GEAR_PRIORS",
+    "_EXT_TO_STACK",
+    "_MARKER_TO_STACK",
+    "BanditContextKey",
+    "BanditObservation",
+    "BanditSelection",
+    "GearPosterior",
+    "_norm_token",
+    "infer_repo_stack",
+    "normalize_complexity_bucket",
+]

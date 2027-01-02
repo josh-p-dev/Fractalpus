@@ -139,6 +139,8 @@ def _normalize_step(raw: Any, index: int) -> Any:
                 or "cmd" in data
             )
             data["step_kind"] = "shell" if has_shell_hint else "verify"
+        elif str(data.get("step_kind")).strip().lower() == "shell_command":
+            data["step_kind"] = "shell"
 
         if not data.get("modality"):
             data["modality"] = "cli"

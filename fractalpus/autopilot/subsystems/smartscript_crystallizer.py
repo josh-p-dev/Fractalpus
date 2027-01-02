@@ -1193,32 +1193,6 @@ def _process_repo(
     chunk_bytes = int(config.get("chunk_bytes", DEFAULT_CHUNK_BYTES))
     bytes_remaining = max_bytes
 
-    new_entries: list[dict[str, Any]] = []
-    new_bytes_read = 0
-    cursor_advanced = False
-    budget_hit = False
-
-    for rel_path in DEFAULT_WAL_RELPATHS:
-        if time.monotonic() >= deadline or bytes_remaining <= 0:
-            budget_hit = True
-            break
-        target = repo_root / rel_path
-        entries, read_bytes, advanced, hit = _read_file_incremental(
-            target,
-            cursor_files,
-            deadline=deadline,
-            max_bytes_remaining=bytes_remaining,
-            chunk_bytes=chunk_bytes,
-        )
-        new_entries.extend(entries)
-        new_bytes_read += read_bytes
-        bytes_remaining -= read_bytes
-        if advanced:
-            cursor_advanced = True
-        if hit:
-            budget_hit = True
-            break
-
     auto_activate = is_auto_activate_enabled(repo_root)
     # P0 Security Lock (#5945): autopilot NEVER auto-federates/uploads/publishes
     # crystallized SmartScripts to external/public repos or depot hubs.
@@ -1257,6 +1231,70 @@ def _process_repo(
     reflex_drafts_rejected: list[dict[str, Any]] = []
     reflex_drafts_graduated: list[dict[str, Any]] = []
     depot_available = _is_depot_available()
+
+    # 0. Ingest, filter, shadow-verify, and graduate genuine multi-step reflex_drafts/
+    # BEFORE the 2 MiB transcript byte-cap scan so large WAL files can never starve
+    # draft graduation (#9998).
+    if time.monotonic() < deadline:
+        (
+            d_scanned,
+            d_rejected,
+            d_graduated,
+            d_receipts,
+            d_gate_rejected,
+            d_names,
+        ) = _ingest_reflex_drafts(
+            repo_root,
+            store_dir=store_dir,
+            staged_dir=staged_dir,
+            shadow_receipts_dir=shadow_receipts_dir,
+            auto_activate=auto_activate,
+            dry_run=dry_run,
+            deadline=deadline,
+            shadow_replay_fn=shadow_replay_fn,
+            expected_shadow_digest=expected_shadow_digest,
+        )
+        reflex_drafts_scanned += d_scanned
+        reflex_drafts_rejected.extend(d_rejected)
+        reflex_drafts_graduated.extend(d_graduated)
+        shadow_receipts.extend(d_receipts)
+        shadow_gate_rejected.extend(d_gate_rejected)
+        for d_item in d_graduated:
+            graduated_packs.append(d_item)
+            d_sid = d_item["skill_id"]
+            if auto_activate:
+                activated_packs.append(d_sid)
+            else:
+                staged_packs.append(d_sid)
+        for d_name in d_names:
+            if d_name not in newly_crystallized_names:
+                newly_crystallized_names.append(d_name)
+
+    new_entries: list[dict[str, Any]] = []
+    new_bytes_read = 0
+    cursor_advanced = False
+    budget_hit = False
+
+    for rel_path in DEFAULT_WAL_RELPATHS:
+        if time.monotonic() >= deadline or bytes_remaining <= 0:
+            budget_hit = True
+            break
+        target = repo_root / rel_path
+        entries, read_bytes, advanced, hit = _read_file_incremental(
+            target,
+            cursor_files,
+            deadline=deadline,
+            max_bytes_remaining=bytes_remaining,
+            chunk_bytes=chunk_bytes,
+        )
+        new_entries.extend(entries)
+        new_bytes_read += read_bytes
+        bytes_remaining -= read_bytes
+        if advanced:
+            cursor_advanced = True
+        if hit:
+            budget_hit = True
+            break
 
     # 1. Atomic Motif Graduation via mine_and_graduate()
     if new_entries and not budget_hit and time.monotonic() < deadline:
@@ -1466,42 +1504,6 @@ def _process_repo(
                 os.unlink(tmp_wal_name)
             except OSError:
                 pass
-
-    # 1b. Ingest, filter, shadow-verify, and graduate genuine multi-step reflex_drafts/
-    if not budget_hit and time.monotonic() < deadline:
-        (
-            d_scanned,
-            d_rejected,
-            d_graduated,
-            d_receipts,
-            d_gate_rejected,
-            d_names,
-        ) = _ingest_reflex_drafts(
-            repo_root,
-            store_dir=store_dir,
-            staged_dir=staged_dir,
-            shadow_receipts_dir=shadow_receipts_dir,
-            auto_activate=auto_activate,
-            dry_run=dry_run,
-            deadline=deadline,
-            shadow_replay_fn=shadow_replay_fn,
-            expected_shadow_digest=expected_shadow_digest,
-        )
-        reflex_drafts_scanned += d_scanned
-        reflex_drafts_rejected.extend(d_rejected)
-        reflex_drafts_graduated.extend(d_graduated)
-        shadow_receipts.extend(d_receipts)
-        shadow_gate_rejected.extend(d_gate_rejected)
-        for d_item in d_graduated:
-            graduated_packs.append(d_item)
-            d_sid = d_item["skill_id"]
-            if auto_activate:
-                activated_packs.append(d_sid)
-            else:
-                staged_packs.append(d_sid)
-        for d_name in d_names:
-            if d_name not in newly_crystallized_names:
-                newly_crystallized_names.append(d_name)
 
     # 2. Higher-Order Modular Chain Composition (S0 -> S1 -> S2)
     chains = _detect_repeated_chains(new_entries)

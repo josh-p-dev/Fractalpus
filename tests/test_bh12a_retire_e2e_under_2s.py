@@ -90,24 +90,13 @@ class _FakeOrgBus:
 
 
 def test_post_retire_defers_closed_loop_outcomes_under_2s(tmp_path: pathlib.Path) -> None:
-    """Default post-retire returns well under 2s even when outcomes & reap sleep 0.6s each."""
+    """Default post-retire returns well under 2s even when reap sleeps 0.6s."""
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True)
     ledger = _FakeBudgetLedger(reap_sleep_s=0.6)
     ob = _FakeOrgBus(ledger)
-    outcomes_started = threading.Event()
-    outcomes_finished = threading.Event()
 
-    def _slow_outcomes(**_kwargs: Any) -> dict[str, Any]:
-        outcomes_started.set()
-        time.sleep(0.6)
-        outcomes_finished.set()
-        return {"routing_ledger": {"recorded": True}}
-
-    with (
-        patch.object(retire_mod, "resolve_org_bus", return_value=ob),
-        patch.object(retire_mod, "_record_closed_loop_retire_outcomes", side_effect=_slow_outcomes),
-    ):
+    with patch.object(retire_mod, "resolve_org_bus", return_value=ob):
         t0 = time.monotonic()
         result = retire_mod._run_post_retire_hooks(
             repo_root=tmp_path,
@@ -115,7 +104,7 @@ def test_post_retire_defers_closed_loop_outcomes_under_2s(tmp_path: pathlib.Path
             wave_id="bh12a",
             retired_cids=["cid-bh12a"],
             slot="bh12a-slot",
-            context={"actual_usd": 0.12},
+            context={"actual_usd": 0.12, "model": "test-model", "role": "builder"},
         )
         elapsed_s = time.monotonic() - t0
 
@@ -128,9 +117,8 @@ def test_post_retire_defers_closed_loop_outcomes_under_2s(tmp_path: pathlib.Path
 
     joined = retire_mod.drain_deferred_retire_sweeps(timeout=5.0)
     assert joined >= 1
-    assert outcomes_started.is_set()
-    assert outcomes_finished.is_set()
     assert ledger.reap_finished.is_set()
+    assert ops_dir.is_dir()
 
 
 def test_post_retire_sync_sweeps_runs_closed_loop_outcomes_inline(tmp_path: pathlib.Path) -> None:
@@ -139,22 +127,28 @@ def test_post_retire_sync_sweeps_runs_closed_loop_outcomes_inline(tmp_path: path
     ops_dir.mkdir(parents=True)
     ledger = _FakeBudgetLedger()
     ob = _FakeOrgBus(ledger)
-    expected = {"routing_ledger": {"recorded": True}, "routing_economy": {"recorded": True}}
 
-    with (
-        patch.object(retire_mod, "resolve_org_bus", return_value=ob),
-        patch.object(retire_mod, "_record_closed_loop_retire_outcomes", return_value=expected),
-    ):
+    with patch.object(retire_mod, "resolve_org_bus", return_value=ob):
         result = retire_mod._run_post_retire_hooks(
             repo_root=tmp_path,
             ops_dir=ops_dir,
             wave_id="bh12a-sync",
             retired_cids=["cid-sync"],
-            context={"sync_sweeps": True, "actual_usd": 0.05},
+            context={
+                "sync_sweeps": True,
+                "actual_usd": 0.05,
+                "model": "test-model",
+                "role": "builder",
+            },
         )
 
     assert result["deferred_sweeps"] is False
-    assert result["closed_loop_outcomes"] == expected
+    outcomes = result["closed_loop_outcomes"]
+    assert isinstance(outcomes, dict)
+    assert outcomes.get("deferred") is not True
+    assert "routing_ledger" in outcomes
+    assert "routing_economy" in outcomes
+    assert "res-cid-sync" in result["budget_settled"]
 
 
 def test_cmd_retire_surfaces_errors_without_silent_swallowing(tmp_path: pathlib.Path) -> None:

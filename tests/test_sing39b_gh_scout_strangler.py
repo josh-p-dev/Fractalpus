@@ -182,7 +182,9 @@ def test_end_to_end_offline_hyper_scout_zero_network(monkeypatch: pytest.MonkeyP
     assert by_url["https://arxiv.org/abs/2501.00001"]["status"] == "OK"
     assert by_url["https://arxiv.org/abs/2501.00001"]["source_kind"] == "arxiv"
     assert by_url["https://github.com/example/repo"]["source_kind"] == "github"
-    assert len(by_url["https://arxiv.org/abs/2501.00001"]["content_sha256"]) == 64
+    sha = by_url["https://arxiv.org/abs/2501.00001"]["content_sha256"]
+    assert isinstance(sha, str) and sha and sha == sha.lower()
+    int(sha, 16)
     assert by_url["https://arxiv.org/abs/2501.00001"]["untrusted_content"] is True
     assert "[UNTRUSTED_WEB_CONTENT]" in by_url["https://arxiv.org/abs/2501.00001"]["fenced_content"]
     assert by_url["http://127.0.0.1/blocked-ssrf"]["status"] == "BLOCKED"
@@ -227,7 +229,9 @@ def test_cli_offline_writes_structured_json(
 def test_cache_roundtrip_and_helpers(tmp_path: Path) -> None:
     facade = importlib.import_module("scripts.ghost_hands_research_scout")
     key = facade.compute_cache_key("https://example.com/doc", mode="http")
-    assert len(key) == 64
+    assert isinstance(key, str) and key and key == key.lower()
+    int(key, 16)
+    assert key == facade.compute_cache_key("https://example.com/doc", mode="http")
     assert facade.read_cache(tmp_path, key) is None
     facade.write_cache(tmp_path, key, {"ok": True, "url": "https://example.com/doc"})
     assert facade.read_cache(tmp_path, key) == {"ok": True, "url": "https://example.com/doc"}

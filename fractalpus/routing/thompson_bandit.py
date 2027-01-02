@@ -14,6 +14,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.routing.bandit_cells.models import (  # isort: skip
+    _COMPLEXITY_MAP,
+    _DEFAULT_GEAR_PRIORS,
+    _EXT_TO_STACK,
+    _MARKER_TO_STACK,
+    BANDIT_GEARS,
+    BanditContextKey,
+    BanditObservation,
+    BanditSelection,
+    GearPosterior,
+    _norm_token,
+    infer_repo_stack,
+    normalize_complexity_bucket,
+)
 from fractalpus.budget.ledger import (
     HOSTED_JEV_ENDPOINT,
     HOSTED_JEV_MODEL_ID,
@@ -95,19 +109,10 @@ from fractalpus.routing.bandit_cells.ledger import (
     measured_cost,
     tier_outcome_rows,
 )
-from fractalpus.routing.bandit_cells.models import (
-    _COMPLEXITY_MAP,
-    _DEFAULT_GEAR_PRIORS,
-    _EXT_TO_STACK,
-    _MARKER_TO_STACK,
-    BANDIT_GEARS,
-    BanditContextKey,
-    BanditObservation,
-    BanditSelection,
-    GearPosterior,
-    _norm_token,
-    infer_repo_stack,
-    normalize_complexity_bucket,
+from fractalpus.routing.bandit_cells.ledger_feedback_cell import (
+    calibrate_outcome_reward,
+    extract_verified_feedback_rows,
+    replay_routing_ledger_feedback,
 )
 from fractalpus.routing.bandit_cells.receipts import (
     RoutingDecisionReceiptV1,
@@ -182,6 +187,10 @@ class EmpiricalOutcomeReceipt:
     pr_number: int | None = None
     sha: str = ""
     source: str = "empirical_receipt"
+    outcome_verified: bool = True
+    ci_bounces: int = 0
+    sniper_rescued: bool = False
+    stalled: bool = False
 
     def __post_init__(self) -> None:
         if self.verified_cost_usd is not None:
@@ -219,7 +228,19 @@ class EmpiricalOutcomeReceipt:
     def effective_quality_score(self) -> float:
         if self.quality_score is not None and math.isfinite(self.quality_score):
             return max(0.0, min(1.0, float(self.quality_score)))
-        return 1.0 if self.pass_at_1 else 0.0
+        return self.effective_reward()
+
+    def effective_reward(self) -> float:
+        """Return 1.0 only for verified first-pass green receipts without stalls, rescues, or CI bounces."""
+        if (
+            self.outcome_verified
+            and self.pass_at_1
+            and self.ci_bounces == 0
+            and not self.sniper_rescued
+            and not self.stalled
+        ):
+            return 1.0
+        return 0.0
 
     def dedup_key(self) -> str:
         rid = str(self.receipt_id or "").strip()
@@ -339,6 +360,7 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
         self._quality_stats: dict[tuple[BanditContextKey, str], list[float]] = {}
         self._state_version: int = 0
         self.invalid_lines_skipped: int = 0
+        self.verified_samples: int = 0
         self._pareto_snapshot_cache: dict[
             tuple[str, str, str, str, tuple[str, ...] | None],
             tuple[int, tuple[ParetoPosteriorSnapshot, ...]],
@@ -376,11 +398,21 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
                 latency_s=float(obs.latency_s) if obs.latency_s is not None else 0.0,
                 cost_usd=float(obs.cost_usd) if obs.cost_usd is not None else 0.0,
                 merged=bool(obs.pass_at_1),
+                outcome_verified=True,
+                pass_at_1=bool(obs.pass_at_1),
             )
         )
         self._state_version += 1
         if getattr(self, "_ops_dir", None) is not None:
             self.persist_thompson_state()
+
+    def sync_feedback_from_routing_ledger(self, ledger_path: Path | str) -> dict[str, Any]:
+        """Replay verified outcomes from ``routing_ledger.jsonl`` into this bandit and calibrator."""
+        return replay_routing_ledger_feedback(
+            ledger_path,
+            bandit=self,
+            calibrator=self._reward_calibrator,
+        )
 
     def select(self, *args: Any, **kwargs: Any) -> BanditSelection:
         if "seed" in kwargs:
@@ -411,10 +443,13 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
             if isinstance(receipt, EmpiricalOutcomeReceipt)
             else EmpiricalOutcomeReceipt.from_mapping(receipt)
         )
+        if not r.outcome_verified:
+            return False
         key = r.dedup_key()
         if key in self._ingested_receipt_keys:
             return False
         gear = str(r.gear or "").strip().lower()
+        effective_pass = r.effective_reward() >= 1.0
         self.observe(
             BanditObservation(
                 gear=gear,
@@ -422,13 +457,14 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
                 role=r.role,
                 complexity_bucket=r.complexity_bucket,
                 repo_stack=r.repo_stack,
-                pass_at_1=r.pass_at_1,
+                pass_at_1=effective_pass,
                 cost_usd=r.verified_cost_usd,
                 latency_s=r.effective_latency_s(),
                 conversation_id=key,
                 source=r.source,
             )
         )
+        self.verified_samples += 1
         self._ingested_receipt_keys.add(key)
         self._empirical_receipts[key] = r
         ctx = BanditContextKey(
@@ -663,10 +699,12 @@ __all__ = [
     "_sha256_canonical",
     "_split_literal_newlines",
     "build_config_driven_arms",
+    "calibrate_outcome_reward",
     "emit_routing_decision_receipt",
     "emit_tier_outcome_entry",
     "estimate_hosted_jev_cost_usd",
     "estimate_jev_hosted_cost_usd",
+    "extract_verified_feedback_rows",
     "filter_allowed_arms",
     "format_summary_text",
     "infer_repo_stack",
@@ -676,6 +714,7 @@ __all__ = [
     "rebuild_thompson_state_from_ledger",
     "recommend_tier",
     "record_outcome",
+    "replay_routing_ledger_feedback",
     "resolve_tier_model",
     "routing_bandit_main",
     "score_diff_risk",

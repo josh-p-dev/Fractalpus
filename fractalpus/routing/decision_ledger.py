@@ -196,6 +196,10 @@ def record_routing_ledger_outcome(
     overlay_id: str = "",
     propensity: float | None = None,
     candidate_probs: Mapping[str, float] | None = None,
+    pass_at_1: bool | None = None,
+    ci_bounces: int | None = None,
+    sniper_rescued: bool | None = None,
+    stalled: bool | None = None,
 ) -> dict[str, Any]:
     """Append a routing outcome record to ``routing_ledger.jsonl`` and return its dict."""
     ok = bool(passed)
@@ -257,6 +261,50 @@ def record_routing_ledger_outcome(
     eff_role = _clean_str(role) or "builder"
     eff_tier = _clean_str(model_tier) or "worker"
     eff_family = _clean_str(task_family) or "*"
+    meta_dict = _copy_metadata(metadata)
+    if pass_at_1 is None:
+        raw_pass_at_1 = meta_dict.get("pass_at_1")
+        eff_pass_at_1 = raw_pass_at_1 if isinstance(raw_pass_at_1, bool) else ok
+    else:
+        eff_pass_at_1 = bool(pass_at_1)
+    if ci_bounces is None:
+        raw_bounces = meta_dict.get("ci_bounces", meta_dict.get("ci_retries", meta_dict.get("ci_failures", 0)))
+        try:
+            eff_ci_bounces = max(0, int(raw_bounces)) if not isinstance(raw_bounces, bool) else 0
+        except (TypeError, ValueError):
+            eff_ci_bounces = 0
+    else:
+        eff_ci_bounces = max(0, int(ci_bounces)) if not isinstance(ci_bounces, bool) else 0
+    if sniper_rescued is None:
+        raw_sniper_n = meta_dict.get("sniper_interventions", meta_dict.get("sniper_fixes", meta_dict.get("sniper_rescues", 0)))
+        try:
+            sniper_n = int(raw_sniper_n) if not isinstance(raw_sniper_n, bool) else 0
+        except (TypeError, ValueError):
+            sniper_n = 0
+        eff_sniper_rescued = bool(
+            meta_dict.get("sniper_rescued")
+            or meta_dict.get("sniper_fix")
+            or meta_dict.get("required_sniper")
+            or sniper_n >= 1
+        )
+    else:
+        eff_sniper_rescued = bool(sniper_rescued)
+    if stalled is None:
+        eff_stalled = bool(
+            meta_dict.get("stalled")
+            or meta_dict.get("lane_stalled")
+            or meta_dict.get("timed_out")
+        )
+    else:
+        eff_stalled = bool(stalled)
+    is_first_pass_green = bool(
+        eff_verified
+        and ok
+        and eff_pass_at_1
+        and eff_ci_bounces == 0
+        and not eff_sniper_rescued
+        and not eff_stalled
+    )
     payload: dict[str, Any] = {
         "schema_version": "1.0",
         "event": "routing_outcome",
@@ -268,24 +316,28 @@ def record_routing_ledger_outcome(
         "status": "passed" if ok else "failed",
         "outcome": "pass" if ok else "fail",
         "passed": ok,
-        "verified_pass": ok if eff_verified else False,
-        "ci_passed": ok if (clean_pr is not None and clean_sha) else False,
-        "first_pass_merge": ok if (clean_pr is not None and clean_sha) else False,
-        "independent_verifier_passed": ok if (non_pr_ok and clean_verdict) else False,
+        "pass_at_1": is_first_pass_green,
+        "verified_pass": is_first_pass_green,
+        "ci_passed": (ok and eff_ci_bounces == 0) if (clean_pr is not None and clean_sha) else False,
+        "first_pass_merge": is_first_pass_green if (clean_pr is not None and clean_sha) else False,
+        "independent_verifier_passed": is_first_pass_green if (non_pr_ok and clean_verdict) else False,
         "utilized_behavior_verified": eff_verified,
         "outcome_verified": eff_verified,
         "verified_non_pr_outcome": non_pr_ok,
         "verifier_verdict": clean_verdict,
         "pr_number": clean_pr,
         "candidate_sha": clean_sha,
-        "reward": 1.0 if ok else 0.0,
+        "ci_bounces": eff_ci_bounces,
+        "sniper_rescued": eff_sniper_rescued,
+        "stalled": eff_stalled,
+        "reward": 1.0 if is_first_pass_green else 0.0,
         "token_cost_usd": cost,
         "conversation_id": _resolve_conversation_id(conversation_id, metadata),
         "wave_id": _clean_str(wave_id),
         "overlay_id": _clean_str(overlay_id),
         "branches": [str(b) for b in branches],
         "timestamp_utc": now_iso,
-        "metadata": _copy_metadata(metadata),
+        "metadata": meta_dict,
     }
     if validated_propensity is not None:
         payload["propensity"] = validated_propensity
@@ -297,7 +349,7 @@ def record_routing_ledger_outcome(
         _persist_verified_tier_outcome(
             target.parent,
             payload=payload,
-            ok=ok,
+            ok=is_first_pass_green,
             role=eff_role,
             tier=eff_tier,
             model=clean_model,
@@ -337,6 +389,11 @@ def _persist_verified_tier_outcome(
         "model": model,
         "task_family": task_family,
         "passed": ok,
+        "pass_at_1": bool(payload.get("pass_at_1", ok)),
+        "reward": float(payload.get("reward", 1.0 if ok else 0.0)),
+        "ci_bounces": int(payload.get("ci_bounces", 0)),
+        "sniper_rescued": bool(payload.get("sniper_rescued", False)),
+        "stalled": bool(payload.get("stalled", False)),
         "outcome_verified": True,
         "pr_number": payload.get("pr_number"),
         "candidate_sha": payload.get("candidate_sha", ""),
@@ -393,9 +450,18 @@ def compute_behavioral_delta_score(
     token_cost_usd: float | None = None,
     rework_reopen: bool = False,
     effective: bool | None = None,
+    outcome_verified: bool | None = None,
+    ci_bounces: int = 0,
+    sniper_rescued: bool = False,
+    stalled: bool = False,
 ) -> float:
     """Compute a smooth, bounded behavioral-delta score in ``[-1.0, 1.0]``."""
-    if ci_passed is True:
+    if outcome_verified is False:
+        return 0.0
+
+    if stalled or sniper_rescued or int(ci_bounces or 0) >= 1:
+        score = 0.0
+    elif ci_passed is True:
         score = 1.0
     elif ci_passed is False:
         score = -0.75

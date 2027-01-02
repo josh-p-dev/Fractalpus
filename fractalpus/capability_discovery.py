@@ -26,6 +26,39 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    BRIDGE_END,
+    BRIDGE_START,
+    CAPABILITY_CONTEXT_PACKET_MAX_CHARS,
+    HARNESS_BRIDGE_ALIASES as _HARNESS_BRIDGE_ALIASES,
+    MANAGED_BRIDGE_BODY as _MANAGED_BRIDGE_BODY,
+    NODE_EXTS as _NODE_EXTS,
+    NODE_MARKERS as _NODE_MARKERS,
+    OPS_GITIGNORE_PATTERNS as _OPS_GITIGNORE_PATTERNS,
+    PY_SCAN_SKIP_DIRS as _PY_SCAN_SKIP_DIRS,
+    PYTHON_MARKER_FILENAMES as FILENAME_TUPLE_PYPROJECT_TOML_REQUIREMENTS_TXT_SETUP_CFG_SETUP_P,
+    PYTHON_MARKERS as _PYTHON_MARKERS,
+    UNHEALTHY_CAP_STATUSES as _UNHEALTHY_CAP_STATUSES,
+    action_index_cache_key as _action_index_cache_key,
+    assemble_capability_context_packet as _assemble_capability_context_packet,
+    atomic_write_text as _atomic_write_text,
+    bridge_target as _bridge_target,
+    deep_merge_dicts as _deep_merge_dicts,
+    discover_cli_commands as _discover_cli_commands_impl,
+    discover_skills as _discover_skills_impl,
+    discover_smartscripts as _discover_smartscripts_impl,
+    estimate_tokens,
+    extract_prompt_description as _extract_prompt_description_impl,
+    is_ops_gitignored as _is_ops_gitignored_impl,
+    merge_managed_block as _merge_managed_block,
+    parse_ledger_summary_tail as _parse_ledger_summary_tail_impl,
+    render_capability_compass_from_catalog as _render_capability_compass_from_catalog,
+    render_managed_block as _render_managed_block,
+    resolve_requested_harnesses as _resolve_requested_harnesses_impl,
+    scan_repo_languages as _scan_repo_languages,
+    summarize_capability_ledger_files as _summarize_capability_ledger_files_impl,
+    workflow_text_blob as _workflow_text_blob_impl,
+)
 from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
     apply_banned_policy_layer as _apply_banned_policy_layer_impl,
 )
@@ -206,25 +239,6 @@ _TOOLCHAIN_SPECS: dict[str, tuple[str, ...]] = {
 
 _PRIORITY_ORDER = {"p0": 0, "p1": 1, "p2": 2}
 
-_HARNESS_BRIDGE_ALIASES: dict[str, str] = {
-    "codex": "codex",
-    "claude": "claude",
-    "claude-code": "claude",
-    "cursor": "cursor",
-    "generic": "generic",
-    "agents": "generic",
-}
-
-_MANAGED_BRIDGE_BODY = """\
-### Fractalpus Cross-Harness Bridge
-
-- **Source of truth:** Read `AGENTS.md` (repo rules) and `.ops/fractalpus.json` (model tiers & topology) before dispatching work.
-- **Live state:** Inspect `.ops/CURRENT.md` and `.ops/MISSION.json` (`status == "active"`, matching `scope_repo`, `superseded_by == null`).
-- **Topology & Safety:** Use disjoint file ownership, feature branches -> PR -> merge (no force-push, no `--no-verify`, no direct `main` push), and zero secrets or machine-local paths in commits.
-- **Verification:** Separate receipts from deductions (`unit_verified` != `live_verified`). Run deterministic tests before marking work done.
-- **CLI Entry Points:** `fractalpus doctor`, `fractalpus discover`, `fractalpus models show`, `fractalpus oss-shield`.
-"""
-
 
 _JSON_CACHE = MtimeJsonCache(max_entries=128)
 _CAPABILITY_INDEX_CACHE = CapabilityIndexCache(max_entries=64)
@@ -233,52 +247,6 @@ _SURFACE_CATALOG_CACHE = CapabilityIndexCache(max_entries=32)
 
 def _read_json_safe(path: Path) -> dict[str, Any]:
     return _JSON_CACHE.get(path)
-
-
-_PY_SCAN_SKIP_DIRS: frozenset[str] = frozenset({
-    ".git",
-    ".hg",
-    ".svn",
-    ".worktrees",
-    ".ops",
-    ".venv",
-    "venv",
-    "node_modules",
-    "__pycache__",
-    "target",
-    "dist",
-    "build",
-    ".tox",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".next",
-})
-
-FILENAME_TUPLE_PYPROJECT_TOML_REQUIREMENTS_TXT_SETUP_CFG_SETUP_P: tuple[str, ...] = (
-    "pyproject.toml",
-    "requirements.txt",
-    "setup.cfg",
-    "setup.py",
-)
-_PYTHON_MARKERS: frozenset[str] = frozenset(
-    FILENAME_TUPLE_PYPROJECT_TOML_REQUIREMENTS_TXT_SETUP_CFG_SETUP_P
-)
-_NODE_MARKERS: frozenset[str] = frozenset({
-    "package.json",
-    "tsconfig.json",
-})
-_NODE_EXTS: tuple[str, ...] = (".ts", ".tsx", ".js", ".mjs")
-
-
-def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for key, val in override.items():
-        if isinstance(val, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge_dicts(merged[key], val)
-        else:
-            merged[key] = val
-    return merged
 
 
 def _normalize_git_repo_root(repo_root: Path) -> Path:
@@ -604,52 +572,6 @@ def probe_worktree_gc_subsystem(
     }
 
 
-def _scan_repo_languages(
-    repo_root: Path,
-    *,
-    max_depth: int = 3,
-    max_entries: int = 2000,
-) -> dict[str, bool]:
-    """Detect Python, Rust, Node/TS, and Go across bounded nested directories."""
-    found = {
-        "python": False,
-        "rust": False,
-        "node_ts": False,
-        "go": False,
-    }
-    queue: deque[tuple[Path, int]] = deque([(repo_root, 0)])
-    visited = 0
-    while queue and visited < max_entries:
-        current, depth = queue.popleft()
-        try:
-            with os.scandir(current) as it:
-                for entry in it:
-                    visited += 1
-                    if visited > max_entries:
-                        return found
-                    name = entry.name
-                    try:
-                        if entry.is_file(follow_symlinks=False):
-                            if not found["python"] and (name in _PYTHON_MARKERS or name.endswith(".py")):
-                                found["python"] = True
-                            if not found["rust"] and (name == "Cargo.toml" or name.endswith(".rs")):
-                                found["rust"] = True
-                            if not found["node_ts"] and (name in _NODE_MARKERS or name.endswith(_NODE_EXTS)):
-                                found["node_ts"] = True
-                            if not found["go"] and (name == "go.mod" or name.endswith(".go")):
-                                found["go"] = True
-                            if all(found.values()):
-                                return found
-                        elif depth < max_depth and name not in _PY_SCAN_SKIP_DIRS:
-                            if entry.is_dir(follow_symlinks=False):
-                                queue.append((Path(entry.path), depth + 1))
-                    except OSError:
-                        continue
-        except OSError:
-            continue
-    return found
-
-
 def _has_python_source(
     repo_root: Path,
     *,
@@ -787,12 +709,7 @@ _PROBE_SECTION_JOIN_TIMEOUT_S = 15.0
 
 
 def _fast_which_available(candidates: set[str]) -> set[str]:
-    """Return the subset of ``candidates`` found as executables on ``PATH``.
-
-    Performs a single ``os.scandir`` pass over each ``PATH`` directory rather than
-    repeatedly calling ``shutil.which`` (which stats ``len(PATH) * len(PATHEXT)``
-    paths per binary on Windows). Never returns or stores absolute paths.
-    """
+    """Return the subset of ``candidates`` found as executables on ``PATH``."""
     if not candidates:
         return set()
     is_windows = os.name == "nt"
@@ -801,13 +718,9 @@ def _fast_which_available(candidates: set[str]) -> set[str]:
         for c in candidates:
             target_map.setdefault(c.lower(), set()).add(c)
         raw_pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
-        pathext_tuple = tuple(
-            ext.strip().lower() for ext in raw_pathext.split(os.pathsep) if ext.strip()
-        )
-        pathext_set = set(pathext_tuple)
+        pathext_set = {ext.strip().lower() for ext in raw_pathext.split(os.pathsep) if ext.strip()}
     else:
         target_map = {c: {c} for c in candidates}
-        pathext_tuple = ()
         pathext_set = set()
 
     found: set[str] = set()
@@ -835,12 +748,8 @@ def _fast_which_available(candidates: set[str]) -> set[str]:
                             matched_key = low
                         else:
                             dot_idx = low.rfind(".")
-                            if dot_idx > 0:
-                                ext = low[dot_idx:]
-                                if ext in pathext_set:
-                                    stem = low[:dot_idx]
-                                    if stem in remaining_keys:
-                                        matched_key = stem
+                            if dot_idx > 0 and low[dot_idx:] in pathext_set and low[:dot_idx] in remaining_keys:
+                                matched_key = low[:dot_idx]
                         if matched_key is None:
                             continue
                         try:
@@ -851,9 +760,7 @@ def _fast_which_available(candidates: set[str]) -> set[str]:
                                     return found
                         except OSError:
                             continue
-                    else:
-                        if name not in remaining_keys:
-                            continue
+                    elif name in remaining_keys:
                         try:
                             if entry.is_file() and os.access(entry.path, os.X_OK):
                                 found.update(target_map[name])
@@ -868,10 +775,7 @@ def _fast_which_available(candidates: set[str]) -> set[str]:
 
 
 def _discover_harness_binary_extra(name: str) -> str | None:
-    """Discover harness binaries outside PATH using the same rules as peer_reviewer.
-
-    Never returns absolute paths or usernames — only the executable basename.
-    """
+    """Discover harness binaries outside PATH using peer_reviewer rules."""
     if name == "codex":
         env_p = os.environ.get("CODEX_CLI_PATH", "").strip()
         if env_p and Path(env_p).is_file():
@@ -1094,14 +998,11 @@ def probe_environment(
 
 
 def _workflow_text_blob(repo_root: Path, workflow_files: list[str]) -> str:
-    parts: list[str] = []
-    workflows_dir = repo_root / ".github" / "workflows"
-    for fname in workflow_files:
-        try:
-            parts.append(_read_text_with_bom_detection(workflows_dir / fname))
-        except OSError:
-            continue
-    return "\n".join(parts).lower()
+    return _workflow_text_blob_impl(
+        repo_root,
+        workflow_files,
+        read_text_fn=_read_text_with_bom_detection,
+    )
 
 
 def analyze_primitive_gaps(
@@ -1343,91 +1244,12 @@ def analyze_primitive_gaps(
     return gaps
 
 
-def _render_managed_block() -> str:
-    return f"{BRIDGE_START}\n{_MANAGED_BRIDGE_BODY.rstrip()}\n{BRIDGE_END}"
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text via same-directory temp file, fsync, and os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def _merge_managed_block(existing: str, *, header: str = "") -> str:
-    """Insert or replace the managed bridge block while preserving user content."""
-    block = _render_managed_block()
-    if BRIDGE_START in existing and BRIDGE_END in existing:
-        start_idx = existing.index(BRIDGE_START)
-        end_marker_idx = existing.index(BRIDGE_END)
-        if end_marker_idx < start_idx:
-            raise ValueError(
-                "Inverted bridge markers detected (BRIDGE_END before BRIDGE_START); "
-                "refusing to splice file."
-            )
-        end_idx = end_marker_idx + len(BRIDGE_END)
-        updated = existing[:start_idx] + block + existing[end_idx:]
-        return updated if updated.endswith("\n") else updated + "\n"
-    if existing.strip():
-        sep = "\n\n" if not existing.endswith("\n\n") else ""
-        return f"{existing.rstrip()}{sep}{block}\n"
-    if header:
-        return f"{header.rstrip()}\n\n{block}\n"
-    return f"{block}\n"
-
-
-def _bridge_target(repo_root: Path, harness: str) -> tuple[Path, str]:
-    if harness == "codex":
-        return repo_root / ".codex" / "instructions.md", "# Codex Instructions (Fractalpus Bridge)"
-    if harness == "claude":
-        return repo_root / "CLAUDE.md", "# CLAUDE.md (Fractalpus Bridge)"
-    if harness == "cursor":
-        header = (
-            "---\n"
-            "description: Fractalpus cross-harness org invariants\n"
-            "alwaysApply: true\n"
-            "---"
-        )
-        return repo_root / ".cursor" / "rules" / "fractalpus.mdc", header
-    raise ValueError(f"Unsupported bridge harness: {harness}")
-
-
 def _resolve_requested_harnesses(repo_root: Path, harnesses: list[str] | None) -> list[str]:
-    if harnesses is not None:
-        resolved: list[str] = []
-        for raw in harnesses:
-            key = _HARNESS_BRIDGE_ALIASES.get(raw.strip().lower())
-            if key and key not in resolved:
-                resolved.append(key)
-        return resolved or ["generic"]
-    probe = probe_environment(repo_root)
-    detected = probe.get("detected_harnesses") or []
-    auto: list[str] = []
-    for name in detected:
-        mapped = _HARNESS_BRIDGE_ALIASES.get(name)
-        if mapped and mapped not in auto:
-            auto.append(mapped)
-    if "generic" not in auto:
-        auto.append("generic")
-    if len(auto) == 1:
-        return ["codex", "claude", "cursor", "generic"]
-    return auto
+    return _resolve_requested_harnesses_impl(
+        repo_root,
+        harnesses,
+        probe_fn=probe_environment,
+    )
 
 
 def export_harness_bridges(
@@ -1614,28 +1436,12 @@ def normalize_ledger_record(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _parse_ledger_summary_tail(ledger_path: Path, tail_bytes: int) -> dict[str, int]:
-    summary: dict[str, int] = {state: 0 for state in _LEDGER_STATES}
-    file_size = ledger_path.stat().st_size
-    with ledger_path.open("rb") as fh:
-        if file_size > tail_bytes:
-            fh.seek(file_size - tail_bytes)
-            fh.readline()  # discard partial first line
-        raw_bytes = fh.read()
-    for line in raw_bytes.decode("utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        norm = normalize_ledger_record(rec)
-        state = norm.get("state") or norm.get("stage") or norm.get("status")
-        if isinstance(state, str) and state in summary:
-            summary[state] += 1
-    return summary
+    return _parse_ledger_summary_tail_impl(
+        ledger_path,
+        tail_bytes,
+        states=_LEDGER_STATES,
+        normalize_record_fn=normalize_ledger_record,
+    )
 
 
 def _read_ledger_summary_fast(ledger_path: Path) -> dict[str, int]:
@@ -1785,57 +1591,9 @@ def _is_called_from_sync_living_docs() -> bool:
     return False
 
 
-_OPS_GITIGNORE_PATTERNS: frozenset[str] = frozenset({
-    ".ops",
-    ".ops/",
-    "/.ops",
-    "/.ops/",
-    ".ops/*",
-    "/.ops/*",
-})
-
-
 def _is_ops_gitignored(repo_root: Path) -> bool:
     """Fast stdlib check (no subprocesses) for whether ``.ops`` is gitignored."""
-    gitignore_path = repo_root / ".gitignore"
-    try:
-        text = _read_text_with_bom_detection(gitignore_path)
-    except OSError:
-        return False
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line in _OPS_GITIGNORE_PATTERNS:
-            return True
-    return False
-
-
-def _action_index_cache_key(
-    root: Path,
-    task_context: str | dict[str, Any] | None,
-    max_hints: int,
-    *,
-    is_sync_docs: bool,
-) -> str:
-    if isinstance(task_context, dict):
-        ctx_key = json.dumps(task_context, sort_keys=True, default=str, separators=(",", ":"))
-    elif task_context is None:
-        ctx_key = ""
-    else:
-        ctx_key = str(task_context)
-    return json.dumps(
-        (
-            root.as_posix(),
-            ctx_key,
-            int(max_hints),
-            bool(is_sync_docs),
-            os.environ.get("FRACTALPUS_CONFIG", ""),
-            os.environ.get("FRACTALPUS_USER_CONFIG", ""),
-            os.environ.get("GIT_DIR", ""),
-        ),
-        separators=(",", ":"),
-    )
+    return _is_ops_gitignored_impl(repo_root, read_text_fn=_read_text_with_bom_detection)
 
 
 def _action_index_manifest(
@@ -2446,121 +2204,6 @@ def _build_action_time_capability_index_uncached(
     }
 
 
-CAPABILITY_CONTEXT_PACKET_MAX_CHARS = 800
-_UNHEALTHY_CAP_STATUSES: frozenset[str] = frozenset(
-    {
-        "degraded",
-        "disabled",
-        "quarantined",
-        "retired",
-        "unavailable",
-        "error",
-        "cooling",
-        "rollback_disabled",
-    }
-)
-
-
-def _assemble_capability_context_packet(
-    *,
-    smartscripts: Sequence[Mapping[str, Any]],
-    capabilities: Mapping[str, bool],
-    ranked_capabilities: Sequence[Mapping[str, Any]],
-    active_peer_reviewers: Sequence[str],
-    has_task_context: bool,
-    decision_boundary: str = "",
-    radar_pings: Sequence[Mapping[str, Any]] | None = None,
-    max_items: int = 6,
-    max_chars: int = CAPABILITY_CONTEXT_PACKET_MAX_CHARS,
-) -> dict[str, Any]:
-    """Emit a compact <=800-char packet of only healthy, applicable capabilities."""
-    cap_chars = min(max(1, int(max_chars)), CAPABILITY_CONTEXT_PACKET_MAX_CHARS)
-    items: list[dict[str, str]] = []
-    excluded_unhealthy = 0
-    seen_ids: set[str] = set()
-
-    def _add(cid: str, kind: str, hint: str) -> None:
-        key = f"{kind}:{cid}"
-        if key in seen_ids or len(items) >= max_items:
-            return
-        seen_ids.add(key)
-        items.append({"id": cid, "kind": kind, "hint": hint})
-
-    for provider in active_peer_reviewers:
-        _add(str(provider), "peer", f"peer:{provider}")
-
-    for ping in radar_pings or ():
-        st = str(ping.get("status") or "healthy").strip().lower()
-        if st in _UNHEALTHY_CAP_STATUSES:
-            excluded_unhealthy += 1
-            continue
-        cid = str(ping.get("capability_id") or "").strip()
-        cmd = str(ping.get("runnable_command") or "").strip()
-        if cid:
-            _add(cid, "radar", cmd or cid)
-
-    if has_task_context:
-        for rc in ranked_capabilities:
-            st = str(rc.get("status") or "").strip().lower()
-            if st in _UNHEALTHY_CAP_STATUSES:
-                excluded_unhealthy += 1
-                continue
-            if not rc.get("match_reasons"):
-                continue
-            cid = str(rc.get("capability_id") or "").strip()
-            kind = str(rc.get("kind") or "capability").strip()
-            if cid:
-                _add(cid, kind, f"{kind}:{cid}")
-    else:
-        for s in smartscripts:
-            st = str(s.get("status") or "").strip().lower()
-            hs = str(s.get("health_state") or "").strip().lower()
-            if (
-                s.get("degraded")
-                or s.get("rollback_disabled")
-                or not s.get("enabled", True)
-                or st in _UNHEALTHY_CAP_STATUSES
-                or hs in _UNHEALTHY_CAP_STATUSES
-            ):
-                excluded_unhealthy += 1
-                continue
-            sid = str(s.get("skill_id") or "").strip()
-            if sid:
-                _add(sid, "smartscript", f"smartscript:{sid}")
-        for cap_name in sorted(capabilities):
-            if not capabilities[cap_name]:
-                excluded_unhealthy += 1
-                continue
-            _add(str(cap_name), "tool", str(cap_name))
-
-    if not items:
-        return {
-            "schema": "CapabilityContextPacket.v1",
-            "decision_boundary": str(decision_boundary or ""),
-            "items": [],
-            "excluded_unhealthy": excluded_unhealthy,
-            "text": "",
-            "chars": 0,
-        }
-
-    header = f"[CapCtx:{decision_boundary}]" if decision_boundary else "[CapCtx]"
-    lines = [header]
-    for it in items:
-        line = f"- {it['kind']}:{it['id']} -> {it['hint']}"
-        if len("\n".join((*lines, line))) > cap_chars:
-            break
-        lines.append(line)
-    text = "\n".join(lines)[:cap_chars]
-    return {
-        "schema": "CapabilityContextPacket.v1",
-        "decision_boundary": str(decision_boundary or ""),
-        "items": items[: max(0, len(lines) - 1)],
-        "excluded_unhealthy": excluded_unhealthy,
-        "text": text,
-        "chars": len(text),
-    }
-
-
 def build_capability_context_packet(
     repo_root: str | Path,
     *,
@@ -2609,96 +2252,26 @@ def _resolve_default_plugin_root() -> Path:
 
 def _discover_skills(repo_root: Path, plugin_root: Path) -> list[dict[str, str]]:
     """Dynamically discover SKILL.md entries from plugin and repo roots, deduped by name."""
-    roots: list[Path] = [plugin_root / "skills"]
-    repo_skills = repo_root / "skills"
-    try:
-        if repo_skills.resolve() != (plugin_root / "skills").resolve():
-            roots.append(repo_skills)
-    except OSError:
-        if repo_skills != plugin_root / "skills":
-            roots.append(repo_skills)
-
-    seen_names: set[str] = set()
-    skills: list[dict[str, str]] = []
-    for skills_dir in roots:
-        if not skills_dir.is_dir():
-            continue
-        try:
-            children = sorted(skills_dir.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            continue
-        for child in children:
-            if not child.is_dir():
-                continue
-            skill_md = child / "SKILL.md"
-            if not skill_md.is_file():
-                continue
-            try:
-                content = _read_text_with_bom_detection(skill_md, max_bytes=16384)
-            except OSError:
-                continue
-            meta = _parse_yaml_frontmatter(content)
-            name = (meta.get("name") or child.name).strip()
-            if not name or name in seen_names:
-                continue
-            seen_names.add(name)
-            entry: dict[str, str] = {"name": name}
-            desc = meta.get("description", "").strip()
-            if desc:
-                entry["description"] = desc
-            skills.append(entry)
-    return skills
+    return _discover_skills_impl(
+        repo_root,
+        plugin_root,
+        read_text_fn=_read_text_with_bom_detection,
+        parse_frontmatter_fn=_parse_yaml_frontmatter,
+    )
 
 
 def _discover_smartscripts(repo_root: Path, plugin_root: Path) -> list[str]:
     """Discover SmartScript pack IDs (basename/stem only, no absolute paths)."""
-    ops_dir = _resolve_ops_dir(repo_root)
-    candidate_dirs: list[Path] = [ops_dir / "smartscripts", plugin_root / "smartscripts"]
-    seen: set[str] = set()
-    packs: list[str] = []
-    for sdir in candidate_dirs:
-        if not sdir.is_dir():
-            continue
-        try:
-            entries = sorted(sdir.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            continue
-        for entry in entries:
-            name = entry.name
-            if name.startswith(".") or name == "__pycache__":
-                continue
-            pack_id = entry.stem if entry.is_file() else name
-            if not pack_id or pack_id in seen:
-                continue
-            seen.add(pack_id)
-            packs.append(pack_id)
-    return packs
+    return _discover_smartscripts_impl(_resolve_ops_dir(repo_root), plugin_root)
 
 
 def _extract_prompt_description(path: Path) -> str:
     """Extract a short optional description from a prompt preset file without leaking paths."""
-    try:
-        raw = _read_text_with_bom_detection(path, max_bytes=4096)
-    except OSError:
-        return ""
-    if path.suffix.lower() == ".json":
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            return ""
-        if isinstance(data, Mapping):
-            desc = data.get("description") or data.get("summary") or ""
-            return " ".join(str(desc).split())[:160]
-        return ""
-    meta = _parse_yaml_frontmatter(raw)
-    if meta.get("description"):
-        return meta["description"][:160]
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s or s == "---" or s.startswith("#"):
-            continue
-        return " ".join(s.split())[:160]
-    return ""
+    return _extract_prompt_description_impl(
+        path,
+        read_text_fn=_read_text_with_bom_detection,
+        parse_frontmatter_fn=_parse_yaml_frontmatter,
+    )
 
 
 def _discover_prompt_presets(
@@ -2775,108 +2348,20 @@ def _discover_prompt_presets(
 
 
 def _discover_cli_commands(plugin_root: Path) -> list[str]:
-    """Dynamically discover CLI command names from ``<plugin_root>/fractalpus/commands/*_cmd.py``.
-
-    When running from an installed plugin bundle (which may omit the Python source tree),
-    fall back to the active ``fractalpus`` package's own ``commands/`` directory.
-    """
-    candidates = (
-        plugin_root / "fractalpus" / "commands",
-        Path(__file__).resolve().parent / "commands",
-    )
-    seen: set[Path] = set()
-    for cmd_dir in candidates:
-        try:
-            resolved = cmd_dir.resolve()
-        except OSError:
-            resolved = cmd_dir
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if not cmd_dir.is_dir():
-            continue
-        try:
-            entries = sorted(cmd_dir.glob("*_cmd.py"), key=lambda p: p.name.lower())
-        except OSError:
-            continue
-        commands: list[str] = []
-        for fpath in entries:
-            if not fpath.is_file():
-                continue
-            stem = fpath.stem
-            if stem.endswith("_cmd"):
-                cmd_name = stem[:-4].replace("_", "-")
-                if cmd_name:
-                    commands.append(cmd_name)
-        if commands:
-            return commands
-    return []
+    """Dynamically discover CLI command names from ``<plugin_root>/fractalpus/commands/*_cmd.py``."""
+    return _discover_cli_commands_impl(plugin_root, Path(__file__).resolve().parent)
 
 
 def _summarize_capability_ledger(repo_root: Path) -> dict[str, Any]:
     """Read ``.ops/capability_ledger.json`` or ``.ops/capability_ledger.jsonl`` if present."""
     ops_json = _resolve_ops_dir(repo_root, filename="capability_ledger.json") / "capability_ledger.json"
     ops_jsonl = _resolve_ops_dir(repo_root, filename="capability_ledger.jsonl") / "capability_ledger.jsonl"
-
-    counts: dict[str, int] = {}
-    total_events = 0
-
-    def _record(cap_name: str, inc: int = 1) -> None:
-        nonlocal total_events
-        key = cap_name.strip()
-        if not key:
-            return
-        counts[key] = counts.get(key, 0) + inc
-        total_events += inc
-
-    if ops_json.is_file():
-        data = _read_json_safe(ops_json)
-        if isinstance(data.get("invocations"), Mapping):
-            for k, v in data["invocations"].items():
-                try:
-                    _record(str(k), max(0, int(v)))
-                except (TypeError, ValueError):
-                    _record(str(k), 1)
-        elif isinstance(data.get("capabilities"), Mapping):
-            for k, v in data["capabilities"].items():
-                try:
-                    _record(str(k), max(0, int(v)))
-                except (TypeError, ValueError):
-                    _record(str(k), 1)
-        elif isinstance(data.get("events"), Sequence) and not isinstance(data.get("events"), (str, bytes)):
-            for ev in data["events"]:
-                if isinstance(ev, Mapping):
-                    cap = ev.get("capability") or ev.get("capability_id") or ev.get("id") or ev.get("name")
-                    if cap:
-                        _record(str(cap), 1)
-        elif isinstance(data.get("invoked"), Sequence) and not isinstance(data.get("invoked"), (str, bytes)):
-            for cap in data["invoked"]:
-                if isinstance(cap, str) and cap.strip():
-                    _record(cap, 1)
-    elif ops_jsonl.is_file():
-        try:
-            text = _read_text_with_bom_detection(ops_jsonl, max_bytes=262144)
-        except OSError:
-            text = ""
-        for line in text.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                ev = json.loads(s)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(ev, Mapping):
-                cap = ev.get("capability") or ev.get("capability_id") or ev.get("id") or ev.get("name")
-                if cap:
-                    _record(str(cap), 1)
-
-    return {
-        "present": ops_json.is_file() or ops_jsonl.is_file(),
-        "total_events": total_events,
-        "invoked": sorted(counts.keys()),
-        "counts": counts,
-    }
+    return _summarize_capability_ledger_files_impl(
+        ops_json,
+        ops_jsonl,
+        read_json_fn=_read_json_safe,
+        read_text_fn=_read_text_with_bom_detection,
+    )
 
 
 def _build_recommended_untapped(
@@ -2892,71 +2377,19 @@ def _build_recommended_untapped(
     preset_names = {str(p.get("name") or "").strip().lower() for p in prompt_presets}
     languages = [str(x) for x in (repo_context.get("languages") or ())]
     lang_label = ", ".join(languages) if languages else "this repository"
-
     candidates: list[dict[str, str]] = [
-        {
-            "id": "guide",
-            "title": "Interactive Capability Guide",
-            "reason": f"Surface tailored workflows and untapped tools for {lang_label}.",
-            "launch_command": "[guide](slashCommand;guide)",
-        },
-        {
-            "id": "pcp-ambitionmaxx",
-            "title": "AmbitionMaxx Prompt Upgrade",
-            "reason": "Elevate underspecified tasks into rigorous, verified execution plans.",
-            "launch_command": "[pcp](slashCommand;pcp) @prompt:AmbitionMaxx",
-        },
-        {
-            "id": "megaswarm",
-            "title": "Disjoint Parallel MegaSwarm",
-            "reason": f"Fan out independent workstreams across {lang_label} with disjoint file ownership.",
-            "launch_command": "[megaswarm](slashCommand;megaswarm)",
-        },
-        {
-            "id": "brainstorm",
-            "title": "Divergent Brainstorm",
-            "reason": "Explore alternative architectures before committing to an implementation.",
-            "launch_command": "[brainstorm](slashCommand;brainstorm)",
-        },
-        {
-            "id": "mega-plan",
-            "title": "Structured Mega-Plan",
-            "reason": "Decompose multi-subsystem goals into small, verifiable PR slices.",
-            "launch_command": "[mega-plan](slashCommand;mega-plan)",
-        },
-        {
-            "id": "anti-monkey-paw",
-            "title": "Anti-Monkey-Paw Audit",
-            "reason": "Catch silent shortcuts, brittle assumptions, and unintended side effects.",
-            "launch_command": "[anti-monkey-paw](slashCommand;anti-monkey-paw)",
-        },
-        {
-            "id": "pp",
-            "title": "Prompt Preset Picker",
-            "reason": "Apply curated prompt presets to sharpen task framing.",
-            "launch_command": "[pp](slashCommand;pp)",
-        },
+        {"id": "guide", "title": "Interactive Capability Guide", "reason": f"Surface tailored workflows and untapped tools for {lang_label}.", "launch_command": "[guide](slashCommand;guide)"},
+        {"id": "pcp-ambitionmaxx", "title": "AmbitionMaxx Prompt Upgrade", "reason": "Elevate underspecified tasks into rigorous, verified execution plans.", "launch_command": "[pcp](slashCommand;pcp) @prompt:AmbitionMaxx"},
+        {"id": "megaswarm", "title": "Disjoint Parallel MegaSwarm", "reason": f"Fan out independent workstreams across {lang_label} with disjoint file ownership.", "launch_command": "[megaswarm](slashCommand;megaswarm)"},
+        {"id": "brainstorm", "title": "Divergent Brainstorm", "reason": "Explore alternative architectures before committing to an implementation.", "launch_command": "[brainstorm](slashCommand;brainstorm)"},
+        {"id": "mega-plan", "title": "Structured Mega-Plan", "reason": "Decompose multi-subsystem goals into small, verifiable PR slices.", "launch_command": "[mega-plan](slashCommand;mega-plan)"},
+        {"id": "anti-monkey-paw", "title": "Anti-Monkey-Paw Audit", "reason": "Catch silent shortcuts, brittle assumptions, and unintended side effects.", "launch_command": "[anti-monkey-paw](slashCommand;anti-monkey-paw)"},
+        {"id": "pp", "title": "Prompt Preset Picker", "reason": "Apply curated prompt presets to sharpen task framing.", "launch_command": "[pp](slashCommand;pp)"},
     ]
-
     if "python" in languages and "pytest" not in invoked:
-        candidates.append(
-            {
-                "id": "fractalpus-doctor",
-                "title": "Health & Cartridge Doctor",
-                "reason": "Verify Python cartridge health, model tiers, and live capabilities.",
-                "launch_command": "fractalpus doctor",
-            }
-        )
+        candidates.append({"id": "fractalpus-doctor", "title": "Health & Cartridge Doctor", "reason": "Verify Python cartridge health, model tiers, and live capabilities.", "launch_command": "fractalpus doctor"})
     if not repo_context.get("github_actions"):
-        candidates.append(
-            {
-                "id": "fractalpus-feedback",
-                "title": "Continuous Feedback Loop",
-                "reason": "Capture friction and improvement ideas directly into the repo loop.",
-                "launch_command": "[fractalpus-feedback](slashCommand;fractalpus-feedback)",
-            }
-        )
-
+        candidates.append({"id": "fractalpus-feedback", "title": "Continuous Feedback Loop", "reason": "Capture friction and improvement ideas directly into the repo loop.", "launch_command": "[fractalpus-feedback](slashCommand;fractalpus-feedback)"})
     untapped: list[dict[str, str]] = []
     for item in candidates:
         cid = item["id"].lower()
@@ -3045,11 +2478,6 @@ def build_surface_catalog(
     )
 
 
-def estimate_tokens(text: str) -> int:
-    """Conservative token estimate: ``max(len(text.split()), (len(text) + 3) // 4)``."""
-    return max(len(text.split()), (len(text) + 3) // 4)
-
-
 def render_capability_compass(
     repo_root: str | Path,
     *,
@@ -3057,54 +2485,8 @@ def render_capability_compass(
     plugin_root: Path | None = None,
 ) -> str:
     """Render a compact Dynamic Capability Compass guaranteed to be strictly <250 tokens."""
-    effective_max = min(max(32, int(max_tokens)), 249)
     catalog = build_surface_catalog(repo_root, plugin_root=plugin_root)
-
-    skills = catalog.get("skills") or []
-    presets = catalog.get("prompt_presets") or []
-    smartscripts = catalog.get("smartscripts") or []
-    cli_commands = catalog.get("cli_commands") or []
-    untapped = catalog.get("recommended_untapped") or []
-    repo_ctx = catalog.get("repo_context") or {}
-    languages = ", ".join(repo_ctx.get("languages") or []) or "general"
-
-    lines: list[str] = [
-        f"[CAPABILITY COMPASS] ({languages})",
-        "Start here: [guide](slashCommand;guide) | [status](slashCommand;status) | [brainstorm](slashCommand;brainstorm) | [mega-plan](slashCommand;mega-plan) | [megaswarm](slashCommand;megaswarm) | [ship](slashCommand;ship)",
-        f"Available: {len(skills)} skills, {len(presets)} presets, {len(smartscripts)} smartscripts, {len(cli_commands)} CLI commands.",
-    ]
-
-    if untapped:
-        top_untapped = " | ".join(
-            str(u["launch_command"]) for u in untapped[:4] if isinstance(u, Mapping) and u.get("launch_command")
-        )
-        if top_untapped:
-            lines.append(f"Try next: {top_untapped}")
-    if skills:
-        top_skills = ", ".join(str(s["name"]) for s in skills[:6] if isinstance(s, Mapping) and s.get("name"))
-        if top_skills:
-            lines.append(f"Skills: {top_skills}" + (f" (+{len(skills) - 6} more)" if len(skills) > 6 else ""))
-    if presets:
-        top_presets = ", ".join(str(p["name"]) for p in presets[:5] if isinstance(p, Mapping) and p.get("name"))
-        if top_presets:
-            lines.append(f"Presets: {top_presets}" + (f" (+{len(presets) - 5} more)" if len(presets) > 5 else ""))
-
-    out_lines: list[str] = []
-    for line in lines:
-        candidate = "\n".join((*out_lines, line))
-        if estimate_tokens(candidate) <= effective_max:
-            out_lines.append(line)
-        else:
-            break
-
-    result = "\n".join(out_lines) if out_lines else lines[0]
-    while result and estimate_tokens(result) > effective_max:
-        words = result.split()
-        if len(words) <= 1:
-            result = result[: max(1, effective_max * 3)]
-            break
-        result = " ".join(words[:-1])
-    return result
+    return _render_capability_compass_from_catalog(catalog, max_tokens=max_tokens)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -75,6 +76,12 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
         return float(sorted_values[lo])
     frac = rank - lo
     return float(sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * frac)
+
+
+def compute_envelope_sha384(envelope: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-384 hex digest over a canonical JSON envelope."""
+    canonical = json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha384(canonical).hexdigest()
 
 
 def atomic_write_json_with_retry(
@@ -509,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = [
     "StormResilienceReport",
     "atomic_write_json_with_retry",
+    "compute_envelope_sha384",
     "main",
     "run_bus_storm_resilience_crucible",
     "validate_shift_card_readback",

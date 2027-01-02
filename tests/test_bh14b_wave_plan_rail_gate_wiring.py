@@ -10,6 +10,7 @@ from fractalpus.board_cells.living_spec_rail_gate import (
     format_pre_mint_gate_errors,
 )
 from fractalpus.board_cells.wave_plan import apply_wave_plan, validate_wave_plan
+from fractalpus.rsi.immutable_rails_cells.constants import IMMUTABLE_EXACT_FILES
 
 
 def _full_living_spec_body(
@@ -91,17 +92,18 @@ def test_immutable_rail_violation_rejected_with_zero_gh_calls() -> None:
         calls.append(list(cmd))
         return "[]"
 
+    immutable_path = IMMUTABLE_EXACT_FILES[0]
     plan = {
         "standalone_issues": [
             {
                 "key": "bad-rail",
-                "title": "Touch CI",
-                "owned_globs": [".github/workflows/ci.yml"],
+                "title": "Touch immutable rail",
+                "owned_globs": [immutable_path],
             }
         ]
     }
     errs = validate_wave_plan(plan)
-    assert any("bad-rail" in e and ".github/workflows/ci.yml" in e for e in errs)
+    assert any("bad-rail" in e and immutable_path in e for e in errs)
 
     with pytest.raises(ValueError, match="immutable-rail violation"):
         apply_wave_plan(plan, repo="owner/repo", dry_run=False, runner=fake_runner)
@@ -165,7 +167,7 @@ def test_existing_issue_reuse_bypasses_living_spec_gate() -> None:
             {
                 "key": "ep-reuse",
                 "existing_issue": 123,
-                "owned_globs": [".github/workflows/ci.yml"],
+                "owned_globs": [IMMUTABLE_EXACT_FILES[0]],
             }
         ]
     }
@@ -182,7 +184,7 @@ def test_existing_issue_reuse_bypasses_living_spec_gate() -> None:
 def test_format_pre_mint_gate_errors_helper() -> None:
     receipt = evaluate_living_spec_rail_gate(
         "## Owned Globs\n- `fractalpus/board_cells/__init__.py`\n",
-        owned_globs=[".github/workflows/ci.yml"],
+        owned_globs=[IMMUTABLE_EXACT_FILES[0]],
     )
     errs = format_pre_mint_gate_errors("epics[0] (k)", receipt, require_full_spec=True)
     assert len(errs) == 4

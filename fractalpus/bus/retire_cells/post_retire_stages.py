@@ -185,6 +185,26 @@ def _resolve_stack_and_complexity(
     return repo_stack_val, complexity_bucket_val
 
 
+def _has_direct_attr(obj: Any, name: str) -> bool:
+    """Return True if *name* is defined directly on *obj* or its MRO (bypassing lazy __getattr__)."""
+    if name in getattr(obj, "__dict__", {}):
+        return True
+    return any(name in getattr(cls, "__dict__", {}) for cls in type(obj).__mro__)
+
+
+def _read_archived_card_fast(sdir: pathlib.Path, cid: str) -> dict[str, Any]:
+    """Read an archived shift card without triggering heavy bus_cells imports."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid or not sdir.is_dir():
+        return {}
+    for rel in (sdir / "archive" / f"{clean_cid}.json", sdir / "archived" / f"{clean_cid}.json"):
+        if rel.is_file():
+            data = _read_json_dict_safe(rel)
+            if data:
+                return data
+    return {}
+
+
 def _settle_and_record_single_cid(
     *, ob: Any, cid: str, cids_count: int, preloaded_card: dict[str, Any] | None,
     shifts_dir_hint: pathlib.Path | None, repo_root: pathlib.Path, target_ops: pathlib.Path,
@@ -193,11 +213,15 @@ def _settle_and_record_single_cid(
     prior_costs: dict[str, float], wave_id: str | None, slot: str,
     ctx: dict[str, Any], result: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    sync_telemetry = bool(ctx.get("sync_telemetry", False))
+    eff_shifts_dir = shifts_dir_hint or (target_ops / "shifts")
     if cids_count == 1 and preloaded_card:
         card = preloaded_card
     else:
-        card = _read_shift_card_active_or_legacy(shifts_dir_hint or (target_ops / "shifts"), cid)
+        card = _read_shift_card_active_or_legacy(eff_shifts_dir, cid)
         if not card:
+            card = _read_archived_card_fast(eff_shifts_dir, cid)
+        if not card and _has_direct_attr(ob, "_resolve_retire_card_metadata"):
             card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
     card_dict = card if isinstance(card, dict) else {}
     res_id = str(card.get("budget_reservation_id") or "").strip()
@@ -225,27 +249,42 @@ def _settle_and_record_single_cid(
     latency_s = _extract_latency_s(card, ctx)
     wall_s = float(latency_s) if latency_s is not None else 0.0
     owned_globs_val = card.get("owned_globs") or ctx.get("owned_globs")
-    repo_stack_val, complexity_bucket_val = _resolve_stack_and_complexity(
-        card, ctx, owned_globs_val, gear_val, repo_root
-    )
-    toe = ob._emit_retire_tier_outcome(
-        ops_dir=target_ops, conversation_id=cid, budget_reservation_id=res_id,
-        receipt_id=str(card.get("routing_receipt_id") or ""), model=model_val,
-        level=level_val, role=role_val, active_gear=gear_val,
-        passed=evidence["verified_pass"], actual_usd=usd_val, wall_seconds=wall_s,
-        first_pass_ci=evidence["first_pass_ci"], merged=evidence["merged"],
-        rolled_back=evidence["rolled_back"], pr_number=evidence["pr_number"],
-        commit_sha=evidence["candidate_sha"], candidate_sha=evidence["candidate_sha"],
-        verifier_verdict=evidence["verifier_verdict"],
-        independent_verifier_passed=evidence["independent_verifier_passed"],
-        outcome_verified=evidence["outcome_verified"], retirement_only=evidence["retirement_only"],
-        wave_id=resolved_wave_id, reward_scalar=evidence["reward_scalar"],
-        verified_non_pr_outcome=evidence["verified_non_pr_outcome"],
-        complexity_bucket=complexity_bucket_val, repo_stack=repo_stack_val,
-    )
-    tier_written = isinstance(toe, dict)
-    if tier_written:
-        result["tier_outcomes_emitted"] += 1
+    if sync_telemetry:
+        repo_stack_val, complexity_bucket_val = _resolve_stack_and_complexity(
+            card, ctx, owned_globs_val, gear_val, repo_root
+        )
+    else:
+        repo_stack_val = str(card.get("repo_stack") or ctx.get("repo_stack") or "unknown")
+        complexity_bucket_val = str(
+            card.get("complexity_bucket") or ctx.get("complexity_bucket") or gear_val or "unknown"
+        )
+    toe_kwargs: dict[str, Any] = {
+        "ops_dir": target_ops, "conversation_id": cid, "budget_reservation_id": res_id,
+        "receipt_id": str(card.get("routing_receipt_id") or ""), "model": model_val,
+        "level": level_val, "role": role_val, "active_gear": gear_val,
+        "passed": evidence["verified_pass"], "actual_usd": usd_val, "wall_seconds": wall_s,
+        "first_pass_ci": evidence["first_pass_ci"], "merged": evidence["merged"],
+        "rolled_back": evidence["rolled_back"], "pr_number": evidence["pr_number"],
+        "commit_sha": evidence["candidate_sha"], "candidate_sha": evidence["candidate_sha"],
+        "verifier_verdict": evidence["verifier_verdict"],
+        "independent_verifier_passed": evidence["independent_verifier_passed"],
+        "outcome_verified": evidence["outcome_verified"], "retirement_only": evidence["retirement_only"],
+        "wave_id": resolved_wave_id, "reward_scalar": evidence["reward_scalar"],
+        "verified_non_pr_outcome": evidence["verified_non_pr_outcome"],
+        "complexity_bucket": complexity_bucket_val, "repo_stack": repo_stack_val,
+    }
+    tier_written = False
+    if sync_telemetry or _has_direct_attr(ob, "_emit_retire_tier_outcome"):
+        toe = ob._emit_retire_tier_outcome(**toe_kwargs)
+        tier_written = isinstance(toe, dict)
+        if tier_written:
+            result["tier_outcomes_emitted"] += 1
+    else:
+        _defer_post_retire_task(
+            lambda _kw=toe_kwargs: ob._emit_retire_tier_outcome(**_kw),
+            name=f"bus-retire-tier-outcome-{cid[:8]}",
+        )
+        result["tier_outcome_deferred"] = True
     _card_sq_ov = card.get("squad_overlay") if isinstance(card.get("squad_overlay"), dict) else {}
     _ctx_sq_ov = ctx.get("squad_overlay") if isinstance(ctx.get("squad_overlay"), dict) else {}
     _merged_sq_ov = {**_ctx_sq_ov, **_card_sq_ov}
@@ -272,27 +311,34 @@ def _settle_and_record_single_cid(
     eff_specialist_id = str(card.get("specialist_id") or ctx.get("specialist_id") or "").strip() or (
         f"{role_val}:{'+'.join(eff_overlay_ids)}" if eff_overlay_ids else role_val
     )
-    bai_mem_res = _record_active_bai_and_specialist_memory_on_retire(
-        target_ops=target_ops, cid=cid, role_val=role_val, gear_val=gear_val,
-        task_family=eff_task_family, overlay_ids=eff_overlay_ids, squad_id=eff_squad_id,
-        hat_ids=eff_hat_ids, specialist_id=eff_specialist_id, evidence=evidence,
-        five_state=five_state, persona_pair_id=attribution["persona_pair_id"],
-        position_slot=attribution["position_slot"], is_placebo=bool(attribution.get("is_placebo", False)),
-        utilized_behavior_verified=utilized_behavior_verified,
-        attribution_rejected=attribution_rejected,
-        observation_id=f"retire:{cid}:{resolved_wave_id}",
-    )
-    result.setdefault("bai_racer_updates", []).append(bai_mem_res)
-    hooks_res = _emit_retire_ss31_reopen_witness_hooks(
-        target_ops=target_ops, repo_root=repo_root, cid=cid, five_state=five_state,
-        task_family=eff_task_family, card=card, ctx=ctx, evidence=evidence,
-    )
-    result.setdefault("outcome_hooks", []).append(hooks_res)
-    crit_env = _emit_critical_resynthesis_envelope_if_needed(
-        target_ops=target_ops, cid=cid, level_val=level_val, card=card, ctx=ctx, done_data=_done_data,
-    )
-    if crit_env is not None:
-        result.setdefault("critical_resynthesis_envelopes", []).append(crit_env)
+    def _exec_bai_and_outcome_hooks() -> None:
+        bai_mem_res = _record_active_bai_and_specialist_memory_on_retire(
+            target_ops=target_ops, cid=cid, role_val=role_val, gear_val=gear_val,
+            task_family=eff_task_family, overlay_ids=eff_overlay_ids, squad_id=eff_squad_id,
+            hat_ids=eff_hat_ids, specialist_id=eff_specialist_id, evidence=evidence,
+            five_state=five_state, persona_pair_id=attribution["persona_pair_id"],
+            position_slot=attribution["position_slot"], is_placebo=bool(attribution.get("is_placebo", False)),
+            utilized_behavior_verified=utilized_behavior_verified,
+            attribution_rejected=attribution_rejected,
+            observation_id=f"retire:{cid}:{resolved_wave_id}",
+        )
+        result.setdefault("bai_racer_updates", []).append(bai_mem_res)
+        hooks_res = _emit_retire_ss31_reopen_witness_hooks(
+            target_ops=target_ops, repo_root=repo_root, cid=cid, five_state=five_state,
+            task_family=eff_task_family, card=card, ctx=ctx, evidence=evidence,
+        )
+        result.setdefault("outcome_hooks", []).append(hooks_res)
+        crit_env = _emit_critical_resynthesis_envelope_if_needed(
+            target_ops=target_ops, cid=cid, level_val=level_val, card=card, ctx=ctx, done_data=_done_data,
+        )
+        if crit_env is not None:
+            result.setdefault("critical_resynthesis_envelopes", []).append(crit_env)
+
+    if sync_telemetry or _has_direct_attr(ob, "_emit_retire_tier_outcome"):
+        _exec_bai_and_outcome_hooks()
+    else:
+        _defer_post_retire_task(_exec_bai_and_outcome_hooks, name=f"bus-retire-outcome-hooks-{cid[:8]}")
+        result["outcome_hooks_deferred"] = True
     shift_record: dict[str, Any] = {
         "conversation_id": cid, "budget_reservation_id": res_id, "level": level_val,
         "role": role_val, "model": model_val, "active_gear": gear_val,

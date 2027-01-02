@@ -184,3 +184,15 @@ def verify_root_main_commit_guard_for_repo(
     from .root_main_commit_guard import verify_root_main_commit_guard
 
     return verify_root_main_commit_guard(repo_path, timestamp_utc=timestamp_utc)
+
+
+def heal_stale_worktree_locks(
+    repo_path: str | pathlib.Path,
+    *,
+    min_age_seconds: float = 60.0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Detect and heal stale `.git/index.lock` files and orphaned worktree admin entries."""
+    from .worktree_lock_healer import heal_stale_worktree_locks as _heal
+
+    return _heal(repo_path, min_age_seconds=min_age_seconds, dry_run=dry_run)

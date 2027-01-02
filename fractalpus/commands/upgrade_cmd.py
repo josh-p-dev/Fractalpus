@@ -1254,6 +1254,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         )
 
     cli = get_cli_module()
+    if getattr(args, "check", False):
+        return int(cli.cmd_upgrade(args))
     dry_run = bool(getattr(args, "dry_run", False))
     should_refresh = _should_refresh_gh_binaries(args)
     should_awaken = _should_run_day0_awakening(args)

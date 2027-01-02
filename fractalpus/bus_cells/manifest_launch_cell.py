@@ -9,6 +9,7 @@ import re
 import sys
 from typing import Any
 
+from .conversation_create_cell import PreDispatchSnapshot, _snapshot_path_key
 from ._shared import (
     TERMINAL_SHIFT_STATUSES,
     _MINIMAL_MANIFEST_EXAMPLE,
@@ -112,17 +113,31 @@ def _emit_cell_decision_effect(
         return None
 
 
-def _resolve_primary_repo_root(ws_root: pathlib.Path | None) -> pathlib.Path | None:
+def _resolve_primary_repo_root(
+    ws_root: pathlib.Path | None,
+    *,
+    snapshot: PreDispatchSnapshot | None = None,
+) -> pathlib.Path | None:
     """If `ws_root` is a linked git worktree, return the primary repository root via `--git-common-dir`."""
     ob = get_org_bus()
     if ws_root is None:
         return None
+    cache_key = _snapshot_path_key(ws_root)
+    if snapshot is not None and cache_key in snapshot.primary_repo_roots:
+        snapshot.record_hit()
+        return snapshot.primary_repo_roots[cache_key]
+    if snapshot is not None:
+        snapshot.record_miss()
     try:
         resolved_ws = ws_root.resolve()
     except OSError:
+        if snapshot is not None:
+            snapshot.primary_repo_roots[cache_key] = None
         return None
     rc, out, _ = ob._run_cmd_capture(["git", "-C", str(resolved_ws), "rev-parse", "--git-common-dir"])
     if rc != 0 or not out.strip():
+        if snapshot is not None:
+            snapshot.primary_repo_roots[cache_key] = None
         return None
     common_dir = pathlib.Path(out.strip())
     if not common_dir.is_absolute():
@@ -130,12 +145,20 @@ def _resolve_primary_repo_root(ws_root: pathlib.Path | None) -> pathlib.Path | N
     try:
         common_dir = common_dir.resolve()
     except OSError:
+        if snapshot is not None:
+            snapshot.primary_repo_roots[cache_key] = None
         return None
     primary_root = common_dir.parent if common_dir.name == ".git" else common_dir
     if not primary_root.exists():
+        if snapshot is not None:
+            snapshot.primary_repo_roots[cache_key] = None
         return None
     if ob._norm_dedup_path_key(primary_root) == ob._norm_dedup_path_key(resolved_ws):
+        if snapshot is not None:
+            snapshot.primary_repo_roots[cache_key] = None
         return None
+    if snapshot is not None:
+        snapshot.primary_repo_roots[cache_key] = primary_root
     return primary_root
 
 
@@ -146,18 +169,35 @@ def _index_shift_card_to_central_dir(
     ws_root: pathlib.Path | None,
     explicit_shifts_dir: str = "",
     no_central_index: bool = False,
+    snapshot: PreDispatchSnapshot | None = None,
 ) -> list[pathlib.Path]:
     """When launching against a git worktree, ALSO index `<cid>.json` into the primary repo's central shifts dir unless `--no-central-index` is set."""
     ob = get_org_bus()
     cid = str(card.get("conversation_id") or "").strip()
     if not cid or no_central_index:
         return written_cards
-    primary_root = _resolve_primary_repo_root(ws_root if ws_root is not None else pathlib.Path.cwd())
+    primary_root = _resolve_primary_repo_root(
+        ws_root if ws_root is not None else pathlib.Path.cwd(),
+        snapshot=snapshot,
+    )
     if primary_root is None:
         return written_cards
     try:
-        primary_cfg = config_loader.load_config(primary_root)
-        primary_paths = config_loader.resolve_paths(primary_root, cfg=primary_cfg)
+        primary_cfg = (
+            snapshot.load_config(primary_root)
+            if snapshot is not None
+            else config_loader.load_config(primary_root)
+        )
+        paths_key = _snapshot_path_key(primary_root)
+        if snapshot is not None and paths_key in snapshot.resolved_paths:
+            snapshot.record_hit()
+            primary_paths = snapshot.resolved_paths[paths_key]
+        else:
+            if snapshot is not None:
+                snapshot.record_miss()
+            primary_paths = config_loader.resolve_paths(primary_root, cfg=primary_cfg)
+            if snapshot is not None:
+                snapshot.resolved_paths[paths_key] = primary_paths
         raw_sdir = str(primary_paths.get("shifts_dir") or "").strip()
         raw_ops = str(primary_paths.get("ops_runtime_dir") or "").strip()
         if raw_sdir:
@@ -302,11 +342,25 @@ def _resolve_env_parent_cid() -> str:
     ).strip()
 
 
-def _collect_live_parent_cids(shifts_dir: pathlib.Path | None) -> set[str]:
+def _collect_live_parent_cids(
+    shifts_dir: pathlib.Path | None,
+    *,
+    snapshot: PreDispatchSnapshot | None = None,
+) -> set[str]:
     """Collect active (non-retired) conversation IDs from shifts_dir/*.json."""
     ob = get_org_bus()
+    if shifts_dir is None:
+        return set()
+    cache_key = _snapshot_path_key(shifts_dir)
+    if snapshot is not None and cache_key in snapshot.live_parent_cids:
+        snapshot.record_hit()
+        return set(snapshot.live_parent_cids[cache_key])
+    if snapshot is not None:
+        snapshot.record_miss()
     cids: set[str] = set()
-    if shifts_dir is None or not shifts_dir.is_dir():
+    if not shifts_dir.is_dir():
+        if snapshot is not None:
+            snapshot.live_parent_cids[cache_key] = set()
         return cids
     for p in shifts_dir.glob("*.json"):
         data = ob._read_json_dict_quiet(p)
@@ -317,6 +371,8 @@ def _collect_live_parent_cids(shifts_dir: pathlib.Path | None) -> set[str]:
         cid = str(data.get("conversation_id") or "").strip()
         if cid:
             cids.add(cid)
+    if snapshot is not None:
+        snapshot.live_parent_cids[cache_key] = set(cids)
     return cids
 
 
@@ -325,6 +381,7 @@ def _validate_explicit_parent_cid(
     *,
     shifts_dir: pathlib.Path | None,
     allow_unverified: bool = False,
+    snapshot: PreDispatchSnapshot | None = None,
 ) -> tuple[bool, str]:
     """Validate an explicitly supplied --parent-cid against live shifts/ and ConversationService.
 
@@ -334,7 +391,7 @@ def _validate_explicit_parent_cid(
     parent = str(explicit_parent or "").strip()
     if not parent or parent.lower() == "human" or allow_unverified:
         return True, ""
-    live_cids = _collect_live_parent_cids(shifts_dir)
+    live_cids = _collect_live_parent_cids(shifts_dir, snapshot=snapshot)
     if parent in live_cids:
         return True, ""
     if not live_cids or not re.fullmatch(
@@ -374,13 +431,24 @@ def _resolve_default_output_dir(
     *,
     repo_root: pathlib.Path | None = None,
     shifts_dir: str = "",
+    snapshot: PreDispatchSnapshot | None = None,
 ) -> pathlib.Path:
     """Resolve a child-writable default output_dir under .ops/shifts/<slot>/ or configured ops_runtime_dir/runs/<slot>/."""
     base = repo_root or pathlib.Path.cwd()
     try:
-        import config_loader as _cfg_loader  # type: ignore
+        paths_key = _snapshot_path_key(base)
+        if snapshot is not None and paths_key in snapshot.resolved_paths:
+            snapshot.record_hit()
+            paths_cfg = snapshot.resolved_paths[paths_key]
+        else:
+            if snapshot is not None:
+                snapshot.record_miss()
+            import config_loader as _cfg_loader  # type: ignore
 
-        paths_cfg = _cfg_loader.resolve_paths(base)
+            cfg = snapshot.load_config(base) if snapshot is not None else None
+            paths_cfg = _cfg_loader.resolve_paths(base, cfg=cfg) if cfg is not None else _cfg_loader.resolve_paths(base)
+            if snapshot is not None and isinstance(paths_cfg, dict):
+                snapshot.resolved_paths[paths_key] = paths_cfg
         ops_rt = str(paths_cfg.get("ops_runtime_dir") or "").strip() if isinstance(paths_cfg, dict) else ""
         if ops_rt:
             rt_path = pathlib.Path(ops_rt)
@@ -541,22 +609,37 @@ def _format_capability_hints_header(
     repo_root: pathlib.Path | None,
     *,
     task_context: str = "",
+    snapshot: PreDispatchSnapshot | None = None,
 ) -> str:
     """Return a compact situational capability-hints header block, or '' on failure/empty."""
-    try:
-        from fractalpus.capability_discovery import build_action_time_capability_index
-    except Exception as exc:
-        record_degraded_organ("capability_discovery", exc, context="import", emit_stderr=False)
-        return ""
     root = repo_root or pathlib.Path.cwd()
-    try:
+    cache_key = (_snapshot_path_key(root), str(task_context or ""))
+    if snapshot is not None and cache_key in snapshot.capability_indices:
+        snapshot.record_hit()
+        idx = snapshot.capability_indices[cache_key]
+    else:
+        if snapshot is not None:
+            snapshot.record_miss()
         try:
-            idx = build_action_time_capability_index(root, task_context=task_context)
-        except TypeError:
-            idx = build_action_time_capability_index(root)
-    except Exception as exc:
-        record_degraded_organ("capability_discovery", exc, context="_format_capability_hints_header", emit_stderr=False)
-        return ""
+            from fractalpus.capability_discovery import build_action_time_capability_index
+        except Exception as exc:
+            record_degraded_organ("capability_discovery", exc, context="import", emit_stderr=False)
+            if snapshot is not None:
+                snapshot.capability_indices[cache_key] = None
+            return ""
+        try:
+            try:
+                raw_idx = build_action_time_capability_index(root, task_context=task_context)
+            except TypeError:
+                raw_idx = build_action_time_capability_index(root)
+        except Exception as exc:
+            record_degraded_organ("capability_discovery", exc, context="_format_capability_hints_header", emit_stderr=False)
+            if snapshot is not None:
+                snapshot.capability_indices[cache_key] = None
+            return ""
+        idx = raw_idx if isinstance(raw_idx, dict) else None
+        if snapshot is not None:
+            snapshot.capability_indices[cache_key] = idx
     if not isinstance(idx, dict):
         return ""
     hints = [str(h).strip() for h in (idx.get("decision_hints") or []) if str(h).strip()]

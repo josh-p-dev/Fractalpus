@@ -522,6 +522,7 @@ def _build_record(
         "execution_id": _redact_value(execution_id),
         "capability_id": organ_id,
         "organ_id": organ_id,
+        "organ": organ_id,
         "kind": _redact_value(kind),
         "event_type": effective_event_type,
         "effectiveness_state": normalize_effectiveness_state(effective_event_type),
@@ -1024,6 +1025,28 @@ def instrument_organ(
     )
 
 
+def _resolve_canonical_id(event: dict[str, Any]) -> str | None:
+    """Resolve canonical identifier across capability_id, organ_id, and organ.
+
+    Prefers the first non-empty string value that is not "unknown"
+    (case-insensitive stripped check). Falls back to "unknown" only if at
+    least one key is present and all present values are "unknown".
+    """
+    saw_unknown = False
+    for key in ("capability_id", "organ_id", "organ"):
+        val = event.get(key)
+        if not isinstance(val, str):
+            continue
+        stripped = val.strip()
+        if not stripped:
+            continue
+        if stripped.lower() == "unknown":
+            saw_unknown = True
+            continue
+        return stripped
+    return "unknown" if saw_unknown else None
+
+
 def _normalize_event(raw: dict[str, Any]) -> dict[str, Any]:
     event = dict(raw)
     event_type = event.get("event_type") or event.get("state")
@@ -1032,12 +1055,11 @@ def _normalize_event(raw: dict[str, Any]) -> dict[str, Any]:
     ts_utc = event.get("ts_utc") or event.get("timestamp_utc")
     if ts_utc is not None:
         event["ts_utc"] = ts_utc
-    organ_id = event.get("organ_id") or event.get("capability_id")
-    capability_id = event.get("capability_id") or event.get("organ_id")
-    if organ_id is not None:
-        event["organ_id"] = organ_id
-    if capability_id is not None:
-        event["capability_id"] = capability_id
+    canonical_id = _resolve_canonical_id(event)
+    if canonical_id is not None:
+        event["organ"] = canonical_id
+        event["organ_id"] = canonical_id
+        event["capability_id"] = canonical_id
     raw_detail = event.get("detail") if isinstance(event.get("detail"), dict) else None
     event["provenance"] = normalize_provenance(event.get("provenance"), strict=False)
     event["execution_mode"] = normalize_execution_mode(
@@ -1122,15 +1144,16 @@ def summarize_ledger(
     for event in events:
         ev_organ_id = event.get("organ_id")
         ev_cap_id = event.get("capability_id")
+        ev_organ = event.get("organ")
         ev_kind = event.get("kind")
 
-        if organ_id is not None and organ_id not in (ev_organ_id, ev_cap_id):
+        if organ_id is not None and organ_id not in (ev_organ_id, ev_cap_id, ev_organ):
             continue
         if kind is not None and ev_kind != kind:
             continue
 
         total_events += 1
-        cap_key = str(ev_cap_id or ev_organ_id or "unknown")
+        cap_key = _resolve_canonical_id(event) or "unknown"
         ev_type = event.get("event_type")
         eff_state = event.get("effectiveness_state") or normalize_effectiveness_state(ev_type)
         if eff_state in by_effectiveness_state:

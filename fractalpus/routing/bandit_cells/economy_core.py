@@ -309,17 +309,64 @@ class RoutingEconomy:
             return self.arm_observations(str(arm_id).strip()) > 0
         return True
 
+    def ingest_negative_ledger(
+        self,
+        negative_ledger_path: Path | str,
+        *,
+        default_arm_id: str | None = None,
+    ) -> int:
+        """Read real failure/bounce entries from a JSONL negative ledger into the racer."""
+        path = Path(negative_ledger_path)
+        if not path.is_file():
+            return 0
+        count = 0
+        try:
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            return 0
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, Mapping):
+                continue
+            arm_id = str(entry.get("arm_id") or default_arm_id or "").strip()
+            if not arm_id or arm_id not in self._racer._arms:
+                continue
+            raw_q = entry.get("quality", entry.get("reward_scalar", 0.0))
+            if raw_q is None or isinstance(raw_q, bool):
+                score = 0.0
+            else:
+                try:
+                    score = float(raw_q)
+                except (TypeError, ValueError):
+                    score = 0.0
+            self._racer.record(arm_id, score)
+            count += 1
+        return count
+
     def record_outcome(
         self,
         context: Mapping[str, Any] | None,
         arm_id: str,
         *,
-        quality: float = 1.0,
+        quality: float | None = None,
+        verified: bool | None = None,
         actual_usd: float = 0.0,
         **_: Any,
     ) -> dict[str, Any]:
         _ = context
         self.dual.record_spend(actual_usd)
+        if quality is None or verified is False:
+            return {
+                "arm_id": arm_id,
+                "recorded": False,
+                "skipped_reason": "unverified_or_missing_quality",
+            }
         if arm_id in self._racer._arms:
             return self._racer.record(arm_id, float(quality))
         return {"arm_id": arm_id, "recorded": False}

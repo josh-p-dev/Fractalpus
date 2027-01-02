@@ -1,0 +1,548 @@
+namespace hygiene_scan_s0
+
+@derive(Eq, Show, std.Json)
+pub struct HygieneFinding {
+    pub path: str,
+    pub line: u64,
+    pub kind: str,
+    pub message: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HygieneScanReceipt {
+    pub ok: bool,
+    pub scanned_count: u64,
+    pub findings: Vec<HygieneFinding>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HygieneHealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub version: str,
+    pub engine: str,
+    pub unsafe_free: bool,
+}
+
+pub fn has_utf8_bom(data: [u8]) -> bool {
+    data.len() >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_upper_or_digit(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    is_ident_byte(b) || b == 45u8
+}
+
+priv fn is_path_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+priv fn is_username_stop(b: u8) -> bool {
+    is_path_sep(b)
+        || b == 32u8
+        || b == 9u8
+        || b == 13u8
+        || b == 10u8
+        || b == 34u8
+        || b == 39u8
+        || b == 96u8
+        || b == 41u8
+        || b == 93u8
+        || b == 125u8
+        || b == 44u8
+        || b == 59u8
+        || b == 58u8
+}
+
+priv fn match_bytes_at(data: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > data.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if data[pos + i] != needle[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn match_bytes_ci_at(data: [u8], pos: u64, needle_lower: [u8]) -> bool {
+    if pos + needle_lower.len() > data.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle_lower.len() {
+        if to_lower_ascii(data[pos + i]) != needle_lower[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eq_bytes_ci(a: [u8], b_lower: [u8]) -> bool {
+    if a.len() != b_lower.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if to_lower_ascii(a[i]) != b_lower[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_placeholder_user(user: [u8]) -> bool {
+    if user.is_empty() {
+        return true
+    }
+    if user[0u64] == 60u8 {
+        return true
+    }
+    if user[0u64] == 36u8 || user[0u64] == 123u8 || user[0u64] == 37u8 || user[0u64] == 42u8 {
+        return true
+    }
+    let p_user: Vec<u8> = [117u8, 115u8, 101u8, 114u8]
+    let p_username: Vec<u8> = [117u8, 115u8, 101u8, 114u8, 110u8, 97u8, 109u8, 101u8]
+    let p_name: Vec<u8> = [110u8, 97u8, 109u8, 101u8]
+    let p_you: Vec<u8> = [121u8, 111u8, 117u8]
+    let p_your_dash: Vec<u8> = [121u8, 111u8, 117u8, 114u8, 45u8, 117u8, 115u8, 101u8, 114u8]
+    let p_your_under: Vec<u8> = [121u8, 111u8, 117u8, 114u8, 95u8, 117u8, 115u8, 101u8, 114u8]
+    let p_yourname: Vec<u8> = [121u8, 111u8, 117u8, 114u8, 110u8, 97u8, 109u8, 101u8]
+    let p_runner: Vec<u8> = [114u8, 117u8, 110u8, 110u8, 101u8, 114u8]
+    let p_runneradmin: Vec<u8> = [114u8, 117u8, 110u8, 110u8, 101u8, 114u8, 97u8, 100u8, 109u8, 105u8, 110u8]
+    if eq_bytes_ci(user, p_user.view_of())
+        || eq_bytes_ci(user, p_username.view_of())
+        || eq_bytes_ci(user, p_name.view_of())
+        || eq_bytes_ci(user, p_you.view_of())
+        || eq_bytes_ci(user, p_your_dash.view_of())
+        || eq_bytes_ci(user, p_your_under.view_of())
+        || eq_bytes_ci(user, p_yourname.view_of())
+        || eq_bytes_ci(user, p_runner.view_of())
+        || eq_bytes_ci(user, p_runneradmin.view_of())
+    {
+        return true
+    }
+    false
+}
+
+priv fn extract_username(line: [u8], start: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = start
+    while i < line.len() && !is_username_stop(line[i]) {
+        out.push(line[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn count_run_token(line: [u8], start: u64) -> u64 {
+    let i = start
+    while i < line.len() && is_token_byte(line[i]) {
+        i += 1u64
+    }
+    i - start
+}
+
+priv fn count_run_upper_digit(line: [u8], start: u64) -> u64 {
+    let i = start
+    while i < line.len() && is_ascii_upper_or_digit(line[i]) {
+        i += 1u64
+    }
+    i - start
+}
+
+priv fn is_boundary_before(line: [u8], pos: u64) -> bool {
+    if pos == 0u64 {
+        return true
+    }
+    !is_ident_byte(line[pos - 1u64])
+}
+
+priv fn line_has_windows_user_path(line: [u8]) -> bool {
+    let users_lower: Vec<u8> = [117u8, 115u8, 101u8, 114u8, 115u8]
+    let n = line.len()
+    let i: u64 = 0u64
+    while i + 9u64 < n {
+        if is_boundary_before(line, i)
+            && is_ascii_alpha(line[i])
+            && line[i + 1u64] == 58u8
+            && is_path_sep(line[i + 2u64])
+            && match_bytes_ci_at(line, i + 3u64, users_lower.view_of())
+            && is_path_sep(line[i + 8u64])
+        {
+            let user = extract_username(line, i + 9u64)
+            if !is_placeholder_user(user.view_of()) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn line_has_macos_user_path(line: [u8]) -> bool {
+    let users_lower: Vec<u8> = [117u8, 115u8, 101u8, 114u8, 115u8]
+    let n = line.len()
+    let i: u64 = 0u64
+    while i + 7u64 < n {
+        if line[i] == 47u8
+            && (i == 0u64 || (!is_ident_byte(line[i - 1u64]) && line[i - 1u64] != 58u8 && line[i - 1u64] != 47u8))
+            && match_bytes_ci_at(line, i + 1u64, users_lower.view_of())
+            && line[i + 6u64] == 47u8
+        {
+            let user = extract_username(line, i + 7u64)
+            if !is_placeholder_user(user.view_of()) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn line_has_linux_home_path(line: [u8]) -> bool {
+    let home_lower: Vec<u8> = [104u8, 111u8, 109u8, 101u8]
+    let n = line.len()
+    let i: u64 = 0u64
+    while i + 6u64 < n {
+        if line[i] == 47u8
+            && (i == 0u64 || (!is_ident_byte(line[i - 1u64]) && line[i - 1u64] != 58u8 && line[i - 1u64] != 47u8))
+            && match_bytes_ci_at(line, i + 1u64, home_lower.view_of())
+            && line[i + 5u64] == 47u8
+        {
+            let user = extract_username(line, i + 6u64)
+            if !is_placeholder_user(user.view_of()) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn line_has_secret_prefix(line: [u8], prefix: [u8], min_tail: u64) -> bool {
+    let n = line.len()
+    let plen = prefix.len()
+    if n < plen + min_tail {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + plen + min_tail <= n {
+        if is_boundary_before(line, i)
+            && match_bytes_at(line, i, prefix)
+            && count_run_token(line, i + plen) >= min_tail
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn line_has_aws_key(line: [u8]) -> bool {
+    let prefix: Vec<u8> = [65u8, 75u8, 73u8, 65u8]
+    let n = line.len()
+    if n < 16u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        if is_boundary_before(line, i)
+            && match_bytes_at(line, i, prefix.view_of())
+            && count_run_upper_digit(line, i + 4u64) >= 12u64
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn line_has_slack_token(line: [u8]) -> bool {
+    let prefix: Vec<u8> = [120u8, 111u8, 120u8]
+    let n = line.len()
+    if n < 15u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 15u64 <= n {
+        if is_boundary_before(line, i) && match_bytes_at(line, i, prefix.view_of()) {
+            let k = line[i + 3u64]
+            let valid_kind = k == 98u8 || k == 97u8 || k == 112u8 || k == 114u8 || k == 115u8
+            if valid_kind && line[i + 4u64] == 45u8 && count_run_token(line, i + 5u64) >= 10u64 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let limit = haystack.len() - needle.len() + 1u64
+    while i < limit {
+        if match_bytes_at(haystack, i, needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn line_has_pem_private_key(line: [u8]) -> bool {
+    let dashes: Vec<u8> = [45u8, 45u8, 45u8, 45u8, 45u8]
+    let begin_part: Vec<u8> = [66u8, 69u8, 71u8, 73u8, 78u8, 32u8]
+    let priv_part: Vec<u8> = [80u8, 82u8, 73u8, 86u8, 65u8, 84u8, 69u8, 32u8, 75u8, 69u8, 89u8]
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(dashes.view_of())
+    head.push_bytes(begin_part.view_of())
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(priv_part.view_of())
+    tail.push_bytes(dashes.view_of())
+    contains_bytes(line, head.view_of()) && contains_bytes(line, tail.view_of())
+}
+
+priv fn scan_line(path: str, line_no: u64, line: [u8], mut findings: Vec<HygieneFinding>) {
+    if line_has_windows_user_path(line) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "windows_user_path",
+            message: "machine-local Windows user path detected",
+        })
+    } else if line_has_macos_user_path(line) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "macos_user_path",
+            message: "machine-local macOS user path detected",
+        })
+    } else if line_has_linux_home_path(line) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "linux_home_path",
+            message: "machine-local Linux home path detected",
+        })
+    }
+
+    let p_oai: Vec<u8> = [115u8, 107u8, 45u8]
+    if line_has_secret_prefix(line, p_oai.view_of(), 16u64) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "openai_api_key",
+            message: "potential API key prefix detected",
+        })
+    }
+
+    let p_ghp: Vec<u8> = [103u8, 104u8, 112u8, 95u8]
+    let p_gho: Vec<u8> = [103u8, 104u8, 111u8, 95u8]
+    let p_ghu: Vec<u8> = [103u8, 104u8, 117u8, 95u8]
+    let p_ghs: Vec<u8> = [103u8, 104u8, 115u8, 95u8]
+    let p_ghr: Vec<u8> = [103u8, 104u8, 114u8, 95u8]
+    let p_gh_fine: Vec<u8> = [103u8, 105u8, 116u8, 104u8, 117u8, 98u8, 95u8, 112u8, 97u8, 116u8, 95u8]
+    if line_has_secret_prefix(line, p_ghp.view_of(), 16u64)
+        || line_has_secret_prefix(line, p_gho.view_of(), 16u64)
+        || line_has_secret_prefix(line, p_ghu.view_of(), 16u64)
+        || line_has_secret_prefix(line, p_ghs.view_of(), 16u64)
+        || line_has_secret_prefix(line, p_ghr.view_of(), 16u64)
+        || line_has_secret_prefix(line, p_gh_fine.view_of(), 16u64)
+    {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "github_pat",
+            message: "potential GitHub token prefix detected",
+        })
+    }
+
+    let p_gl: Vec<u8> = [103u8, 108u8, 112u8, 97u8, 116u8, 45u8]
+    if line_has_secret_prefix(line, p_gl.view_of(), 16u64) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "gitlab_pat",
+            message: "potential GitLab token prefix detected",
+        })
+    }
+
+    let p_goog: Vec<u8> = [65u8, 73u8, 122u8, 97u8, 83u8, 121u8]
+    if line_has_secret_prefix(line, p_goog.view_of(), 20u64) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "google_api_key",
+            message: "potential Google API key prefix detected",
+        })
+    }
+
+    let p_hf: Vec<u8> = [104u8, 102u8, 95u8]
+    if line_has_secret_prefix(line, p_hf.view_of(), 16u64) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "huggingface_token",
+            message: "potential HuggingFace token prefix detected",
+        })
+    }
+
+    if line_has_aws_key(line) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "aws_access_key",
+            message: "potential AWS access key prefix detected",
+        })
+    }
+
+    if line_has_slack_token(line) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "slack_token",
+            message: "potential Slack token prefix detected",
+        })
+    }
+
+    if line_has_pem_private_key(line) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: line_no,
+            kind: "private_key_header",
+            message: "potential private key header detected",
+        })
+    }
+}
+
+pub fn scan_bytes(path: str, data: [u8]) -> Vec<HygieneFinding> {
+    let findings: Vec<HygieneFinding> = []
+    if has_utf8_bom(data) {
+        findings.push(HygieneFinding {
+            path: path.clone(),
+            line: 1u64,
+            kind: "utf8_bom",
+            message: "UTF-8 BOM detected",
+        })
+    }
+
+    let start: u64 = 0u64
+    let line_no: u64 = 1u64
+    let n = data.len()
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || data[i] == 10u8 {
+            if i > start {
+                let end = if i > start && data[i - 1u64] == 13u8 { i - 1u64 } else { i }
+                let line: Vec<u8> = []
+                let j = start
+                while j < end {
+                    line.push(data[j])
+                    j += 1u64
+                }
+                scan_line(path, line_no, line.view_of(), mut findings)
+            }
+            start = i + 1u64
+            line_no += 1u64
+        }
+        i += 1u64
+    }
+    findings
+}
+
+pub fn scan_paths(paths: [str]) -> HygieneScanReceipt needs { std.sys.Fs } {
+    let all_findings: Vec<HygieneFinding> = []
+    let scanned: u64 = 0u64
+    for i in 0u64..paths.len() {
+        let p = paths[i].clone()
+        scanned += 1u64
+        let raw_opt: Option<Vec<u8>> = try {
+            let bytes = std.sys.Fs.read(p)?
+            .Some(bytes)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match raw_opt {
+            .Some(bytes) => {
+                let file_findings = scan_bytes(p, bytes.view_of())
+                for k in 0u64..file_findings.len() {
+                    all_findings.push(file_findings[k].clone())
+                }
+            }
+            .None => {
+                all_findings.push(HygieneFinding {
+                    path: p,
+                    line: 0u64,
+                    kind: "read_error",
+                    message: "failed to read file",
+                })
+            }
+        }
+    }
+    let ok = all_findings.is_empty()
+    HygieneScanReceipt {
+        ok,
+        scanned_count: scanned,
+        findings: all_findings,
+    }
+}
+
+pub fn smoke_check() -> bool {
+    let bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 65u8]
+    if !has_utf8_bom(bom.view_of()) {
+        return false
+    }
+    let clean = std.bytes.of_str("all clean\n")
+    if !scan_bytes("clean.txt", clean.view_of()).is_empty() {
+        return false
+    }
+    let leak_buf = std.bytes.Bytes.new()
+    leak_buf.push_byte(47u8)
+    leak_buf.push_str("Users")
+    leak_buf.push_byte(47u8)
+    leak_buf.push_str("alice/file\n")
+    let findings = scan_bytes("leak.txt", leak_buf.view_of())
+    findings.len() == 1u64 && findings[0u64].kind == "macos_user_path"
+}
+
+pub fn health_json() -> str {
+    std.json.encode(HygieneHealthReceipt {
+        ok: smoke_check(),
+        package: "hygiene_scan_s0",
+        version: "0.1.0",
+        engine: "hygiene_scan_s0",
+        unsafe_free: true,
+    })
+}

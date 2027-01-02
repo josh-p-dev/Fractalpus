@@ -56,15 +56,36 @@ class MergeOutcomeTelemetry:
     merged: bool = True
     pr_number: int | None = None
     weight: float = 1.0
+    outcome_verified: bool = True
+    pass_at_1: bool | None = None
+    ci_bounces: int = 0
+    sniper_rescued: bool = False
+    stalled: bool = False
 
     def __post_init__(self) -> None:
         norm_arm = str(self.arm or "").strip().lower()
         if not norm_arm:
             raise ValueError("arm must be a non-empty string")
+        if isinstance(self.ci_bounces, bool) or not isinstance(self.ci_bounces, int) or self.ci_bounces < 0:
+            raise ValueError(f"ci_bounces must be a non-negative int, got {self.ci_bounces!r}")
         object.__setattr__(self, "arm", norm_arm)
         object.__setattr__(self, "latency_s", _validate_non_negative_finite(self.latency_s, "latency_s"))
         object.__setattr__(self, "cost_usd", _validate_non_negative_finite(self.cost_usd, "cost_usd"))
         object.__setattr__(self, "weight", _validate_positive_finite(self.weight, "weight"))
+
+    def effective_reward(self) -> float:
+        """Return 1.0 only for verified first-pass green merges without stalls, rescues, or CI bounces."""
+        if (
+            self.outcome_verified
+            and self.passed
+            and self.merged
+            and self.pass_at_1 is not False
+            and self.ci_bounces == 0
+            and not self.sniper_rescued
+            and not self.stalled
+        ):
+            return 1.0
+        return 0.0
 
 
 @dataclass(frozen=True)
@@ -143,6 +164,8 @@ class ThompsonRewardCalibrator:
     cost_weight: float = 0.15
     latency_scale_s: float = 60.0
     cost_scale_usd: float = 1.0
+    verified_samples: int = 0
+    unverified_skipped: int = 0
     _arms: dict[str, _ArmAccumulator] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -190,18 +213,59 @@ class ThompsonRewardCalibrator:
 
     def record(self, outcome: MergeOutcomeTelemetry) -> CalibratedArmPosterior:
         """Update posterior state with a single PR outcome telemetry record."""
+        if not outcome.outcome_verified:
+            self.unverified_skipped += 1
+            return self.posterior(outcome.arm)
         acc = self._ensure_arm(outcome.arm)
-        if outcome.passed:
+        reward = outcome.effective_reward()
+        if reward >= 1.0:
             acc.alpha += outcome.weight
         else:
             acc.beta += outcome.weight
         acc.observations += 1
-        if outcome.merged:
+        self.verified_samples += 1
+        if outcome.merged and not outcome.stalled:
             acc.merged_count += 1
         acc.total_weight += outcome.weight
         acc.total_latency_s += outcome.latency_s * outcome.weight
         acc.total_cost_usd += outcome.cost_usd * outcome.weight
         return self._snapshot_arm(outcome.arm, acc, pareto_optimal=True, pareto_rank=1)
+
+    def record_ledger_row(self, row: Mapping[str, Any]) -> CalibratedArmPosterior | None:
+        """Record a raw routing ledger row using ``calibrate_outcome_reward``."""
+        from fractalpus.routing.bandit_cells.ledger_feedback_cell import (
+            calibrate_outcome_reward,
+        )
+
+        reward, verified, _reason = calibrate_outcome_reward(row)
+        if not verified or reward is None:
+            self.unverified_skipped += 1
+            return None
+        arm = str(row.get("gear") or row.get("model_tier") or row.get("tier") or "worker").strip().lower()
+        raw_cost = row.get("token_cost_usd", row.get("actual_usd", row.get("cost_usd", 0.0)))
+        try:
+            cost_usd = max(0.0, float(raw_cost)) if raw_cost is not None else 0.0
+        except (TypeError, ValueError):
+            cost_usd = 0.0
+        raw_lat = row.get("latency_s", row.get("duration_s"))
+        try:
+            latency_s = max(0.0, float(raw_lat)) if raw_lat is not None else 0.0
+        except (TypeError, ValueError):
+            latency_s = 0.0
+        pr_num = row.get("pr_number") if isinstance(row.get("pr_number"), int) and not isinstance(row.get("pr_number"), bool) else None
+        passed = reward >= 1.0
+        return self.record(
+            MergeOutcomeTelemetry(
+                arm=arm,
+                passed=passed,
+                latency_s=latency_s,
+                cost_usd=cost_usd,
+                merged=passed,
+                pr_number=pr_num,
+                outcome_verified=True,
+                pass_at_1=passed,
+            )
+        )
 
     def record_many(
         self, outcomes: Iterable[MergeOutcomeTelemetry]
@@ -325,6 +389,8 @@ class ThompsonRewardCalibrator:
             "cost_weight": self.cost_weight,
             "latency_scale_s": self.latency_scale_s,
             "cost_scale_usd": self.cost_scale_usd,
+            "verified_samples": self.verified_samples,
+            "unverified_skipped": self.unverified_skipped,
             "arms": {arm: acc.to_dict() for arm, acc in sorted(self._arms.items())},
         }
 
@@ -337,6 +403,8 @@ class ThompsonRewardCalibrator:
             cost_weight=_validate_non_negative_finite(payload.get("cost_weight", 0.15), "cost_weight"),
             latency_scale_s=_validate_positive_finite(payload.get("latency_scale_s", 60.0), "latency_scale_s"),
             cost_scale_usd=_validate_positive_finite(payload.get("cost_scale_usd", 1.0), "cost_scale_usd"),
+            verified_samples=max(0, int(payload.get("verified_samples", 0))),
+            unverified_skipped=max(0, int(payload.get("unverified_skipped", 0))),
         )
         raw_arms = payload.get("arms")
         if isinstance(raw_arms, Mapping):

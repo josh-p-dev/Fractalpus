@@ -127,6 +127,8 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "budget_rollup_s0",
         "backpressure_s0",
         "quorum_fence_s0",
+        "slot_cutover_s0",
+        "hygiene_scan_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",
@@ -159,9 +161,22 @@ pub fn smoke_quorum_fence_s0() -> bool needs {} {
     q_ok.ok && q_ok.quorum_ok && !q_split.quorum_ok && l_adv.accepted && !l_stale.accepted
 }
 
+pub fn smoke_slot_cutover_s0() -> bool needs {} {
+    let c_ok = slot_cutover_s0.eval_cutover("blue", 1u64, "green", 2u64, true)
+    let c_same = slot_cutover_s0.eval_cutover("blue", 1u64, "blue", 2u64, true)
+    let c_unver = slot_cutover_s0.eval_cutover("blue", 1u64, "green", 2u64, false)
+    let c_down = slot_cutover_s0.eval_cutover("blue", 3u64, "green", 2u64, true)
+    let r_sel = slot_cutover_s0.eval_rollback("green", 2u64, "blue", 1u64, slot_cutover_s0.RollbackFlags { previous_verified: true, health_ok: false })
+    c_ok.ok && c_ok.accepted && !c_same.accepted && !c_unver.accepted && !c_down.accepted && r_sel.rollback_needed && r_sel.selected_slot == "blue"
+}
+
+pub fn smoke_hygiene_scan_s0() -> bool needs {} {
+    hygiene_scan_s0.smoke_check()
+}
+
 priv fn health_json() -> str needs {} {
     let receipt = HealthReceipt {
-        ok: smoke_backpressure_s0() && smoke_quorum_fence_s0(),
+        ok: smoke_backpressure_s0() && smoke_quorum_fence_s0() && smoke_slot_cutover_s0() && smoke_hygiene_scan_s0(),
         binary: "fractalpus-native",
         version: "0.1.0",
         blood_toolchain: "0.0.23",
@@ -232,6 +247,7 @@ priv fn capabilities_json() -> str needs {} {
             "budget-ledger-s0",
             "seat-fabric-s0",
             "census-scan",
+            "hygiene-scan",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),
@@ -243,8 +259,10 @@ priv fn capabilities_json() -> str needs {} {
 priv fn self_test_json(ok: bool, passed: u64, total: u64, crates: Vec<str>) -> str needs {} {
     let bp_ok = smoke_backpressure_s0()
     let qf_ok = smoke_quorum_fence_s0()
+    let sc_ok = smoke_slot_cutover_s0()
+    let hs_ok = smoke_hygiene_scan_s0()
     let receipt = SelfTestReceipt {
-        ok: ok && bp_ok && qf_ok,
+        ok: ok && bp_ok && qf_ok && sc_ok && hs_ok,
         passed,
         total,
         crates: crates.clone(),

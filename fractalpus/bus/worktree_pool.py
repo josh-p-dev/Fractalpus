@@ -73,6 +73,7 @@ __all__ = [
     "register_worktree_pool_command",
     "resolve_card_hints_path",
     "resolve_shared_cargo_target_dir",
+    "resolve_temp_spill_dir",
     "resolve_worktree_pool_plan",
     "unlink_reparse_points",
 ]
@@ -359,6 +360,26 @@ def resolve_shared_cargo_target_dir(
         return canonical_root / ".ops" / "cargo_target"
 
     return resolved_root / ".ops" / "cargo_target"
+
+
+def resolve_temp_spill_dir(
+    repo_root: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    pool_plan: Mapping[str, Any] | None = None,
+) -> Path:
+    """Resolve a high-headroom temp spill directory for worktree/pytest scratch files."""
+    effective_env = os.environ if env is None else env
+    for key in ("FRACTALPUS_TEMP_DIR", "FRACTALPUS_CACHE_SPILL_DIR"):
+        explicit = str(effective_env.get(key) or "").strip()
+        if explicit:
+            return Path(explicit).expanduser().resolve()
+    if pool_plan is not None:
+        base = str(pool_plan.get("selected_writable_base") or "").strip()
+        if base:
+            return Path(base).expanduser().resolve() / "tmp"
+    resolved_root = Path(_checked_path(repo_root)).expanduser().resolve()
+    return resolved_root / ".ops" / "tmp"
 
 
 def build_shared_cargo_env(

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,187 @@ from fractalpus.smartscripts.s2_providers.claude_code import ClaudeCodeProvider
 
 COMMAND_NAME = "claude-pool"
 HELP = "Run disjoint headless Claude missions"
+_CLI_BINARY = "claude"
+_USAGE_LINE = (
+    "fractalpus claude-pool status | "
+    "fractalpus claude-pool run --manifest <path> --dry-run"
+)
+_INSTALL_LOGIN_HINT = "npm install -g @anthropic-ai/claude-code && claude login"
+_LOGIN_HINT = "claude login"
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = (
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    )
+
+
+def _probe_os_memory_bytes() -> tuple[int | None, int | None]:
+    """Return ``(available_bytes, total_bytes)`` using pure Python stdlib."""
+    if os.name == "nt":
+        try:
+            status = _MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            if kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                avail = int(status.ullAvailPhys)
+                total = int(status.ullTotalPhys)
+                if avail > 0 and total > 0:
+                    return (avail, total)
+        except (OSError, AttributeError, ValueError, TypeError):
+            return (None, None)
+        return (None, None)
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            avail_kb: int | None = None
+            total_kb: int | None = None
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                elif line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+            return (
+                avail_kb * 1024 if avail_kb is not None else None,
+                total_kb * 1024 if total_kb is not None else None,
+            )
+        except (OSError, ValueError, IndexError):
+            return (None, None)
+
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            total_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            avail_pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+            return (avail_pages * page_size, total_pages * page_size)
+        except (OSError, ValueError):
+            return (None, None)
+    return (None, None)
+
+
+def _normalize_headroom(existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Normalize OS CPU/RAM headroom while preserving any existing byte/concurrency fields."""
+    headroom = dict(existing) if isinstance(existing, dict) else {}
+    headroom["cpu_count"] = max(1, int(headroom.get("cpu_count") or os.cpu_count() or 1))
+    avail_bytes = headroom.get("ram_available_bytes")
+    total_bytes = headroom.get("ram_total_bytes")
+    if avail_bytes is None or total_bytes is None:
+        probed_avail, probed_total = _probe_os_memory_bytes()
+        if avail_bytes is None and probed_avail is not None:
+            avail_bytes = probed_avail
+            headroom["ram_available_bytes"] = int(avail_bytes)
+        if total_bytes is None and probed_total is not None:
+            total_bytes = probed_total
+            headroom["ram_total_bytes"] = int(total_bytes)
+    headroom["ram_available_mb"] = (
+        int(avail_bytes) // (1024 * 1024)
+        if isinstance(avail_bytes, (int, float))
+        else headroom.get("ram_available_mb")
+    )
+    headroom["ram_total_mb"] = (
+        int(total_bytes) // (1024 * 1024)
+        if isinstance(total_bytes, (int, float))
+        else headroom.get("ram_total_mb")
+    )
+    return headroom
+
+
+def _check_claude_auth_ready() -> bool:
+    """Strictly offline auth check via env var or local credential file existence."""
+    for env_key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"):
+        if os.environ.get(env_key, "").strip():
+            return True
+    candidates: list[Path] = []
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if config_dir:
+        cfg_root = Path(config_dir)
+        candidates.extend([cfg_root / ".credentials.json", cfg_root / "credentials.json"])
+    home = Path.home()
+    candidates.extend(
+        [
+            home / ".claude" / ".credentials.json",
+            home / ".claude" / "credentials.json",
+            home / ".claude.json",
+            home / ".config" / "claude" / "credentials.json",
+        ]
+    )
+    for path in candidates:
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _claude_remediation_hint(*, cli_available: bool, auth_ready: bool) -> str:
+    if not cli_available:
+        return _INSTALL_LOGIN_HINT
+    if not auth_ready:
+        return _LOGIN_HINT
+    return ""
+
+
+def _resolve_cli_state(raw_cli_path: str | None = None) -> tuple[bool, str | None, bool, str]:
+    cli_path = str(raw_cli_path) if raw_cli_path else shutil.which(_CLI_BINARY)
+    cli_available = bool(cli_path)
+    auth_ready = _check_claude_auth_ready()
+    hint = _claude_remediation_hint(cli_available=cli_available, auth_ready=auth_ready)
+    return cli_available, cli_path, auth_ready, hint
+
+
+def _format_headroom_line(headroom: dict[str, Any]) -> str:
+    cpu = headroom.get("cpu_count", 1)
+    avail = headroom.get("ram_available_mb")
+    total = headroom.get("ram_total_mb")
+    if avail is not None and total is not None:
+        return f"{cpu} CPUs | RAM {avail} / {total} MB"
+    return f"{cpu} CPUs | RAM unavailable"
+
+
+def _print_human_status(report: dict[str, Any]) -> None:
+    pool_state = "ready" if report.get("ready") else "not ready"
+    cli_binary = report.get("cli_binary", _CLI_BINARY)
+    cli_path = report.get("cli_path")
+    cli_state = f"available ({cli_path})" if report.get("cli_available") and cli_path else "not detected"
+    auth_state = "ready" if report.get("auth_ready") else "missing"
+    headroom = report.get("headroom") if isinstance(report.get("headroom"), dict) else {}
+    print(f"POOL: {report.get('pool', COMMAND_NAME)} | STATUS: {pool_state}")
+    print(f"CLI: {cli_binary} | {cli_state}")
+    print(f"AUTH: {auth_state}")
+    print(f"HEADROOM: {_format_headroom_line(headroom)}")
+    hint = str(report.get("remediation_hint") or "").strip()
+    if hint:
+        print(f"REMEDIATION: {hint}")
+
+
+def _print_human_explain(report: dict[str, Any]) -> None:
+    cli_binary = report.get("cli_binary", _CLI_BINARY)
+    cli_path = report.get("cli_path")
+    if report.get("cli_available") and cli_path:
+        cli_state = f"available ({cli_path})"
+    elif report.get("cli_available"):
+        cli_state = "available"
+    else:
+        cli_state = "not detected"
+    auth_state = "ready" if report.get("auth_ready") else "missing"
+    print(f"WHAT: {report.get('what', '')}")
+    print(f"HOW: {report.get('how', '')}")
+    print(f"WHY: {report.get('why', '')}")
+    print(f"CLI: {cli_binary} ({cli_state}) | AUTH: {auth_state}")
+    hint = str(report.get("remediation_hint") or "").strip()
+    if hint:
+        print(f"REMEDIATION: {hint}")
+    print(f"USAGE: {report.get('usage', _USAGE_LINE)}")
 
 
 def register_parser(subparsers: Any) -> argparse.ArgumentParser:
@@ -22,6 +206,9 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     actions = parser.add_subparsers(dest="action", required=True)
     status = actions.add_parser(
         "status", help="Report local Claude CLI availability and CPU/RAM headroom"
+    )
+    readiness = actions.add_parser(
+        "readiness", help="Alias for status: report Claude pool readiness and CPU/RAM headroom"
     )
     explain = actions.add_parser(
         "explain", help="Explain claude-pool invariants, fencing, and Auto-Scar compilation"
@@ -45,7 +232,7 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     audit.add_argument("--cwd", type=Path, required=True)
     audit.add_argument("--base", default="origin/main")
     audit.add_argument("--effort", default="medium")
-    for action in (status, explain, run, audit):
+    for action in (status, readiness, explain, run, audit):
         action.add_argument("--json", action="store_true")
         action.set_defaults(func=cmd_claude_pool)
     return parser
@@ -60,9 +247,19 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     )
     from fractalpus.claude_pool.dispatcher import parse_mission_spec
 
-    if args.action == "status":
+    if args.action in ("status", "readiness"):
         provider = ClaudeCodeProvider()
         report = claude_pool_status()
+        cli_available, cli_path, auth_ready, hint = _resolve_cli_state(report.get("claude_cli"))
+        headroom = _normalize_headroom(report.get("headroom"))
+        report["pool"] = COMMAND_NAME
+        report["cli_binary"] = _CLI_BINARY
+        report["cli_path"] = cli_path
+        report["cli_available"] = cli_available
+        report["auth_ready"] = auth_ready
+        report["ready"] = bool(cli_available and auth_ready)
+        report["headroom"] = headroom
+        report["remediation_hint"] = hint
         report["s2_provider"] = {
             "provider_id": provider.provider_id,
             "available": provider.is_available(cwd=Path.cwd()),
@@ -72,6 +269,17 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if args.action == "explain":
         provider = ClaudeCodeProvider()
         report = claude_pool_explain()
+        status_snapshot = claude_pool_status()
+        cli_available, cli_path, auth_ready, hint = _resolve_cli_state(
+            status_snapshot.get("claude_cli")
+        )
+        report["pool"] = COMMAND_NAME
+        report["cli_binary"] = _CLI_BINARY
+        report["cli_available"] = cli_available
+        report["cli_path"] = cli_path
+        report["auth_ready"] = auth_ready
+        report["remediation_hint"] = hint
+        report["usage"] = _USAGE_LINE
         report["s2_provider"] = {
             "provider_id": provider.provider_id,
             "available": provider.is_available(cwd=Path.cwd()),
@@ -121,17 +329,10 @@ def cmd_claude_pool(args: argparse.Namespace) -> int:
         report = _dispatch(args)
     except (OSError, ValueError, TypeError) as exc:
         report = {"ok": False, "error": str(exc)}
-    if args.action == "explain" and not args.json and report.get("ok"):
-        s2_info = report.get("s2_provider") or {}
-        cli_state = "available" if s2_info.get("available") else "not detected"
-        print(f"WHAT: {report.get('what', '')}")
-        print(f"HOW: {report.get('how', '')}")
-        print(f"WHY: {report.get('why', '')}")
-        print(f"CLAUDE CLI: {cli_state} ({s2_info.get('provider_id', 'claude_code')})")
-        print(
-            "USAGE: fractalpus claude-pool status | "
-            "fractalpus claude-pool run --manifest <path> --dry-run"
-        )
+    if args.action in ("status", "readiness") and not args.json and report.get("ok"):
+        _print_human_status(report)
+    elif args.action == "explain" and not args.json and report.get("ok"):
+        _print_human_explain(report)
     elif args.json or "missions" not in report:
         print(json.dumps(report, indent=None if args.json else 2))
     else:

@@ -1,0 +1,129 @@
+namespace hygiene_scan_s0
+
+test "smoke_check passes cleanly" {
+    assert smoke_check()
+}
+
+test "has_utf8_bom detects BOM and ignores clean or tiny inputs" {
+    let empty: Vec<u8> = []
+    assert !has_utf8_bom(empty.view_of())
+
+    let tiny: Vec<u8> = [0xEFu8, 0xBBu8]
+    assert !has_utf8_bom(tiny.view_of())
+
+    let bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 65u8]
+    assert has_utf8_bom(bom.view_of())
+
+    let plain = std.bytes.of_str("hello world\n")
+    assert !has_utf8_bom(plain.view_of())
+}
+
+priv fn join2(a: str, b: str) -> str {
+    "${a}${b}"
+}
+
+priv fn join3(a: str, b: str, c: str) -> str {
+    "${a}${b}${c}"
+}
+
+priv fn join4(a: str, b: str, c: str, d: str) -> str {
+    "${a}${b}${c}${d}"
+}
+
+test "scan_bytes catches synthetic concatenated host paths and ignores placeholders" {
+    let bs = "\\"
+    let fs = "/"
+    let u = "Users"
+    let h = "home"
+    let win_leak = "path = C:${bs}${u}${bs}alice${bs}repo\n"
+    let w_findings = scan_bytes("win.txt", std.bytes.of_str(win_leak).view_of())
+    assert w_findings.len() == 1u64
+    assert w_findings[0u64].kind == "windows_user_path"
+    assert w_findings[0u64].line == 1u64
+
+    let mac_leak = "path = ${fs}${u}${fs}bob${fs}dev\n"
+    let m_findings = scan_bytes("mac.txt", std.bytes.of_str(mac_leak).view_of())
+    assert m_findings.len() == 1u64
+    assert m_findings[0u64].kind == "macos_user_path"
+
+    let linux_leak = "path = ${fs}${h}${fs}carol${fs}src\n"
+    let l_findings = scan_bytes("lin.txt", std.bytes.of_str(linux_leak).view_of())
+    assert l_findings.len() == 1u64
+    assert l_findings[0u64].kind == "linux_home_path"
+
+    let placeholder_win = "C:${bs}${u}${bs}<USER>${bs}app\n"
+    assert scan_bytes("doc.md", std.bytes.of_str(placeholder_win).view_of()).is_empty()
+
+    let placeholder_mac = "${fs}${u}${fs}username${fs}app\n"
+    assert scan_bytes("doc2.md", std.bytes.of_str(placeholder_mac).view_of()).is_empty()
+}
+
+test "scan_bytes catches synthetic secret prefixes" {
+    let oai = join4("sk", "-", "proj-", "0123456789abcdefghij0123")
+    assert scan_bytes("a.env", std.bytes.of_str(oai).view_of())[0u64].kind == "openai_api_key"
+
+    let gh = join3("ghp", "_", "0123456789abcdefghij0123")
+    assert scan_bytes("b.env", std.bytes.of_str(gh).view_of())[0u64].kind == "github_pat"
+
+    let aws = join3("AK", "IA", "0123456789ABCDEF")
+    assert scan_bytes("c.env", std.bytes.of_str(aws).view_of())[0u64].kind == "aws_access_key"
+
+    let pem_b = join2("-----", "BEGIN ")
+    let pem_t = join4("RSA ", "PRIVATE ", "KEY", "-----")
+    let pem = join2(pem_b, pem_t)
+    assert scan_bytes("d.pem", std.bytes.of_str(pem).view_of())[0u64].kind == "private_key_header"
+
+    let slack = join4("xox", "b", "-", "0123456789-abcdef")
+    assert scan_bytes("e.env", std.bytes.of_str(slack).view_of())[0u64].kind == "slack_token"
+
+    let hf = join3("hf", "_", "0123456789abcdefghij0123")
+    assert scan_bytes("f.env", std.bytes.of_str(hf).view_of())[0u64].kind == "huggingface_token"
+
+    let gl = join3("glpat", "-", "0123456789abcdefghij0123")
+    assert scan_bytes("g.env", std.bytes.of_str(gl).view_of())[0u64].kind == "gitlab_pat"
+
+    let goog = join3("AIza", "Sy", "0123456789abcdefghij0123456789ab")
+    assert scan_bytes("h.env", std.bytes.of_str(goog).view_of())[0u64].kind == "google_api_key"
+}
+
+test "scan_paths and run_cli_args emit bridge JSON contract" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hygiene-scan-s0-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+
+        let clean_path = std.path.join(root, "clean.txt")
+        std.sys.Fs.write_atomic(clean_path, std.bytes.of_str("all clean\n").view_of())?
+
+        let dirty_path = std.path.join(root, "dirty.txt")
+        let dirty_buf = std.bytes.Bytes.new()
+        dirty_buf.push_byte(0xEFu8)
+        dirty_buf.push_byte(0xBBu8)
+        dirty_buf.push_byte(0xBFu8)
+        dirty_buf.push_str("ok\n")
+        dirty_buf.push_str(join4("/", "Users", "/", "alice/file\n"))
+        std.sys.Fs.write_atomic(dirty_path, dirty_buf.view_of())?
+
+        let clean_res = scan_paths([clean_path.clone()])
+        assert clean_res.ok
+        assert clean_res.scanned_count == 1u64
+        assert clean_res.findings.is_empty()
+
+        let dirty_res = scan_paths([clean_path.clone(), dirty_path.clone()])
+        assert !dirty_res.ok
+        assert dirty_res.scanned_count == 2u64
+        assert dirty_res.findings.len() == 2u64
+
+        provide { std.sys.Stdio.Capture } {
+            let code_ok = run_cli_args(["--json", "--paths", clean_path.clone()])
+            assert code_ok == 0u8
+            let code_bad = run_cli_args(["--json", "--paths", dirty_path.clone()])
+            assert code_bad == 1u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"ok\":true")
+            assert out.contains("\"ok\":false")
+            assert out.contains("\"scanned_count\":1")
+            assert out.contains("\"findings\"")
+        }
+    }
+}

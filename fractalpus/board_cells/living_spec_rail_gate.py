@@ -236,9 +236,41 @@ def evaluate_living_spec_rail_gate(
     )
 
 
+def format_pre_mint_gate_errors(
+    ctx: str,
+    receipt: PreMintGateReceipt,
+    *,
+    require_full_spec: bool = False,
+) -> list[str]:
+    """Format actionable validation errors from a :class:`PreMintGateReceipt`."""
+    errors: list[str] = []
+    if require_full_spec and receipt.missing_sections:
+        errors.append(
+            f"{ctx}: missing required Living-Issue section(s): "
+            + ", ".join(receipt.missing_sections)
+        )
+    if receipt.rail_violations:
+        errors.append(
+            f"{ctx}: immutable-rail violation(s): "
+            + ", ".join(receipt.rail_violations)
+        )
+    if receipt.banned_filenames:
+        errors.append(
+            f"{ctx}: banned filename(s): "
+            + ", ".join(receipt.banned_filenames)
+        )
+    if require_full_spec and not receipt.has_behavioral_delta:
+        errors.append(
+            f"{ctx}: missing observable Before -> After behavioral delta in "
+            "'## Behavioral Acceptance Criteria & Adversarial Falsification Tests'"
+        )
+    return errors
+
+
 __all__ = [
     "DEFAULT_BANNED_FILENAMES",
     "REQUIRED_LIVING_SECTIONS",
     "PreMintGateReceipt",
     "evaluate_living_spec_rail_gate",
+    "format_pre_mint_gate_errors",
 ]

@@ -170,7 +170,65 @@ def _print_output(payload: dict[str, Any], *, as_json: bool) -> None:
         route = payload.get("route", "UNKNOWN")
         status = payload.get("status", "error")
         latency = payload.get("latency_ms", 0.0)
-        print(f"[{route}] {status} ({latency} ms)")
+        target = payload.get("selected_target")
+        source = payload.get("route_source")
+        pqc = payload.get("pqc_verified")
+        dry_tag = " [dry-run]" if payload.get("dry_run") else ""
+        if status == "verification_failed":
+            print(f"[{route}] verification_failed{dry_tag}: {payload.get('error', 'envelope verification failed')} ({latency} ms)")
+            print("  Suggestion: Inspect or re-sign the pack envelope with a valid FIPS 205 key.")
+        elif status == "unmatched":
+            print(f"[{route}] unmatched{dry_tag}: no SmartScript or Depot pack matched ({latency} ms)")
+            for sug in payload.get("suggestions") or ():
+                print(f"  - {sug.get('id')} ({sug.get('source')}, score={sug.get('score')})")
+        elif target:
+            pqc_label = "pqc_verified=true" if pqc else "pqc_verified=false"
+            print(f"[{route}] {status}{dry_tag} -> {target} ({source}, {pqc_label}, {latency} ms)")
+        else:
+            print(f"[{route}] {status} ({latency} ms)")
+
+
+def _build_do_envelope(
+    *,
+    goal: str,
+    ok: bool,
+    route_source: str,
+    selected_target: str | None,
+    pqc_verified: bool,
+    dry_run: bool,
+    status: str,
+    receipt: dict[str, Any],
+    suggestions: list[dict[str, Any]] | None = None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = dict(receipt)
+    out.update(
+        {
+            "ok": bool(ok),
+            "goal": goal,
+            "route_source": route_source,
+            "selected_target": selected_target,
+            "pqc_verified": bool(pqc_verified),
+            "dry_run": bool(dry_run),
+            "status": status,
+            "receipt": dict(receipt),
+        }
+    )
+    if suggestions is not None:
+        out["suggestions"] = suggestions
+    if error is not None:
+        out["error"] = error
+    return out
+
+
+def _status_exit_code(status: str) -> int:
+    if status in {"ok", "s0_fast_path"}:
+        return 0
+    if status in {"verification_failed", "unmatched"}:
+        return 1
+    if status == "INTELLIGENCE_UNAVAILABLE":
+        return 2
+    return 3
 
 
 def register_parser(subparsers: Any) -> Any:
@@ -204,28 +262,158 @@ def cmd_do(args: Any) -> int:
         return _handle_stage(args)
 
     if not intent:
-        _print_output({"status": "error", "route": "INVALID_ARGS", "error": "Missing intent argument", "latency_ms": 0.0}, as_json=args.json)
+        _print_output({"ok": False, "status": "error", "route": "INVALID_ARGS", "error": "Missing intent argument", "latency_ms": 0.0}, as_json=args.json)
         return 3
 
-    from fractalpus.do_router import dispatch_do
+    from fractalpus.do_router import (
+        _resolve_receipt_secret,
+        _sign_receipt,
+        discover_routing_catalog,
+        dispatch_do,
+        match_goal_to_catalog,
+        verify_depot_envelope,
+    )
 
     ops_dir = Path(args.ops_dir) if args.ops_dir else None
+    dry_run = bool(args.dry_run)
+    intent_str = str(intent)
+
+    # 1. Explicit depot:// URI goes straight through dispatch_do (with fail-closed PQC check).
+    if intent_str.strip().startswith("depot://"):
+        receipt = dispatch_do(
+            intent_str,
+            target_paths=args.path or None,
+            dry_run=dry_run,
+            allow_auto_compose=not bool(args.no_auto_compose),
+            escape_valve_reason=args.escape_reason,
+            ops_dir=ops_dir,
+        )
+        status = str(receipt.get("status", "error"))
+        envelope = _build_do_envelope(
+            goal=intent_str,
+            ok=status in {"ok", "s0_fast_path"},
+            route_source=str(receipt.get("route_source") or "smartscript_depot"),
+            selected_target=receipt.get("selected_target") or intent_str.strip(),
+            pqc_verified=bool(receipt.get("pqc_verified", False)),
+            dry_run=dry_run,
+            status=status,
+            receipt=receipt,
+            error=receipt.get("error"),
+        )
+        _print_output(envelope, as_json=args.json)
+        return _status_exit_code(status)
+
+    # 2. Fast check for S0 read-only commands (zero catalog scan overhead).
+    from fractalpus.do_cells.s0_precision_leaf import is_precision_read_only
+
+    if not is_precision_read_only(intent_str, args.path or None):
+        started = time.perf_counter()
+        catalog = discover_routing_catalog()
+        matched, score, suggestions = match_goal_to_catalog(intent_str, catalog)
+        if matched is not None:
+            target_id = str(matched.get("id") or "")
+            source = str(matched.get("source") or "local_smartscript")
+            raw_env = matched.get("envelope")
+            pqc_verified = False
+            if source == "smartscript_depot" or raw_env is not None:
+                manifest = matched.get("manifest") if isinstance(matched.get("manifest"), dict) else {}
+                payload_body = {k: v for k, v in manifest.items() if k not in {"pqc_envelope", "envelope"}}
+                if raw_env is not None:
+                    ver = verify_depot_envelope(
+                        payload_body,
+                        raw_env,
+                        public_key=matched.get("public_key_b64"),
+                    )
+                    if not ver["pqc_verified"]:
+                        fail_receipt = _sign_receipt(
+                            {
+                                "schema_version": "do.receipt.v1",
+                                "intent": intent_str,
+                                "status": "verification_failed",
+                                "route": "VERIFICATION_FAILED",
+                                "route_source": source,
+                                "selected_target": target_id,
+                                "pqc_verified": False,
+                                "dry_run": dry_run,
+                                "match_score": score,
+                                "error": ver["error"],
+                                "latency_ms": round((time.perf_counter() - started) * 1000.0, 3),
+                                "issued_utc": _utc_now(),
+                            },
+                            _resolve_receipt_secret(),
+                        )
+                        envelope = _build_do_envelope(
+                            goal=intent_str,
+                            ok=False,
+                            route_source=source,
+                            selected_target=target_id,
+                            pqc_verified=False,
+                            dry_run=dry_run,
+                            status="verification_failed",
+                            receipt=fail_receipt,
+                            suggestions=suggestions,
+                            error=ver["error"],
+                        )
+                        _print_output(envelope, as_json=args.json)
+                        return 1
+                    pqc_verified = True
+
+            ok_receipt = _sign_receipt(
+                {
+                    "schema_version": "do.receipt.v1",
+                    "intent": intent_str,
+                    "status": "ok",
+                    "route": "CATALOG_MATCH",
+                    "route_source": source,
+                    "selected_target": target_id,
+                    "selected_name": str(matched.get("name") or target_id),
+                    "pqc_verified": pqc_verified,
+                    "dry_run": dry_run,
+                    "match_score": score,
+                    "latency_ms": round((time.perf_counter() - started) * 1000.0, 3),
+                    "issued_utc": _utc_now(),
+                },
+                _resolve_receipt_secret(),
+            )
+            envelope = _build_do_envelope(
+                goal=intent_str,
+                ok=True,
+                route_source=source,
+                selected_target=target_id,
+                pqc_verified=pqc_verified,
+                dry_run=dry_run,
+                status="ok",
+                receipt=ok_receipt,
+                suggestions=suggestions,
+            )
+            _print_output(envelope, as_json=args.json)
+            return 0
+
+    # 3. Fallback through dispatch_do (S0 fast path / S1 router / INTELLIGENCE_UNAVAILABLE).
     receipt = dispatch_do(
-        intent,
+        intent_str,
         target_paths=args.path or None,
-        dry_run=bool(args.dry_run),
+        dry_run=dry_run,
         allow_auto_compose=not bool(args.no_auto_compose),
         escape_valve_reason=args.escape_reason,
         ops_dir=ops_dir,
     )
-    _print_output(receipt, as_json=args.json)
-
     status = str(receipt.get("status", "error"))
-    if status in {"ok", "s0_fast_path"}:
-        return 0
-    if status == "INTELLIGENCE_UNAVAILABLE":
-        return 2
-    return 3
+    route_str = str(receipt.get("route") or "")
+    route_source = "s0_fast_path" if route_str == "S0_FAST_PATH" else str(receipt.get("route_source") or "s1_router")
+    envelope = _build_do_envelope(
+        goal=intent_str,
+        ok=status in {"ok", "s0_fast_path"},
+        route_source=route_source,
+        selected_target=receipt.get("selected_target"),
+        pqc_verified=bool(receipt.get("pqc_verified", False)),
+        dry_run=dry_run,
+        status=status,
+        receipt=receipt,
+        error=receipt.get("error"),
+    )
+    _print_output(envelope, as_json=args.json)
+    return _status_exit_code(status)
 
 
 COMMAND_SPEC = CommandSpec(

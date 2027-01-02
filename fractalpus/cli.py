@@ -40,15 +40,30 @@ def main(argv: list[str] | None = None) -> int:
         try_native_s0_fast_dispatch,
     )
 
-    fast_rc = try_fast_version_or_help(effective_argv)
-    if fast_rc is not None:
-        return int(fast_rc)
+    try:
+        fast_rc = try_fast_version_or_help(effective_argv)
+        if fast_rc is not None:
+            return int(fast_rc)
 
-    native_rc = try_native_s0_fast_dispatch(effective_argv)
-    if native_rc is not None:
-        return int(native_rc)
+        native_rc = try_native_s0_fast_dispatch(effective_argv)
+        if native_rc is not None:
+            return int(native_rc)
 
-    return int(dispatch_lazy_cli(effective_argv, get_cli_mod=lambda: _get_cli_mod()))
+        return int(dispatch_lazy_cli(effective_argv, get_cli_mod=lambda: _get_cli_mod()))
+    except Exception as exc:
+        from .commands.cli_error_hints import (
+            format_error_hint,
+            is_verbose_error_mode,
+            match_error_hint,
+            resolve_nonzero_exit_code,
+        )
+
+        hint = match_error_hint(exc)
+        if hint is None:
+            raise
+        verbose = is_verbose_error_mode(effective_argv)
+        sys.stderr.write(format_error_hint(hint, exc, verbose=verbose))
+        return resolve_nonzero_exit_code(exc)
 
 
 def __getattr__(name: str) -> Any:

@@ -711,6 +711,9 @@ def run_deferred_retire_sweeps(
         try:
             prior_costs = loader(target_ops)
             summary["prior_costs_count"] = len(prior_costs) if isinstance(prior_costs, Mapping) else 0
+        except ImportError as exc:
+            summary["ok"] = False
+            summary["errors"].append(f"prior_costs:ImportError: {exc}")
         except Exception as exc:  # noqa: BLE001 — fail-open background sweep
             summary["ok"] = False
             summary["errors"].append(f"prior_costs:{type(exc).__name__}: {exc}")
@@ -720,7 +723,7 @@ def run_deferred_retire_sweeps(
         ob = (resolve_org_bus_fn or resolve_org_bus)()
         budget_ledger = None
         try:
-            budget_ledger = ob.get_budget_ledger(target_ops)
+            budget_ledger = _open_budget_ledger_fast(ob, target_ops)
             if budget_ledger is not None:
                 budget_ledger.reap_expired()
                 summary["reaped_expired"] = True
@@ -796,6 +799,58 @@ def schedule_deferred_retire_sweeps(
     return thread
 
 
+def _schedule_closed_loop_retire_outcomes(
+    *,
+    target_ops: pathlib.Path,
+    repo_root: pathlib.Path | None,
+    retired_cids: Sequence[str],
+    slot: str = "",
+    wave_id: str = "",
+    shifts_dir: pathlib.Path | str | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> threading.Thread:
+    """Schedule closed-loop retire outcome recording on a tracked daemon thread."""
+    global _DEFERRED_SWEEP_SCHEDULED
+    cids_snapshot = [str(c).strip() for c in retired_cids if str(c).strip()]
+    ctx_snapshot = dict(context) if isinstance(context, Mapping) else None
+
+    def _runner() -> None:
+        global _DEFERRED_SWEEP_COMPLETED
+        try:
+            _record_closed_loop_retire_outcomes(
+                target_ops=target_ops,
+                repo_root=repo_root,
+                retired_cids=cids_snapshot,
+                slot=slot,
+                wave_id=wave_id,
+                shifts_dir=shifts_dir,
+                context=ctx_snapshot,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-open background thread
+            _log_degraded_hook(
+                "deferred_closed_loop_retire_outcomes",
+                exc,
+                ops_dir=target_ops,
+            )
+        finally:
+            cur = threading.current_thread()
+            with _DEFERRED_SWEEP_LOCK:
+                _DEFERRED_SWEEP_COMPLETED += 1
+                if cur in _DEFERRED_SWEEP_THREADS:
+                    _DEFERRED_SWEEP_THREADS.remove(cur)
+
+    thread = threading.Thread(
+        target=_runner,
+        name="bus-retire-closed-loop-outcomes",
+        daemon=True,
+    )
+    with _DEFERRED_SWEEP_LOCK:
+        _DEFERRED_SWEEP_SCHEDULED += 1
+        _DEFERRED_SWEEP_THREADS.append(thread)
+    thread.start()
+    return thread
+
+
 def drain_deferred_retire_sweeps(timeout: float = 10.0) -> int:
     """Join currently tracked deferred retire sweep threads up to ``timeout`` seconds."""
     with _DEFERRED_SWEEP_LOCK:
@@ -808,6 +863,30 @@ def drain_deferred_retire_sweeps(timeout: float = 10.0) -> int:
         if not thread.is_alive():
             joined += 1
     return joined
+
+
+def _has_direct_attr(obj: Any, name: str) -> bool:
+    """Return True if *name* is defined directly on *obj* or its MRO (bypassing lazy __getattr__)."""
+    if name in getattr(obj, "__dict__", {}):
+        return True
+    return any(name in getattr(cls, "__dict__", {}) for cls in type(obj).__mro__)
+
+
+def _open_budget_ledger_fast(
+    ob: Any,
+    target_ops: pathlib.Path,
+    *,
+    force_open: bool = False,
+) -> Any | None:
+    """Open BudgetLedger directly without triggering heavy ``budget_circuit_cell`` imports."""
+    if _has_direct_attr(ob, "get_budget_ledger"):
+        return ob.get_budget_ledger(target_ops)
+    db_path = target_ops / "budget.sqlite"
+    if not force_open and not db_path.is_file():
+        return None
+    from fractalpus.budget.ledger import BudgetLedger
+
+    return BudgetLedger(db_path)
 
 
 def _run_post_retire_hooks_deferred_sweeps(
@@ -872,9 +951,11 @@ def _run_post_retire_hooks_deferred_sweeps(
     )
 
     budget_ledger = None
+    preloaded_card_hint = ctx.get("retired_card") if isinstance(ctx.get("retired_card"), dict) else {}
+    has_res_hint = bool(explicit_res_id or str(preloaded_card_hint.get("budget_reservation_id") or "").strip())
     if target_ops.exists():
         try:
-            budget_ledger = ob.get_budget_ledger(target_ops)
+            budget_ledger = _open_budget_ledger_fast(ob, target_ops, force_open=has_res_hint)
         except Exception as exc:  # noqa: BLE001
             budget_ledger = None
             _log_degraded_hook("budget_ledger_init", exc, ops_dir=target_ops)
@@ -1049,17 +1130,30 @@ def _run_post_retire_hooks(
             )
             if pre_card:
                 outcome_ctx["retired_card"] = pre_card
-        outcomes = _record_closed_loop_retire_outcomes(
-            target_ops=target_ops,
-            repo_root=pathlib.Path(repo_root),
-            retired_cids=list(retired_cids or ()),
-            slot=slot,
-            wave_id=wave_id or "",
-            shifts_dir=eff_shifts_dir,
-            context=outcome_ctx,
-        )
-        if isinstance(result, dict):
-            result["closed_loop_outcomes"] = outcomes
+        if _should_run_sync_retire_sweeps(context):
+            outcomes = _record_closed_loop_retire_outcomes(
+                target_ops=target_ops,
+                repo_root=pathlib.Path(repo_root),
+                retired_cids=list(retired_cids or ()),
+                slot=slot,
+                wave_id=wave_id or "",
+                shifts_dir=eff_shifts_dir,
+                context=outcome_ctx,
+            )
+            if isinstance(result, dict):
+                result["closed_loop_outcomes"] = outcomes
+        else:
+            _schedule_closed_loop_retire_outcomes(
+                target_ops=target_ops,
+                repo_root=pathlib.Path(repo_root),
+                retired_cids=list(retired_cids or ()),
+                slot=slot,
+                wave_id=wave_id or "",
+                shifts_dir=eff_shifts_dir,
+                context=outcome_ctx,
+            )
+            if isinstance(result, dict):
+                result["closed_loop_outcomes"] = {"deferred": True, "scheduled": True}
     return result
 
 
@@ -1153,26 +1247,96 @@ def _record_bus_state_event_safe(
         return None
 
 
+class _NoRecursiveFastPathBusProxy:
+    """Proxy wrapping org_bus so ``retire_conversation_tree(..., recursive=False)`` fast-paths."""
+
+    def __init__(self, ob: Any) -> None:
+        self._ob = ob
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ob, name)
+
+    def retire_conversation_tree(
+        self,
+        cid: str,
+        *,
+        archive: bool = True,
+        recursive: bool = True,
+        prefix: str = "[SHIFT-ENDED]",
+        shifts_dir: str | pathlib.Path | None = None,
+        repo_root: str | pathlib.Path | None = None,
+        manifest_path: str = "",
+        cascade_active: bool = False,
+        exclude_cids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        if not recursive:
+            return _fast_retire_conversation_impl(
+                cid,
+                archive=archive,
+                prefix=prefix,
+                shifts_dir=shifts_dir or None,
+                repo_root=repo_root or None,
+                call_cs_fn=getattr(self._ob, "call_cs", None),
+                resolve_org_bus_fn=lambda: self._ob,
+            )
+        try:
+            return self._ob.retire_conversation_tree(
+                cid,
+                archive=archive,
+                recursive=recursive,
+                prefix=prefix,
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+                cascade_active=cascade_active,
+                exclude_cids=exclude_cids,
+            )
+        except TypeError:
+            return self._ob.retire_conversation_tree(
+                cid,
+                archive=archive,
+                recursive=recursive,
+                prefix=prefix,
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+            )
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     """Forward to CLI retire modes with dynamic ``resolve_org_bus`` lookup."""
+    t_total_start = time.perf_counter()
+    phase_timings_ms: dict[str, float] = {}
+    t0 = time.perf_counter()
     policy = apply_daemon_preservation_policy(args)
     raw_root = getattr(args, "repo_root", None) or getattr(args, "repo", None)
     raw_ops = getattr(args, "ops_dir", None)
     handoff_text = str(getattr(args, "handoff", None) or getattr(args, "message", None) or "")
-    _run_retire_smartscript_and_s2_hooks(
-        repo_root=pathlib.Path(raw_root) if raw_root else None,
-        ops_dir=pathlib.Path(raw_ops) if raw_ops else None,
-        handoff_text=handoff_text,
-        dry_run=bool(getattr(args, "dry_run", False)),
-        emit_receipt=False,
-    )
-    target_level = _resolve_retire_target_level(args)
-    if target_level == "l0":
-        # L0 -> L0 shift rotations MUST stay strictly non-recursive so active L1/L2/L3 trees survive.
+    if len(handoff_text) > 1200:
+        _run_retire_smartscript_and_s2_hooks(
+            repo_root=pathlib.Path(raw_root) if raw_root else None,
+            ops_dir=pathlib.Path(raw_ops) if raw_ops else None,
+            handoff_text=handoff_text,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            emit_receipt=False,
+        )
+    phase_timings_ms["policy_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
+    explicit_no_recursive = getattr(args, "recursive", None) is False
+    if explicit_no_recursive:
+        # Explicit --no-recursive MUST stay strictly non-recursive without scanning shift cards.
         args.recursive = False
-    elif target_level in {"l1", "l2"} and bool(getattr(args, "archive", True)):
-        # Retiring a completed L2 (or L1 Epic) sweeps IDLE/completed descendants cleanly.
-        args.recursive = True
+    else:
+        target_level = _resolve_retire_target_level(args)
+        if target_level == "l0":
+            # L0 -> L0 shift rotations MUST stay strictly non-recursive so active L1/L2/L3 trees survive.
+            args.recursive = False
+        elif target_level in {"l1", "l2"} and bool(getattr(args, "archive", True)):
+            # Retiring a completed L2 (or L1 Epic) sweeps IDLE/completed descendants cleanly.
+            args.recursive = True
+    phase_timings_ms["resolve_level_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
     sync_sweeps_flag = bool(getattr(args, "sync_sweeps", False)) or bool(
         policy.get("kill_owned_pids", False)
     )
@@ -1184,12 +1348,22 @@ def cmd_retire(args: argparse.Namespace) -> int:
             kwargs["context"] = merged_ctx
         return _run_post_retire_hooks(**kwargs)
 
+    def _resolve_bus_for_retire() -> Any:
+        ob = resolve_org_bus()
+        if getattr(args, "recursive", None) is False:
+            return _NoRecursiveFastPathBusProxy(ob)
+        return ob
+
     try:
+        t0 = time.perf_counter()
         rc = run_cmd_retire(
             args,
-            resolve_org_bus_fn=resolve_org_bus,
+            resolve_org_bus_fn=_resolve_bus_for_retire,
             run_post_retire_hooks_fn=_bound_post_retire_hooks,
         )
+        phase_timings_ms["run_cmd_retire_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        t0 = time.perf_counter()
         event_id = _record_bus_state_event_safe(
             "retire",
             conversation_id=str(getattr(args, "conversation_id", "") or "").strip(),
@@ -1201,8 +1375,13 @@ def cmd_retire(args: argparse.Namespace) -> int:
             },
             ops_dir=raw_ops,
         )
+        phase_timings_ms["state_store_event_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        phase_timings_ms["total_ms"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
         if getattr(args, "json", False):
-            meta: dict[str, Any] = {"daemon_preservation": policy}
+            meta: dict[str, Any] = {
+                "daemon_preservation": policy,
+                "phase_timings_ms": phase_timings_ms,
+            }
             if event_id is not None:
                 meta["state_store_event_id"] = event_id
             print(
@@ -1212,6 +1391,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
             )
         return rc
     except Exception as exc:
+        phase_timings_ms["total_ms"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
         if getattr(args, "json", False):
             print(
                 json.dumps(
@@ -1219,6 +1399,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                         "ok": False,
                         "action": "retire",
                         "daemon_preservation": policy,
+                        "phase_timings_ms": phase_timings_ms,
                         "error": f"{type(exc).__name__}: {exc}",
                     }
                 ),

@@ -7,7 +7,11 @@ All reclamation strictly uses validated ``git worktree remove`` and
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
+import tempfile
+import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -31,6 +35,7 @@ __all__ = [
     "WorktreeGCPlan",
     "execute_disk_floor_gc",
     "plan_disk_floor_gc",
+    "reclaim_stale_temp_dirs",
     "run_worktree_pressure_rebalance_crucible",
     "sample_disk_headroom",
     "verify_zero_orphan_worktrees",
@@ -38,6 +43,134 @@ __all__ = [
 ]
 
 _DEFAULT_PROTECTED_BRANCHES = frozenset({"main", "master"})
+_DEFAULT_STALE_TEMP_PREFIXES: tuple[str, ...] = ("fractalpus-", "pytest-")
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _is_symlink_or_reparse(path: Path) -> bool:
+    try:
+        if os.path.islink(path):
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _dir_size_bytes(root: Path) -> int:
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if not _is_symlink_or_reparse(base / d)]
+        for name in filenames:
+            child = base / name
+            if _is_symlink_or_reparse(child):
+                continue
+            try:
+                total += int(os.lstat(child).st_size)
+            except OSError:
+                continue
+    return total
+
+
+def reclaim_stale_temp_dirs(
+    temp_dir: str | Path | None = None,
+    *,
+    min_age_hours: float = 2.0,
+    prefixes: Sequence[str] = _DEFAULT_STALE_TEMP_PREFIXES,
+    dry_run: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Safely reclaim stale matching temp directories (e.g. ``fractalpus-*``, ``pytest-*``).
+
+    Never deletes active/fresh directories, non-matching user directories, or
+    symlinks/reparse points. Permission errors and race conditions are skipped cleanly.
+    """
+    base_dir = (
+        Path(temp_dir).expanduser()
+        if temp_dir is not None and str(temp_dir).strip()
+        else Path(tempfile.gettempdir())
+    )
+    cutoff_age_s = max(0.0, float(min_age_hours)) * 3600.0
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    norm_prefixes = tuple(p.lower() for p in prefixes if str(p).strip())
+
+    reclaimed_bytes = 0
+    reclaimed_paths: list[str] = []
+    skipped: list[dict[str, str]] = []
+
+    if not base_dir.exists() or not base_dir.is_dir():
+        return {
+            "temp_dir": str(base_dir),
+            "min_age_hours": float(min_age_hours),
+            "dry_run": bool(dry_run),
+            "reclaimed_bytes": 0,
+            "reclaimed_count": 0,
+            "reclaimed_paths": [],
+            "skipped_count": 0,
+            "skipped": [],
+        }
+
+    try:
+        entries = list(os.scandir(base_dir))
+    except OSError as exc:
+        return {
+            "temp_dir": str(base_dir),
+            "min_age_hours": float(min_age_hours),
+            "dry_run": bool(dry_run),
+            "reclaimed_bytes": 0,
+            "reclaimed_count": 0,
+            "reclaimed_paths": [],
+            "skipped_count": 1,
+            "skipped": [{"path": str(base_dir), "reason": f"scan_error:{exc}"}],
+        }
+
+    for entry in entries:
+        child = Path(entry.path)
+        name_lower = entry.name.lower()
+        if not norm_prefixes or not any(name_lower.startswith(pfx) for pfx in norm_prefixes):
+            continue
+        if _is_symlink_or_reparse(child):
+            skipped.append({"path": str(child), "reason": "symlink_or_reparse"})
+            continue
+        try:
+            st = os.lstat(child)
+        except OSError as exc:
+            skipped.append({"path": str(child), "reason": f"stat_error:{exc}"})
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        age_s = ref_now - float(st.st_mtime)
+        if age_s < cutoff_age_s:
+            skipped.append({"path": str(child), "reason": "fresh"})
+            continue
+
+        est_bytes = _dir_size_bytes(child)
+        if dry_run:
+            reclaimed_bytes += est_bytes
+            reclaimed_paths.append(str(child))
+            continue
+
+        try:
+            shutil.rmtree(child)
+        except OSError as exc:
+            skipped.append({"path": str(child), "reason": f"rmtree_error:{exc}"})
+            continue
+
+        reclaimed_bytes += est_bytes
+        reclaimed_paths.append(str(child))
+
+    return {
+        "temp_dir": str(base_dir),
+        "min_age_hours": float(min_age_hours),
+        "dry_run": bool(dry_run),
+        "reclaimed_bytes": int(reclaimed_bytes),
+        "reclaimed_count": len(reclaimed_paths),
+        "reclaimed_paths": reclaimed_paths,
+        "skipped_count": len(skipped),
+        "skipped": skipped,
+    }
 
 
 @dataclass(frozen=True)

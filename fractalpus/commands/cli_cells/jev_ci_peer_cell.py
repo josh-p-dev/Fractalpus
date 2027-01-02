@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,11 @@ from fractalpus.commands.cli_cells._shared import (
     _import_fractalpus_module,
     _load_script_module,
     find_plugin_root,
+)
+from fractalpus.peer_review_cells import (
+    SUPPORTED_PROVIDERS,
+    atomic_write_config,
+    read_json_dict,
 )
 
 PRIORITY = 100
@@ -330,15 +336,7 @@ def cmd_peer_review_enable(args: argparse.Namespace) -> int:
         result = mod.set_peer_reviewer_enabled(repo_dir, provider, True, model=args.model, effort=args.effort)
     elif provider == "claude-code":
         cfg_path = repo_dir / ".ops" / "fractalpus.json"
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_data: dict[str, Any] = {}
-        if cfg_path.is_file():
-            try:
-                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    cfg_data = loaded
-            except (OSError, ValueError):
-                cfg_data = {}
+        cfg_data = read_json_dict(cfg_path)
         pr_sec = cfg_data.setdefault("peer_reviewers", {})
         if not isinstance(pr_sec, dict):
             pr_sec = {}
@@ -354,7 +352,7 @@ def cmd_peer_review_enable(args: argparse.Namespace) -> int:
             cc_sec["default_model"] = args.model
         if getattr(args, "effort", None):
             cc_sec["effort"] = args.effort
-        cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+        atomic_write_config(cfg_path, cfg_data)
         result = {"ok": True, "provider": provider, "enabled": True, "config_path": str(cfg_path)}
     else:
         return _peer_reviewer_unavailable(args)
@@ -415,15 +413,8 @@ def cmd_peer_review_status(args: argparse.Namespace) -> int:
 
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     claude_path = discover_local_claude_cli()
-    repo_cfg: dict[str, Any] = {}
     cfg_path = repo_dir / ".ops" / "fractalpus.json"
-    if cfg_path.is_file():
-        try:
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                repo_cfg = loaded
-        except (OSError, ValueError):
-            repo_cfg = {}
+    repo_cfg = read_json_dict(cfg_path)
 
     cc_enabled = _is_claude_sniper_enabled(repo_cfg)
     mod = _cli_attr("_load_peer_reviewer_module", _load_peer_reviewer_module)()
@@ -478,6 +469,257 @@ def cmd_peer_review_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_json_dict_bom_safe(path: Path) -> dict[str, Any]:
+    """Read a JSON object with UTF-8 BOM tolerance; return empty dict on failure."""
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _extract_banned_model_rules(configs: list[dict[str, Any]]) -> tuple[list[str], set[str]]:
+    """Collect active banned model substrings and exact allow overrides."""
+    banned: list[str] = []
+    unbanned: set[str] = set()
+    allow_overrides: set[str] = set()
+    for cfg in configs:
+        bm = cfg.get("banned_models")
+        if isinstance(bm, list):
+            for item in bm:
+                if isinstance(item, str) and item.strip():
+                    low = item.strip().lower()
+                    if low not in banned:
+                        banned.append(low)
+        elif isinstance(bm, dict):
+            for item in bm.get("universal_substrings") or []:
+                if isinstance(item, str) and item.strip():
+                    low = item.strip().lower()
+                    if low not in banned:
+                        banned.append(low)
+            for item in bm.get("unban_substrings") or []:
+                if isinstance(item, str) and item.strip():
+                    unbanned.add(item.strip().lower())
+            for item in bm.get("allow_overrides") or []:
+                if isinstance(item, str) and item.strip():
+                    allow_overrides.add(item.strip().lower())
+    active = [item for item in banned if item not in unbanned]
+    return active, allow_overrides
+
+
+def _check_compiled_scar_guards(repo_dir: Path) -> dict[str, Any]:
+    """Validate scar artifact health across all 3 canonical ``.ops/rsi/`` filenames."""
+    from fractalpus.rsi.scar_artifact_resolver import inspect_scar_artifacts_health
+
+    return inspect_scar_artifacts_health(repo_dir)
+
+
+def _build_peer_review_doctor_payload(repo_dir: Path) -> dict[str, Any]:
+    """Run strictly offline, zero-network peer-review & arena readiness checks."""
+    from fractalpus.onboarding.consent_discovery import discover_local_claude_cli
+
+    plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
+    plugin_cfg = _read_json_dict_bom_safe(plugin_root / "fractalpus.config.json")
+    repo_root_cfg = _read_json_dict_bom_safe(repo_dir / "fractalpus.config.json")
+    repo_ops_cfg = _read_json_dict_bom_safe(repo_dir / ".ops" / "fractalpus.json")
+
+    checks: list[dict[str, Any]] = []
+
+    # 1. Local CLI discovery (claude -p and codex)
+    claude_path = discover_local_claude_cli() or shutil.which("claude")
+    checks.append(
+        {
+            "name": "claude_cli",
+            "status": "ok" if claude_path else "fail",
+            "ok": bool(claude_path),
+            "summary": f"found ({claude_path})" if claude_path else "missing ('claude' not found)",
+            "details": {"cli": "claude", "binary_path": claude_path},
+            "remediation": (
+                ""
+                if claude_path
+                else "Install Claude Code CLI and add 'claude' to PATH (or set CLAUDE_CLI_PATH)."
+            ),
+        }
+    )
+
+    codex_path = shutil.which("codex")
+    checks.append(
+        {
+            "name": "codex_cli",
+            "status": "ok" if codex_path else "fail",
+            "ok": bool(codex_path),
+            "summary": f"found ({codex_path})" if codex_path else "missing ('codex' not found)",
+            "details": {"cli": "codex", "binary_path": codex_path},
+            "remediation": (
+                ""
+                if codex_path
+                else "Install Codex CLI and ensure 'codex' is available on PATH."
+            ),
+        }
+    )
+
+    # 2. Read-only plan-mode safety defaults
+    safety_issues: list[str] = []
+    for label, cfg in (("fractalpus.config.json", repo_root_cfg), (".ops/fractalpus.json", repo_ops_cfg)):
+        pr_sec = cfg.get("peer_reviewers")
+        if not isinstance(pr_sec, dict):
+            continue
+        if pr_sec.get("read_only") is False:
+            safety_issues.append(f"{label}: peer_reviewers.read_only is false")
+        cc_sec = pr_sec.get("claude_code")
+        if isinstance(cc_sec, dict):
+            if cc_sec.get("read_only") is False:
+                safety_issues.append(f"{label}: peer_reviewers.claude_code.read_only is false")
+            if cc_sec.get("dangerously_skip_permissions") is True:
+                safety_issues.append(
+                    f"{label}: peer_reviewers.claude_code.dangerously_skip_permissions is true"
+                )
+            perm_mode = cc_sec.get("permission_mode", cc_sec.get("permission-mode"))
+            if isinstance(perm_mode, str) and perm_mode.strip() and perm_mode.strip().lower() != "plan":
+                safety_issues.append(
+                    f"{label}: peer_reviewers.claude_code.permission_mode={perm_mode!r} (expected 'plan')"
+                )
+        cx_sec = pr_sec.get("codex")
+        if isinstance(cx_sec, dict):
+            if cx_sec.get("read_only") is False:
+                safety_issues.append(f"{label}: peer_reviewers.codex.read_only is false")
+            if cx_sec.get("dangerously_bypass_approvals_and_sandbox") is True:
+                safety_issues.append(
+                    f"{label}: peer_reviewers.codex.dangerously_bypass_approvals_and_sandbox is true"
+                )
+            sandbox_mode = cx_sec.get("sandbox")
+            if (
+                isinstance(sandbox_mode, str)
+                and sandbox_mode.strip()
+                and sandbox_mode.strip().lower() != "read-only"
+            ):
+                safety_issues.append(
+                    f"{label}: peer_reviewers.codex.sandbox={sandbox_mode!r} (expected 'read-only')"
+                )
+
+    safety_ok = len(safety_issues) == 0
+    checks.append(
+        {
+            "name": "read_only_plan_mode_safety",
+            "status": "ok" if safety_ok else "fail",
+            "ok": safety_ok,
+            "summary": (
+                "enforced (read-only plan-mode defaults active)"
+                if safety_ok
+                else f"unsafe override(s): {'; '.join(safety_issues)}"
+            ),
+            "details": {
+                "claude_default_mode": "plan",
+                "codex_default_sandbox": "read-only",
+                "issues": safety_issues,
+            },
+            "remediation": (
+                ""
+                if safety_ok
+                else (
+                    "Set peer_reviewers safety defaults back to read-only plan mode "
+                    "('permission_mode': 'plan', 'sandbox': 'read-only') in .ops/fractalpus.json."
+                )
+            ),
+        }
+    )
+
+    # 3. banned_models isolation
+    banned_substrings, allow_overrides = _extract_banned_model_rules(
+        [plugin_cfg, repo_root_cfg, repo_ops_cfg]
+    )
+    banned_violations: list[dict[str, str]] = []
+    for label, cfg in (("fractalpus.config.json", repo_root_cfg), (".ops/fractalpus.json", repo_ops_cfg)):
+        pr_sec = cfg.get("peer_reviewers")
+        if not isinstance(pr_sec, dict):
+            continue
+        for provider_key in ("claude_code", "codex"):
+            prov_sec = pr_sec.get(provider_key)
+            if not isinstance(prov_sec, dict):
+                continue
+            model_val = prov_sec.get("default_model")
+            if not isinstance(model_val, str) or not model_val.strip():
+                continue
+            model_low = model_val.strip().lower()
+            if model_low in allow_overrides:
+                continue
+            matched = next((sub for sub in banned_substrings if sub in model_low), None)
+            if matched:
+                banned_violations.append(
+                    {
+                        "source": label,
+                        "provider": provider_key,
+                        "model": model_val.strip(),
+                        "matched_substring": matched,
+                    }
+                )
+
+    bm_ok = len(banned_violations) == 0
+    if bm_ok:
+        bm_summary = f"isolated ({len(banned_substrings)} rule(s), 0 violation(s))"
+        bm_remediation = ""
+    else:
+        first = banned_violations[0]
+        bm_summary = (
+            f"violation: {first['provider']}.default_model={first['model']!r} "
+            f"matches banned '{first['matched_substring']}'"
+        )
+        bm_remediation = (
+            "Remove the banned default_model from peer_reviewers in .ops/fractalpus.json "
+            "or leave it unset."
+        )
+    checks.append(
+        {
+            "name": "banned_models_isolation",
+            "status": "ok" if bm_ok else "fail",
+            "ok": bm_ok,
+            "summary": bm_summary,
+            "details": {
+                "banned_rules_count": len(banned_substrings),
+                "violations": banned_violations,
+            },
+            "remediation": bm_remediation,
+        }
+    )
+
+    # 4. compiled_scar_guards.json arena health
+    checks.append(_check_compiled_scar_guards(repo_dir))
+
+    passed = sum(1 for c in checks if c["ok"])
+    total = len(checks)
+    overall_ok = passed == total
+    remediations = [c["remediation"] for c in checks if c.get("remediation")]
+    verdict = "READY" if overall_ok else "NEEDS ATTENTION"
+    summary = f"Peer-review readiness: {verdict} ({passed}/{total} checks passed)"
+    return {
+        "ok": overall_ok,
+        "command": "fractalpus peer-review doctor",
+        "repo_root": str(repo_dir),
+        "offline": True,
+        "checks": checks,
+        "remediation": remediations,
+        "summary": summary,
+    }
+
+
+def cmd_peer_review_doctor(args: argparse.Namespace) -> int:
+    """Run offline, zero-network diagnostics for cross-family peer review & arena readiness."""
+    repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+    payload = _build_peer_review_doctor_payload(repo_dir)
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+    else:
+        print(payload["summary"])
+        for check in payload["checks"]:
+            badge = "[OK]" if check["ok"] else "[FAIL]"
+            print(f"{badge:6s} {check['name']}: {check['summary']}")
+            if check.get("remediation"):
+                print(f"       Fix: {check['remediation']}")
+    return 0 if payload["ok"] else 1
+
+
 def cmd_peer_review_run(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     mod = _cli_attr("_load_peer_reviewer_module", _load_peer_reviewer_module)()
@@ -523,16 +765,16 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         p_pr = subparsers.add_parser("peer-review", help="Configure and run external cross-family peer reviewers.")
         pr_sub = p_pr.add_subparsers(dest="peer_review_command", required=True)
         p_pr_en = pr_sub.add_parser("enable", help="Enable a peer reviewer provider in .ops/fractalpus.json.")
-        p_pr_en.add_argument("provider", nargs="?", default=None, choices=["claude-code", "codex"], help="Peer reviewer provider.")
-        p_pr_en.add_argument("--harness", dest="harness", default=None, choices=["claude-code", "codex"], help="Alias for provider.")
+        p_pr_en.add_argument("provider", nargs="?", default=None, choices=list(SUPPORTED_PROVIDERS), help="Peer reviewer provider.")
+        p_pr_en.add_argument("--harness", dest="harness", default=None, choices=list(SUPPORTED_PROVIDERS), help="Alias for provider.")
         p_pr_en.add_argument("--model", default=None, help="Optional default model override.")
         p_pr_en.add_argument("--effort", default=None, help="Optional default effort override.")
         p_pr_en.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
         p_pr_en.add_argument("--json", action="store_true", help="Emit JSON output.")
         p_pr_en.set_defaults(func=cmd_peer_review_enable)
         p_pr_dis = pr_sub.add_parser("disable", help="Disable a peer reviewer provider in .ops/fractalpus.json.")
-        p_pr_dis.add_argument("provider", nargs="?", default=None, choices=["claude-code", "codex"], help="Peer reviewer provider.")
-        p_pr_dis.add_argument("--harness", dest="harness", default=None, choices=["claude-code", "codex"], help="Alias for provider.")
+        p_pr_dis.add_argument("provider", nargs="?", default=None, choices=list(SUPPORTED_PROVIDERS), help="Peer reviewer provider.")
+        p_pr_dis.add_argument("--harness", dest="harness", default=None, choices=list(SUPPORTED_PROVIDERS), help="Alias for provider.")
         p_pr_dis.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
         p_pr_dis.add_argument("--json", action="store_true", help="Emit JSON output.")
         p_pr_dis.set_defaults(func=cmd_peer_review_disable)
@@ -543,6 +785,13 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         p_pr_ex = pr_sub.add_parser("explain", help="Explain WHAT, HOW, and WHY for claude -p cross-family peer review.")
         p_pr_ex.add_argument("--json", action="store_true", help="Emit JSON output.")
         p_pr_ex.set_defaults(func=cmd_peer_review_explain)
+        p_pr_doc = pr_sub.add_parser(
+            "doctor",
+            help="Run offline read-only readiness checks for cross-family peer review and arena.",
+        )
+        p_pr_doc.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
+        p_pr_doc.add_argument("--json", action="store_true", help="Emit JSON output.")
+        p_pr_doc.set_defaults(func=cmd_peer_review_doctor)
         p_pr_run = pr_sub.add_parser("run", help="Run an external cross-family peer review.")
         p_pr_run.add_argument("--provider", choices=["auto", "claude-code", "codex"], default="auto", help="Provider.")
         p_pr_run.add_argument("--model", default=None, help="Model override.")
@@ -688,5 +937,5 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "cmd_specialization_propose", "cmd_specialization_eval",
     "_load_peer_reviewer_module", "cmd_peer_review_enable",
     "cmd_peer_review_disable", "cmd_peer_review_explain",
-    "cmd_peer_review_status", "cmd_peer_review_run",
+    "cmd_peer_review_status", "cmd_peer_review_doctor", "cmd_peer_review_run",
 )

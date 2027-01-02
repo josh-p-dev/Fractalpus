@@ -220,7 +220,7 @@ def load_forwarding_aliases(
             return {}
         try:
             raw = json.loads(
-                alias_path.read_text(encoding="utf-8"),
+                alias_path.read_text(encoding="utf-8-sig"),
                 parse_constant=_reject_json_constant,
             )
         except (OSError, ValueError) as exc:

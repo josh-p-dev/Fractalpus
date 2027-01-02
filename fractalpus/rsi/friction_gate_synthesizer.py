@@ -33,6 +33,11 @@ from fractalpus.rsi._io import (
     utc_now_iso,
 )
 from fractalpus.rsi.native_scar_cluster_bridge import cluster_scars
+from fractalpus.rsi.scar_artifact_resolver import (
+    is_scar_artifact_filename,
+    load_unified_scar_rules,
+    parse_scar_artifact_file,
+)
 from fractalpus.rsi.scar_dedup_bridge import dedup_scars
 from fractalpus.rsi.telemetry_miner import MASTTag
 
@@ -525,33 +530,47 @@ def _iter_jsonl_events(path: Path) -> Iterator[FrictionEvent]:
             )
 
 
+def _iter_scar_rule_events(rules: Sequence[Mapping[str, Any]], source_label: str) -> Iterator[FrictionEvent]:
+    for idx, rule in enumerate(rules):
+        if not isinstance(rule, Mapping):
+            continue
+        msg = str(
+            rule.get("description")
+            or rule.get("pattern")
+            or rule.get("reason")
+            or rule.get("summary")
+            or rule.get("title")
+            or rule.get("claim")
+            or rule.get("symptom")
+            or rule.get("pattern_or_ast_predicate")
+            or ""
+        )
+        if not msg:
+            continue
+        raw_globs = rule.get("target_globs") or rule.get("affected_globs") or rule.get("file_scope")
+        target_globs = raw_globs if isinstance(raw_globs, list) else ([raw_globs] if isinstance(raw_globs, str) else None)
+        yield _build_event(
+            source_kind="compiled_scar_rules",
+            source_ref=f"{rule.get('source_filename') or source_label}:{idx}",
+            message=msg,
+            mast_tag=str(rule.get("mast_tag") or "none"),
+            target_globs=target_globs,
+            timestamp_utc=str(rule.get("created_at_utc") or ""),
+        )
+
+
 def _iter_json_events(path: Path) -> Iterator[FrictionEvent]:
+    name = path.name
+    if is_scar_artifact_filename(name):
+        yield from _iter_scar_rule_events(parse_scar_artifact_file(path), name)
+        return
+
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             data = json.load(fh)
     except (OSError, json.JSONDecodeError, ValueError):
         return
     if not isinstance(data, dict):
-        return
-
-    name = path.name
-    if name == "compiled_scar_rules.json":
-        rules = data.get("rules") or data.get("scar_rules") or []
-        if isinstance(rules, list):
-            for idx, rule in enumerate(rules):
-                if not isinstance(rule, dict):
-                    continue
-                msg = str(rule.get("description") or rule.get("pattern") or rule.get("reason") or "")
-                if not msg:
-                    continue
-                yield _build_event(
-                    source_kind="compiled_scar_rules",
-                    source_ref=f"{name}:{idx}",
-                    message=msg,
-                    mast_tag=str(rule.get("mast_tag") or "none"),
-                    target_globs=rule.get("target_globs") if isinstance(rule.get("target_globs"), list) else None,
-                    timestamp_utc=str(rule.get("created_at_utc") or ""),
-                )
         return
 
     ts = str(data.get("timestamp_utc") or data.get("completed_at") or data.get("ts") or "")
@@ -614,12 +633,23 @@ def _iter_text_log_events(path: Path) -> Iterator[FrictionEvent]:
 
 def iter_friction_events(sources: Sequence[Path | str]) -> Iterator[FrictionEvent]:
     """Stream ``FrictionEvent`` records from JSONL, JSON, text logs, and directories."""
+    emitted_scar_dirs: set[Path] = set()
     for path in _iter_source_files(sources):
         suffix = path.suffix.lower()
         if suffix == ".jsonl":
             yield from _iter_jsonl_events(path)
         elif suffix == ".json":
-            yield from _iter_json_events(path)
+            if is_scar_artifact_filename(path.name):
+                parent_dir = path.parent.resolve()
+                if parent_dir in emitted_scar_dirs:
+                    continue
+                emitted_scar_dirs.add(parent_dir)
+                yield from _iter_scar_rule_events(
+                    load_unified_scar_rules(parent_dir),
+                    path.name,
+                )
+            else:
+                yield from _iter_json_events(path)
         elif suffix in {".log", ".txt"}:
             yield from _iter_text_log_events(path)
 

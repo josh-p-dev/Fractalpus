@@ -24,6 +24,10 @@ from .glob_overlap import (
     find_epic_glob_overlaps as _default_find_epic_glob_overlaps,
     normalize_owned_glob as _default_normalize_owned_glob,
 )
+from .living_spec_rail_gate import (
+    evaluate_living_spec_rail_gate,
+    format_pre_mint_gate_errors,
+)
 
 
 def _normalize_plan_labels(raw_labels: Any) -> list[str]:
@@ -174,6 +178,7 @@ def validate_wave_plan(
     dry_run: bool = False,
     ops_dir: str | pathlib.Path | None = None,
     verify_graph: bool = False,
+    check_living_spec_rails: bool = False,
 ) -> list[str]:
     """Validate declarative wave plan structure before executing any GitHub mutations."""
     valid_statuses = _facade_attr("VALID_STATUSES", _DEFAULT_VALID_STATUSES)
@@ -270,6 +275,37 @@ def validate_wave_plan(
                         except ValueError as exc:
                             errs.append(f"{ctx} ({key or '?'}): invalid owned_globs[{gidx}] ({exc})")
 
+        if not has_existing:
+            body_text = raw_body if isinstance(raw_body, str) else ""
+            body_lower = body_text.lower()
+            has_owned_section = "## owned globs" in body_lower
+            has_ac_section = (
+                "## behavioral acceptance criteria & adversarial falsification tests" in body_lower
+            )
+            valid_globs = (
+                [g.strip() for g in owned_globs if isinstance(g, str) and g.strip()]
+                if isinstance(owned_globs, list)
+                else []
+            )
+            if check_living_spec_rails or valid_globs or has_owned_section or has_ac_section:
+                receipt = evaluate_living_spec_rail_gate(
+                    body_text,
+                    owned_globs=valid_globs or None,
+                )
+                entry_ctx = f"{ctx} ({key or '?'})"
+                errs.extend(
+                    format_pre_mint_gate_errors(
+                        entry_ctx,
+                        receipt,
+                        require_full_spec=check_living_spec_rails,
+                    )
+                )
+                if not check_living_spec_rails and has_ac_section and not receipt.has_behavioral_delta:
+                    errs.append(
+                        f"{entry_ctx}: missing observable Before -> After behavioral delta in "
+                        "'## Behavioral Acceptance Criteria & Adversarial Falsification Tests'"
+                    )
+
     epics = plan.get("epics")
     if epics is not None:
         if not isinstance(epics, list):
@@ -321,6 +357,7 @@ def apply_wave_plan(
     auto_create_labels: bool = True,
     preflight_labels: bool | None = None,
     check_disjoint: bool = False,
+    check_living_spec_rails: bool = False,
     ops_dir: str | pathlib.Path | None = None,
     runner=None,
     gql=None,
@@ -328,7 +365,11 @@ def apply_wave_plan(
     """Declaratively create/reuse Epics, native Sub-Issues, labels & status transitions."""
     if not isinstance(repo, str) or not repo.strip():
         raise ValueError("repo must be a non-empty string")
-    errs = _facade_attr("validate_wave_plan", validate_wave_plan)(plan)
+    validate_fn = _facade_attr("validate_wave_plan", validate_wave_plan)
+    if check_living_spec_rails:
+        errs = validate_fn(plan, check_living_spec_rails=True)
+    else:
+        errs = validate_fn(plan)
     if errs:
         raise ValueError("Invalid wave plan: " + "; ".join(errs))
 

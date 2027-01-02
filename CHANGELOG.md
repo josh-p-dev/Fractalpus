@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.79] - 2027-01-02
+
+**`wheel_subpackage_parity` Cure (`#9581`), Windows UTF-8 `status` Fix (`#9585`), `SendMessage` 404 Recovery (`BH-16A`), `BH-9` (3/3), `BH-12C`, `BH-16B` & `BH-17` (3/3)** (**35/35 consecutive published green micro-releases!**) shipping **10 merged commits** since `v5.21.78`!
+
+### Fixed — Packaging, Windows UTF-8 Safety & Bus Reliability
+- **`fractalpus/arena/__init__.py` (`#9578`, `#9581`):** Restored `wheel_subpackage_parity` (`PASS`) in `fractalpus census`.
+- **Windows CP1252 `0x97` Em-Dash Fix (`#9584`, `#9585`):** Replaced non-ASCII em-dashes in `fractalpus/mission_control/tui.py` Health Verdict lines emitted by `fractalpus status` with plain ASCII `-`.
+- **`BH-16A` `SendMessage` HTTP 404 Recovery (`#9569`, `#9582`):** Eliminated silent inbox drop on `SendMessage` HTTP 404 responses.
+
+### Added & Accelerated — `BH-9` (3/3), `BH-12C`, `BH-16B` & `BH-17` (3/3)
+- **`BH-9B` & `BH-9C` (`#9528` `#9567`, `#9529` `#9549`):** Fast atomic skills & command registry index cache and zero-copy per-launch `PreDispatchSnapshot` caching (completing **`BH-9` 3/3**).
+- **`BH-12C` Strangler-Fig `peer_reviewer.py` (`#9542`, `#9562`):** Modular decomposition of `scripts/peer_reviewer.py`.
+- **`BH-16B` Lazy MCP `http.server` (`#9570`, `#9576`):** Lazy-loaded `http.server` in `session_multiplexer` and `http_transport`.
+- **`BH-17A`, `BH-17B` & `BH-17C` (`#9573` `#9579`, `#9574` `#9577`, `#9575` `#9580`):** Offline 30-second wow experience (`demo`/`start`), plain-English CLI error recovery hints, and offline `depot doctor` PQC readiness check (**Epic `BH-17` 3/3**).
+
+## [5.21.78] - 2027-01-02
+
+**Beyond Horizon Wave 1+2 Complete (`BH-1..BH-8`) + P0 Release Gate Cure (`#9505`) + P1 `CL2 #9394` `claude -p` Defect-Zero Cure** (**34/34 consecutive published green micro-releases!**) shipping **26 merged commits** since `v5.21.77`!
+
+### Fixed — P0 Release Gate Unblock (`#9505`, `#9527`) & Windows Reliability (`BH-2B`, `BH-4`)
+- **P0 `#9505` (`#9527`):** Re-exported `_seed_manifest_payload` from `fractalpus.smartscripts.fleet_ops` and eliminated cold-import lock contention causing isolated-venv `doctor` timeouts (`mcp_smartscripts.py`, `native_blood.py`, `doctor_cmd.py`).
+- **`BH-2B` Universal BOM-Safe JSON & Atomic Config Writes (`#9477`, `#9499`):** `utf-8-sig` JSON reader and atomic non-wiping config writes.
+- **`codex_astra` Windows `.cmd`/`.bat` Shim & UTF-8 Stdin Fix (`#9466`, `#9492`):** Wrapped Windows batch shims safely with UTF-8 stdin piping.
+
+### Added & Accelerated — Beyond Horizon `BH-1..BH-8`
+- **`BH-1` Native Cutover & 100x Bus Cold-Start (`#9465` `#9504`, `#9468` `#9519`, `#9470` `#9506`):** SHA-256 verified `.ops/native` cutover, lazy `org_bus` bootstrap (`3,414ms -> 33.9ms`), and deferred retire scans.
+- **`BH-2A` Parallel Multi-Python Upgrade (`#9476`, `#9501`):** Parallel 4-Python upgrade with wheel SHA-256 skip and user-global lock.
+- **`BH-3` 60-Second Onboarding & Living Roadmap (`#9480` `#9512`, `#9481` `#9509`, `#9482` `#9500`):** Single `fractalpus start` entrypoint, plain-English `status`/`wizard`, and guided GitHub living-roadmap onboarding.
+- **`BH-4` Adversarial Arena & Depot CLI (`#9464` `#9498`, `#9469` `#9507`):** Cross-family adversarial arena engine and 1-command `depot list|run|verify` with canonical `ssdepot_client` & FIPS 205 `PackEnvelopeV2`.
+- **`BH-5` Reachability Gate, Canon Law 1 Kernel & Multimodal Crucible (`#9472` `#9520`, `#9473` `#9497`, `#9474` `#9503`):** Fast `<2s` AST live-reachability hard-gate, single runtime Canon Law 1 policy kernel, and live desktop multimodal crucible -> signed `FourGearRunReceipt`.
+- **`BH-6` Native `doctor --fast` & Cellular Decomposition (`#9491` `#9511`, `#9487` `#9515`, `#9489` `#9518`, `#9490` `#9510`):** Native S0 cutover for `doctor --fast`, cellular `mcp_server` & `cli_fastpath` decomposition, and per-layer prompt budget hygiene diagnostics.
+- **`BH-7` Auto-Repair, Dual-CLI Diagnostics & Live HUD (`#9494` `#9514`, `#9495` `#9513`, `#9496` `#9517`):** Idempotent cross-OS repair helpers with SHA-384 receipts, offline dual-CLI (`claude + codex`) diagnostics, and plain-English live token/cost/latency HUD.
+- **`BH-8` Memory Auto-Injection, SmartScripts `--explain` & Auto-Compactor (`#9486` `#9516`, `#9488` `#9508`, `#9478` `#9502`):** Live compiled-scar & memory cone auto-injection, SmartScripts `--explain` & SHA-384 catalog cache, and autonomous `.ops/` auto-compactor.
+- **`IE-3` Strangler-Fig Helpers (`#9450`, `#9467`):** Extracted helpers from `slim_tablet_bon_solver` and `voi_planner`/`allocator`.
+
 ## [5.21.77] - 2027-01-02
 
 **P1 `claude -p` Defect-Zero Cure (`CL2 #9394` 3/3) + `HR #9349`, `HS #9356`, `HV #9373`, `HW #9380`, `HZ #9404`, `GS-2/3` & `IA-1`** (**34/34 consecutive published green micro-releases!**) shipping **18 merged commits** since `v5.21.76`!

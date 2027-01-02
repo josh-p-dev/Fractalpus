@@ -21,7 +21,6 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -1259,24 +1258,7 @@ class AutopilotDaemonSupervisor:
         }
 
     def _latest_merge_event_ts(self) -> float | None:
-        latest = self._last_merge_seen_ts
-        log_path = self.repo_dir / ".ops" / "autopilot" / "merge_train_v2.jsonl"
-        if log_path.is_file():
-            try:
-                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                for line in reversed(lines[-20:]):
-                    row = json.loads(line)
-                    if isinstance(row, dict) and row.get("merged_prs"):
-                        raw_ts = str(row.get("timestamp") or "").strip()
-                        if raw_ts:
-                            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-                            ts_val = dt.timestamp()
-                            if latest is None or ts_val > latest:
-                                latest = ts_val
-                        break
-            except (OSError, ValueError, TypeError) as exc:
-                logging.getLogger(__name__).debug("merge log parse skipped: %s", exc)
-        return latest
+        return _ds_helpers.latest_merge_event_ts(self.repo_dir, self._last_merge_seen_ts)
 
     def _ensure_job_guard(self) -> Any:
         """Lazily create a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE."""
@@ -1396,34 +1378,7 @@ class AutopilotDaemonSupervisor:
 
     def _resolve_current_package_version(self) -> str:
         """Resolve current Fractalpus package version from pyproject.toml or package metadata."""
-        pyproject = self.repo_dir / "pyproject.toml"
-        if pyproject.is_file():
-            try:
-                raw_text = pyproject.read_text(encoding="utf-8")
-                try:
-                    import tomllib
-
-                    parsed = tomllib.loads(raw_text)
-                    proj = parsed.get("project")
-                    if isinstance(proj, Mapping):
-                        ver = str(proj.get("version") or "").strip()
-                        if ver:
-                            return ver
-                except (ImportError, ValueError, TypeError):
-                    pass
-                import re as _re
-
-                m = _re.search(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']', raw_text)
-                if m:
-                    return m.group(1).strip()
-            except OSError:
-                pass
-        try:
-            import fractalpus
-
-            return str(getattr(fractalpus, "__version__", "") or "").strip()
-        except ImportError:
-            return ""
+        return _ds_helpers.resolve_current_package_version(self.repo_dir)
 
     def ack_serving_generation(
         self,
@@ -1730,58 +1685,7 @@ class AutopilotDaemonSupervisor:
         return out
 
     def _run_smartscript_canary(self, *, dry_run: bool) -> dict[str, Any]:
-        if dry_run:
-            return {"dry_run": True, "status": "dry_run_fast_path"}
-        store_dir = self.repo_dir / ".ops" / "smartscripts"
-        if not store_dir.is_dir():
-            return {
-                "status": "skipped",
-                "reason": "smartscripts_store_absent",
-                "repo_root": str(self.repo_dir),
-                "store_dir": str(store_dir),
-                "heal": True,
-                "scanned": 0,
-                "healed": [],
-                "recovered": [],
-                "still_degraded": [],
-                "reports": [],
-                "capability_index_refreshed": False,
-                "healthy_skills_count": 0,
-            }
-        try:
-            import importlib
-
-            mod = importlib.import_module("fractalpus.smartscripts.canary")
-        except ImportError:
-            return {
-                "status": "unavailable",
-                "reason": "fractalpus.smartscripts.canary_not_installed",
-            }
-        entry_name: str | None = None
-        fn = None
-        for candidate in (
-            "run_canary_cycle",
-            "run_smartscript_canary",
-            "heal_degraded_smartscripts",
-        ):
-            attr = getattr(mod, candidate, None)
-            if callable(attr):
-                entry_name = candidate
-                fn = attr
-                break
-        if fn is None:
-            return {
-                "status": "unavailable",
-                "reason": "smartscript_canary_entrypoint_missing",
-            }
-        if entry_name == "run_smartscript_canary":
-            res = fn(repo_root=self.repo_dir, heal=True)
-        else:
-            try:
-                res = fn(repo_root=self.repo_dir, dry_run=False)
-            except TypeError:
-                res = fn(self.repo_dir)
-        return res if isinstance(res, dict) else {"status": "ok", "result": res}
+        return _ds_helpers.run_smartscript_canary(self.repo_dir, dry_run=dry_run)
 
     def _run_reopen_radar(self, *, dry_run: bool) -> dict[str, Any]:
         if dry_run:
@@ -2002,104 +1906,19 @@ class AutopilotDaemonSupervisor:
         }
 
     def _run_immortality(self, *, dry_run: bool) -> dict[str, Any]:
-        try:
-            from fractalpus.autopilot.immortality import AutopilotWatchdog
-        except ImportError as exc:
-            return {
-                "schema_version": "DecisionEffectV1",
-                "organ": "immortality",
-                "invoked": 0,
-                "status": "unavailable",
-                "reason": f"import_error:{exc}",
-                "dry_run": dry_run,
-            }
-        try:
-            from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
-                HeartbeatWatchdogV2,
-            )
-
-            watchdog = AutopilotWatchdog(self.repo_dir)
-            health = watchdog.check()
-            evicted = watchdog.reclaim_leases(persist=not dry_run)
-            hb_watchdog = HeartbeatWatchdogV2(
-                self.repo_dir,
-                pid_alive_fn=self._pid_alive,
-                clock=self._clock,
-            )
-            hb_age = hb_watchdog._heartbeat_age_sec(self._clock())
-            return {
-                "schema_version": "DecisionEffectV1",
-                "organ": "immortality",
-                "invoked": 1,
-                "dry_run": dry_run,
-                "status": "ok",
-                "healthy": health.healthy,
-                "health_status": health.status,
-                "health": health.to_dict(),
-                "heartbeat_watchdog_v2": {
-                    "last_tick_age_sec": hb_age,
-                    "max_heartbeat_stale_sec": hb_watchdog.max_heartbeat_stale_sec,
-                },
-                "evicted_leases_count": len(evicted),
-                "evicted_leases": [item.to_dict() for item in evicted],
-            }
-        except Exception as exc:  # noqa: BLE001 - fail-open subsystem boundary
-            return {
-                "schema_version": "DecisionEffectV1",
-                "organ": "immortality",
-                "invoked": 1,
-                "dry_run": dry_run,
-                "status": "degraded",
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+        return _ds_helpers.run_immortality_cycle(
+            self.repo_dir,
+            pid_alive_fn=self._pid_alive,
+            clock=self._clock,
+            dry_run=dry_run,
+        )
 
     def _run_disk_worktree_watchdog(self, *, dry_run: bool) -> dict[str, Any]:
-        try:
-            from fractalpus.autopilot.disk_worktree_watchdog import (
-                DiskWorktreeWatchdog,
-                collect_active_shift_worktree_info,
-            )
-        except ImportError as exc:
-            return {
-                "schema_version": "DecisionEffectV1",
-                "organ": "disk_worktree_watchdog",
-                "invoked": 0,
-                "status": "unavailable",
-                "reason": f"import_error:{exc}",
-                "dry_run": dry_run,
-            }
-        try:
-            active_shift_paths, _active_branches = collect_active_shift_worktree_info(
-                self.repo_dir,
-                shifts_dir=self.shifts_dir,
-            )
-            protected_paths = (self.repo_dir, *sorted(active_shift_paths))
-            watchdog = DiskWorktreeWatchdog(
-                self.repo_dir,
-                active_worktree_paths=protected_paths,
-                shifts_dir=self.shifts_dir,
-            )
-            sweep_receipt = watchdog.sweep(dry_run=dry_run)
-            return {
-                "schema_version": "DecisionEffectV1",
-                "organ": "disk_worktree_watchdog",
-                "invoked": 1,
-                "dry_run": dry_run,
-                "status": "ok" if not sweep_receipt.errors else "degraded",
-                "disk_status": sweep_receipt.disk.status,
-                "free_gb": sweep_receipt.disk.free_gb,
-                "reclaimed_count": sweep_receipt.reclaimed_count,
-                "receipt": sweep_receipt.to_dict(),
-            }
-        except Exception as exc:  # noqa: BLE001 - fail-open subsystem boundary
-            return {
-                "schema_version": "DecisionEffectV1",
-                "organ": "disk_worktree_watchdog",
-                "invoked": 1,
-                "dry_run": dry_run,
-                "status": "degraded",
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+        return _ds_helpers.run_disk_worktree_watchdog_cycle(
+            self.repo_dir,
+            shifts_dir=self.shifts_dir,
+            dry_run=dry_run,
+        )
 
     def _run_restart_reviver(self, *, dry_run: bool) -> dict[str, Any]:
         try:
@@ -2947,21 +2766,11 @@ class AutopilotDaemonSupervisor:
 
     def _load_live_autopilot_config(self) -> dict[str, Any]:
         """Hot-reload ``.ops/fractalpus.json`` per tick using (mtime_ns, size) cache; fail-open to ``{}``."""
-        cfg_path = self.repo_dir / ".ops" / "fractalpus.json"
-        try:
-            st = cfg_path.stat()
-        except OSError:
-            self._live_cfg_cache_sig = None
-            self._live_cfg_cache_data = {}
-            return {}
-        sig = (st.st_mtime_ns, st.st_size)
-        if self._live_cfg_cache_sig == sig:
-            return self._live_cfg_cache_data
-        try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-            data = raw if isinstance(raw, dict) else {}
-        except (OSError, ValueError, TypeError):
-            data = {}
+        sig, data = _ds_helpers.load_live_autopilot_config(
+            self.repo_dir,
+            self._live_cfg_cache_sig,
+            self._live_cfg_cache_data,
+        )
         self._live_cfg_cache_sig = sig
         self._live_cfg_cache_data = data
         return data
@@ -3492,52 +3301,18 @@ class AutopilotDaemonSupervisor:
             identity_fn=self._get_identity_fn(),
             expected_repo_dir=self.repo_dir,
         )
-        lock_data = inspection.data
-        status_data = _read_json(self.status_path, {})
-        if not isinstance(status_data, dict):
-            status_data = {}
-
-        lock_pid = int(inspection.pid) if inspection.is_active and inspection.pid is not None else None
-        alive = bool(inspection.is_active and inspection.pid is not None)
-
-        effective_status = str(status_data.get("status") or ("running" if alive else "stopped"))
-        if (lock_pid is not None or inspection.is_stale) and not alive and effective_status == "running":
-            effective_status = "stopped"
-
-        persisted_subsystems = status_data.get("active_subsystems")
-        persisted_shifts_dir = status_data.get("shifts_dir")
-        is_live = alive or effective_status == "running"
-        if is_live and isinstance(persisted_subsystems, list) and persisted_subsystems:
-            active_subsystems = [str(item) for item in persisted_subsystems]
-        else:
-            active_subsystems = list(self.active_subsystems)
-        if is_live and isinstance(persisted_shifts_dir, str) and persisted_shifts_dir.strip():
-            shifts_dir = persisted_shifts_dir
-        else:
-            shifts_dir = str(self.shifts_dir)
-
-        return {
-            "pid": lock_pid or status_data.get("pid"),
-            "alive": alive,
-            "status": effective_status,
-            "started_utc": status_data.get("started_utc") or (lock_data or {}).get("started_utc"),
-            "last_tick_utc": status_data.get("last_tick_utc"),
-            "tick_count": int(status_data.get("tick_count") or 0),
-            "backpressure": status_data.get("backpressure") or self.evaluate_backpressure(),
-            "subsystems": status_data.get("subsystems") or {name: {} for name in self.active_subsystems},
-            "last_errors": list(status_data.get("last_errors") or []),
-            "pid_path": str(self.pid_path),
-            "status_path": str(self.status_path),
-            "active_subsystems": active_subsystems,
-            "shifts_dir": shifts_dir,
-            "tick_cells": status_data.get("tick_cells") or dict(self._last_tick_cells),
-            "lease_health": self.lease_health(),
-            "last_hook_watchdog_event": (
-                dict(self._last_hook_watchdog_event)
-                if self._last_hook_watchdog_event is not None
-                else None
-            ),
-        }
+        return _ds_helpers.build_status_payload(
+            inspection=inspection,
+            status_data=_read_json(self.status_path, {}),
+            pid_path=self.pid_path,
+            status_path=self.status_path,
+            default_active_subsystems=self.active_subsystems,
+            default_shifts_dir=self.shifts_dir,
+            last_tick_cells=self._last_tick_cells,
+            evaluate_backpressure_fn=self.evaluate_backpressure,
+            lease_health_fn=self.lease_health,
+            last_hook_watchdog_event=self._last_hook_watchdog_event,
+        )
 
     def run_chaos_suite(
         self,

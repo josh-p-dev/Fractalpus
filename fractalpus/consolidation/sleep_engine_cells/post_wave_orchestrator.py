@@ -104,14 +104,14 @@ def _verify_scar_pattern_integrity(
 ) -> dict[str, Any]:
     """Run scar-pattern deduplication, TTL, and syntax verification during post-wave sleep (fail-open)."""
     try:
-        from fractalpus.rsi.scar_compiler import _read_rules
+        from fractalpus.rsi.scar_artifact_resolver import load_unified_scar_rules
         from fractalpus.rsi.scar_pattern_integrity_verifier import (
             verify_scar_pattern_integrity,
         )
     except ImportError:
         return {"status": "unavailable", "ok": True}
     try:
-        records = _read_rules(ops_path / "rsi" / "compiled_scar_rules.json")
+        records = load_unified_scar_rules(ops_path)
         report = verify_scar_pattern_integrity(records, repo_root=repo_path)
         return {
             "status": "ok" if report["ok"] else "issues_found",

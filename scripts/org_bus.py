@@ -12,6 +12,7 @@ Project ID resolution order (fail-closed if none found):
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import json
 import pathlib
@@ -321,6 +322,153 @@ class _ManifestCompatAction(argparse.Action):
             setattr(namespace, self.dest, [current, values])
 
 
+def _extract_cli_subcommand(argv: list[str]) -> str | None:
+    """Return the requested subcommand token when present, else None.
+
+    Returns None for ``--self-test``, top-level ``-h``/``--help`` before a
+    subcommand, or invocations with no positional subcommand token.
+    """
+    if "--self-test" in argv:
+        return None
+    for tok in argv:
+        if tok in ("-h", "--help"):
+            return None
+        if tok.startswith("-"):
+            continue
+        return tok
+    return None
+
+
+def _literal_string_values(node: ast.AST) -> set[str]:
+    """Extract constant string literals from a string, tuple, list, or set AST node."""
+    values: set[str] = set()
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        values.add(node.value)
+    elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                values.add(elt.value)
+    return values
+
+
+def _ast_module_claims_bus_command(path: pathlib.Path, target_cmd: str) -> bool:
+    """Return True if ``path`` declares a bus command or alias matching ``target_cmd``."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    except (OSError, SyntaxError):
+        return False
+
+    def _call_matches(call: ast.Call) -> bool:
+        if call.args and target_cmd in _literal_string_values(call.args[0]):
+            return True
+        for kw in call.keywords:
+            if kw.arg in ("names", "name", "aliases") and target_cmd in _literal_string_values(kw.value):
+                return True
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if fn_name in ("register_bus_command", "BusCommandSpec") and _call_matches(node):
+                return True
+    return False
+
+
+def _find_bus_command_module(target_cmd: str, pkg_dir: pathlib.Path) -> str | None:
+    """Locate the ``fractalpus.bus.<stem>`` module owning ``target_cmd`` via AST scan."""
+    if not pkg_dir.is_dir():
+        return None
+    normalized = target_cmd.replace("-", "_")
+    candidates = [
+        pkg_dir / f"{normalized}.py",
+        pkg_dir / f"{target_cmd}.py",
+    ]
+    checked: set[pathlib.Path] = set()
+    for cand in candidates:
+        if cand.is_file() and not cand.name.startswith("_"):
+            checked.add(cand)
+            if _ast_module_claims_bus_command(cand, target_cmd):
+                return cand.stem
+    for py_file in sorted(pkg_dir.glob("*.py"), key=lambda p: p.name):
+        if py_file in checked or py_file.name.startswith("_"):
+            continue
+        if _ast_module_claims_bus_command(py_file, target_cmd):
+            return py_file.stem
+    return None
+
+
+def _ast_cell_claims_subcommand(path: pathlib.Path, target_cmd: str) -> bool:
+    """Return True if a bus_cell defines ``register_subparser`` adding ``target_cmd``."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    except (OSError, SyntaxError):
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "register_subparser":
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute) and inner.func.attr == "add_parser":
+                    if inner.args and target_cmd in _literal_string_values(inner.args[0]):
+                        return True
+                    for kw in inner.keywords:
+                        if kw.arg == "aliases" and target_cmd in _literal_string_values(kw.value):
+                            return True
+    return False
+
+
+def _find_bus_cell_command_module(target_cmd: str, cells_dir: pathlib.Path) -> str | None:
+    """Locate the ``fractalpus.bus_cells.<stem>`` module owning ``target_cmd`` via AST scan."""
+    if not cells_dir.is_dir():
+        return None
+    for py_file in sorted(cells_dir.glob("*.py"), key=lambda p: p.name):
+        if py_file.name.startswith("_"):
+            continue
+        if _ast_cell_claims_subcommand(py_file, target_cmd):
+            return py_file.stem
+    return None
+
+
+def _register_single_subcommand(
+    sub: Any,
+    target_cmd: str,
+    bus_mod: Any,
+    bus_cells_mod: Any,
+    self_mod: Any,
+) -> bool:
+    """Lazily register only the module/cell that owns ``target_cmd``."""
+    bus_dir = _THIS_DIR.parent / "fractalpus" / "bus"
+    stem = _find_bus_command_module(target_cmd, bus_dir)
+    if stem is not None:
+        module_name = f"fractalpus.bus.{stem}"
+        captured: list[Any] = []
+        bus_mod._CAPTURE_STACK.append(captured)
+        try:
+            mod = importlib.import_module(module_name)
+        finally:
+            bus_mod._CAPTURE_STACK.pop()
+        specs = bus_mod._collect_module_specs(mod, captured, module_name, bus_dir / f"{stem}.py")
+        existing = set(getattr(sub, "choices", {}) or {})
+        for spec in specs:
+            if any(name in existing for name in spec.names):
+                continue
+            bus_mod._invoke_register(spec.register, sub, org_bus_mod=self_mod)
+            existing.update(spec.names)
+        if target_cmd in (getattr(sub, "choices", {}) or {}):
+            return True
+
+    cells_dir = _THIS_DIR.parent / "fractalpus" / "bus_cells"
+    cell_stem = _find_bus_cell_command_module(target_cmd, cells_dir)
+    if cell_stem is not None:
+        mod = bus_cells_mod.load_cell(cell_stem)
+        fn = getattr(mod, "register_subparser", None)
+        if callable(fn):
+            fn(sub, self_mod)
+        if target_cmd in (getattr(sub, "choices", {}) or {}):
+            return True
+
+    return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Portable Fractalpus Multi-Level Full-Conversation Bus",
@@ -335,8 +483,15 @@ def main() -> int:
     prev_cells_mod = bus_cells_mod.get_org_bus()
     bus_cells_mod.set_org_bus_module(self_mod)
 
-    bus_mod.register_all_bus_commands(sub, org_bus_mod=self_mod)
-    bus_cells_mod.register_all_bus_cell_commands(sub, org_bus_mod=self_mod)
+    target_cmd = _extract_cli_subcommand(sys.argv[1:])
+    registered_lazily = False
+    if target_cmd is not None:
+        registered_lazily = _register_single_subcommand(
+            sub, target_cmd, bus_mod, bus_cells_mod, self_mod
+        )
+    if not registered_lazily:
+        bus_mod.register_all_bus_commands(sub, org_bus_mod=self_mod)
+        bus_cells_mod.register_all_bus_cell_commands(sub, org_bus_mod=self_mod)
 
     args = ap.parse_args()
     if getattr(args, "cmd", None) == "watch" or (

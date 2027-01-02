@@ -572,16 +572,17 @@ def build_wheel_zipfile_offline(repo_root: Path, wheel_dir: Path) -> Path:
     if not pkg_dir.is_dir():
         raise RuntimeError(f"Missing fractalpus package directory at {pkg_dir}")
 
-    version = "0.0.0"
     pyproject = repo_root / "pyproject.toml"
-    if pyproject.is_file():
-        match = re.search(
-            r'^\s*version\s*=\s*"([^"]+)"',
-            pyproject.read_text(encoding="utf-8", errors="replace"),
-            re.MULTILINE,
-        )
-        if match:
-            version = match.group(1).strip()
+    if not pyproject.is_file():
+        raise RuntimeError(f"Missing pyproject.toml at {pyproject}")
+    match = re.search(
+        r'^\s*version\s*=\s*"([^"]+)"',
+        pyproject.read_text(encoding="utf-8", errors="replace"),
+        re.MULTILINE,
+    )
+    if not match:
+        raise RuntimeError(f"Missing [project].version in {pyproject}")
+    version = match.group(1).strip()
 
     wheel_path = wheel_dir / f"fractalpus-{version}-py3-none-any.whl"
     dist_info = f"fractalpus-{version}.dist-info"

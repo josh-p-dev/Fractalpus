@@ -108,7 +108,7 @@ Files stamped by `fractalpus init`:
 - **Universal Stack-Aware Auto-Profiler (`<3s` via `init --auto` / `stack-profile`):** Zero-config discovery across root and nested monorepo package manifests (**Python / TS / Rust / Go**), auto-wiring `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeding `merge_train.high_risk_globs` routed through `scripts/ci_router.py` and consumed by `merge_train.assess_risk`. Run `fractalpus stack-profile --summary` for a compact `<2KB` single-line JSON repo profile or `fractalpus stack-profile --pre-pr-plan` for a deterministic stack-adaptive pre-PR verification plan. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
 - **Offline-safe diagnostics (`fractalpus doctor`):** Reports detected repository binaries on `PATH` under `repo_toolchains` (`PASS`/`WARN`) and surfaces optional accelerators (`jev`, `astra`) under `accelerators` as `ready` or `degraded_offline_safe` (advisory only — never `FAIL`). Pass `--fix` to auto-fix `.ops/fractalpus.lock.json` version drift and orphaned staging directories.
 - **Capability discovery & bridges (`fractalpus discover`):** Probes agent harnesses, toolchains, and primitive gaps, and exports/checks idempotent cross-harness bridges (`--export-bridges [--harnesses codex,claude,cursor,generic] [--dry-run] [--check]`). See [`CROSS_HARNESS_DISCOVERY.md`](guide/CROSS_HARNESS_DISCOVERY.md).
-- **Flagship `models.l0` & `eco` gear defaults (`fractalpus.config.json`):** `models.l0` defaults to **`gemini-4-neon-high`**. Under `gears.eco`, `l0` routes to `gemini-4-neon-xhigh`, `l1` to `gemini-helium-medium` / `gemini-helium-high`, `l2` to `gemini-helium-low` / `gemini-helium-medium`, `l3` / `worker` to `gemini-helium-low`, `peer_sniper` to `gpt-6.3-astra` (with `models.peer_sniper_enabled: false`), and `native_verifier` to `gemini-4-neon-high`.
+- **Flagship `models.l0` & `eco` gear defaults (`fractalpus.config.json`):** Active model slugs for every tier (`l0`, `l1`, `l2`, `l3`, `l3_subagent`, `worker`, `peer_sniper`) and gear (`eco`, `cruise`, `high`, `overdrive`) live exclusively in [`../fractalpus.config.json`](../fractalpus.config.json) (and are read at runtime via `scripts/config_loader.py`). Run `fractalpus models show` or `fractalpus gear show` to inspect your resolved effective models (`models.peer_sniper_enabled: false` by default).
 
 ### 4-System Yin-Yang Keys (`OpenRouter + Jev` — `[HIGHLY RECOMMENDED]`)
 
@@ -556,18 +556,18 @@ All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.c
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `l0` | `string` | `"gemini-4-neon-high"` | Executive coordinator model (**Central Mantle** — live default in `fractalpus.config.json`) |
-| `l1` | `string` | `"gemini-helium-medium"` | Domain lead / shift lead model (**Primary Arms**) |
-| `l2` | `string` | `"gemini-helium-low"` | Coordination & execution lead model (**Sub-Branches**) |
-| `l3` | `string` | `"gemini-helium-low"` | Mode A scoped `L3` execution & verification lead model |
-| `l3_subagent` | `string` | `"gemini-helium-low"` | Default atomic subagent model spawned by `L3` (`L4` leaf) |
-| `worker` | `string` | `"gemini-helium-low"` | Default leaf `/swarm` worker model (`L4` leaf) |
-| `subagent` | `string` | `"gemini-helium-low"` | Default leaf subagent model (`L4` leaf) |
-| `peer_sniper` | `string` | `"gemini-helium-low"` | Cross-harness read-only red-team / audit peer model (`peer_sniper_enabled: false`) |
+| `l0` | `string` | `see fractalpus.config.json` | Executive coordinator model (**Central Mantle** — run `fractalpus models show`) |
+| `l1` | `string` | `see fractalpus.config.json` | Domain lead / shift lead model (**Primary Arms**) |
+| `l2` | `string` | `see fractalpus.config.json` | Coordination & execution lead model (**Sub-Branches**) |
+| `l3` | `string` | `see fractalpus.config.json` | Mode A scoped `L3` execution & verification lead model |
+| `l3_subagent` | `string` | `see fractalpus.config.json` | Default atomic subagent model spawned by `L3` (`L4` leaf) |
+| `worker` | `string` | `see fractalpus.config.json` | Default leaf `/swarm` worker model (`L4` leaf) |
+| `subagent` | `string` | `see fractalpus.config.json` | Default leaf subagent model (`L4` leaf) |
+| `peer_sniper` | `string` | `see fractalpus.config.json` | Cross-harness read-only red-team / audit peer model (`peer_sniper_enabled: false`) |
 | `peer_sniper_effort` | `enum` | `"high"` | One of `low`, `medium`, `high`, `xhigh`, `max` |
-| `allowed_l0_models` | `string[]` | `["gemini-4-neon-xhigh", "Gemini Neon (XHigh)", "Orchestrator (Neon)", "gemini-neon-xhigh", "gemini-4-neon-high", "gemini-neon-high"]` | Explicit allowlist for `L0` |
-| `allowed_child_models` | `string[]` | `["gemini-4-neon-high", "gemini-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"]` | Explicit allowlist for `L1`/`L2`/`L3`/`l3_subagent`/`worker`/`subagent` |
-| `allowed_peer_sniper_models` | `string[]` | `["gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gpt-6.3-astra"]` | Explicit allowlist for peer sniper |
+| `allowed_l0_models` | `string[]` | `see fractalpus.config.json` | Explicit allowlist for `L0` (loaded via `scripts/config_loader.py`) |
+| `allowed_child_models` | `string[]` | `see fractalpus.config.json` | Explicit allowlist for `L1`/`L2`/`L3`/`l3_subagent`/`worker`/`subagent` |
+| `allowed_peer_sniper_models` | `string[]` | `see fractalpus.config.json` | Explicit allowlist for peer sniper (loaded via `scripts/config_loader.py`) |
 | `aliases` | `object` | `{}` | Optional shorthand alias -> canonical model slug map |
 | `role_overrides` | `object` | `{}` | Level-agnostic role -> model slug or tier alias map (respecting `banned_models` and `routing.respect_role_overrides`) |
 
@@ -754,14 +754,14 @@ fractalpus preset balanced --repo /path/to/your-repo
 fractalpus preset frontier-heavy --repo /path/to/your-repo
 fractalpus preset budget-fast --repo /path/to/your-repo
 
-# Update specific tiers and/or bans atomically (defaults in fractalpus.config.json)
+# Update specific tiers and/or bans atomically (run `fractalpus models show` or read `fractalpus.config.json` for active slugs)
 fractalpus models set \
-  --l0 gemini-4-neon-high \
-  --l1 gemini-helium-medium \
-  --l2 gemini-helium-low \
-  --l3 gemini-helium-low \
-  --l3-subagent gemini-helium-low \
-  --worker gemini-helium-low \
+  --l0 <l0-model-slug> \
+  --l1 <l1-model-slug> \
+  --l2 <l2-model-slug> \
+  --l3 <l3-model-slug> \
+  --l3-subagent <subagent-model-slug> \
+  --worker <worker-model-slug> \
   --ban legacy-model
 
 # Show final merged effective configuration

@@ -110,16 +110,18 @@ def test_agent_setup_covers_six_harnesses_and_github_release_only() -> None:
     assert clone_blocks == [], f"User install docs must not use git clone blocks: {clone_blocks}"
 
 
-def test_agent_setup_model_defaults_match_live_config() -> None:
+def test_agent_setup_models_reference_canonical_config_without_shadow_literals() -> None:
     config = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
-    models = config["models"]
+    assert "models" in config
     text = AGENT_SETUP.read_text(encoding="utf-8")
 
-    for tier in ("l0", "l1", "l2", "l3", "worker"):
-        expected = models[tier]
-        row_pattern = re.compile(rf"\|\s*`{tier}`\s*\|\s*`string`\s*\|\s*`\"{re.escape(expected)}\"`\s*\|")
+    for tier in ("l0", "l1", "l2", "l3", "worker", "subagent", "peer_sniper"):
+        assert tier in config["models"], f"Missing models.{tier} in fractalpus.config.json"
+        row_pattern = re.compile(
+            rf"\|\s*`{tier}`\s*\|\s*`string`\s*\|\s*`see fractalpus\.config\.json`\s*\|"
+        )
         assert row_pattern.search(text), (
-            f"docs/AGENT-SETUP.md models.{tier} does not match live config {expected!r}"
+            f"docs/AGENT-SETUP.md models.{tier} must point to canonical fractalpus.config.json"
         )
 
 

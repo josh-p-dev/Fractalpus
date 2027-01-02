@@ -786,18 +786,22 @@ def _robocopy_mirror(
     exclude_dirs: tuple[str, ...] = tuple(sorted(RUNTIME_STATE_DIRS)),
     timeout_s: float = 30.0,
 ) -> int:
-    """Mirror ``src_dir`` into ``dst_dir`` via Windows ``robocopy /MIR /XJ /R:1 /W:0``.
+    """Mirror ``src_dir`` into ``dst_dir`` via Windows ``robocopy /MIR /XJ /MT:16 /R:1 /W:0``.
 
     Robocopy exit codes ``0..7`` indicate success (no change / copied / extras removed);
     exit codes ``>= 8`` indicate a real I/O or copy failure and raise ``OSError``.
     """
     dst_dir.mkdir(parents=True, exist_ok=True)
+    merged_excludes = tuple(
+        dict.fromkeys((*exclude_dirs, *sorted(RUNTIME_STATE_DIRS), "__pycache__"))
+    )
     cmd = [
         "robocopy",
         str(src_dir),
         str(dst_dir),
         "/MIR",
         "/XJ",
+        "/MT:16",
         "/R:1",
         "/W:0",
         "/NFL",
@@ -805,10 +809,9 @@ def _robocopy_mirror(
         "/NJH",
         "/NJS",
         "/NP",
+        "/XD",
+        *merged_excludes,
     ]
-    if exclude_dirs:
-        cmd.append("/XD")
-        cmd.extend(exclude_dirs)
     proc = subprocess.run(
         cmd,
         capture_output=True,

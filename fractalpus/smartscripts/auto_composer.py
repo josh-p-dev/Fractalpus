@@ -36,7 +36,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -48,6 +47,12 @@ from fractalpus.budget.ledger import (
     OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
 )
 from fractalpus.intel.openrouter_client import OpenRouterClient
+from fractalpus.smartscripts.composition_dag_hygiene import (
+    CompositionCycleError,
+    assert_composition_acyclic,
+    persist_composition_manifest,
+    reconcile_compositions_dir,
+)
 from fractalpus.smartscripts.jev_s1_adapter import (
     ConformalGate,
     JevQuestionPack,
@@ -80,7 +85,9 @@ __all__ = [
     "AUTO_COMPOSER_SCHEMA_VERSION",
     "HOSTED_JEV_MODEL_ID",
     "OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL",
+    "CompositionCycleError",
     "_validate_save_slug",
+    "assert_composition_acyclic",
     "build_plan_depot_expr",
     "compose_goal",
     "compose_motifs_to_smartscript_v2",
@@ -89,6 +96,8 @@ __all__ = [
     "execute_plan_via_ssdepot",
     "infer_goal_ports",
     "load_crystallized_composition",
+    "persist_composition_manifest",
+    "reconcile_compositions_dir",
     "seal_smartscript_manifest",
     "synthesize_jev_question_pack",
     "validate_manifest_via_ssdepot",
@@ -1382,63 +1391,43 @@ def crystallize_composition(
         raise ValueError("plan must be a CompositionPlan or mapping")  # noqa: TRY004
 
     _validate_manifest_dag(manifest)
-    from fractalpus.smartscripts.composition_dag_hygiene import would_introduce_cycle
 
     comp_dir = Path(store_dir) / "compositions"
-    has_cycle, cycle_violations = would_introduce_cycle(
+    assert_composition_acyclic(
         comp_dir,
         manifest,
         exclude_filename=f"{slug}.smartscript.json" if overwrite else None,
     )
-    if has_cycle:
-        raise ValueError(
-            f"Composition {slug!r} would introduce cycle(s) in {comp_dir}: "
-            f"{', '.join(cycle_violations)}"
-        )
     manifest.setdefault("expr", build_plan_depot_expr(manifest))
     depot_check = validate_manifest_via_ssdepot(manifest)
     if depot_check.get("calls_ssdepot") and not depot_check.get("ok"):
         raise ValueError(f"ssdepot manifest validation denied: {depot_check.get('errors')}")
     manifest = seal_smartscript_manifest(manifest)
 
-    target = _composition_manifest_path(slug, store_dir)
-    if target.exists() and not overwrite:
-        raise FileExistsError(
-            f"Composition {slug!r} already exists at {target}; pass overwrite=True to replace it."
-        )
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{slug}.",
-        suffix=".tmp",
-        dir=str(target.parent),
+    return persist_composition_manifest(
+        comp_dir,
+        f"{slug}.smartscript.json",
+        manifest,
+        overwrite=overwrite,
     )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(serialized)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return target
 
 
 def load_crystallized_composition(
     save_as: str,
     *,
     store_dir: Path | str = ".ops/smartscripts",
+    auto_reconcile: bool = True,
 ) -> dict[str, Any]:
-    """Load and validate a previously crystallized ``smartscript.v2`` composition."""
+    """Load and validate a previously crystallized ``smartscript.v2`` composition.
+
+    When *auto_reconcile* is True (default), idempotently reconciles any
+    cyclic composition manifests in ``<store_dir>/compositions`` before
+    returning the loaded manifest so stale cycles are deterministically
+    quarantined to ``0`` cycles.
+    """
+    comp_dir = Path(store_dir) / "compositions"
+    if auto_reconcile and comp_dir.is_dir():
+        reconcile_compositions_dir(comp_dir)
     target = _composition_manifest_path(save_as, store_dir)
     if not target.is_file():
         raise FileNotFoundError(f"Crystallized composition not found: {target}")

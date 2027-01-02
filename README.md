@@ -360,7 +360,7 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 | **Bundled Skills** | `48` (`16` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `92` | `scripts/*.py` |
-| **Core Python Modules** | `2307` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `2309` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `109` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `13` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |

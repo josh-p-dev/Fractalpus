@@ -38,7 +38,7 @@ __all__ = [
     "audit_pack_reachability",
 ]
 
-PACK_FORMATS: frozenset[str] = frozenset({"compiled_skill", "declarative_v2", "ops_pack"})
+PACK_FORMATS: frozenset[str] = frozenset({"compiled_skill", "declarative_v2", "ops_pack", "depot_uri"})
 DORMANCY_STATES: frozenset[str] = frozenset(
     {"active", "runnable_dormant", "broken", "quarantined"}
 )
@@ -193,6 +193,8 @@ class UnifiedSmartScriptDispatcher:
         compiled_runner: Callable[[str, dict[str, Any], bool], Any] | None = None,
         declarative_runner: Callable[[PackDescriptor, dict[str, Any], bool], Any] | None = None,
         ops_runner: Callable[[str, dict[str, Any], bool], Any] | None = None,
+        depot_harness_adapter: Any | None = None,
+        depot_runner: Callable[[str, dict[str, Any], bool], Any] | None = None,
         discover_builtins: bool | None = None,
     ) -> None:
         self.store_dir = Path(store_dir)
@@ -204,6 +206,8 @@ class UnifiedSmartScriptDispatcher:
         self._compiled_runner = compiled_runner
         self._declarative_runner = declarative_runner
         self._ops_runner = ops_runner
+        self._depot_harness_adapter = depot_harness_adapter
+        self._depot_runner = depot_runner
         self._explicit_aliases: dict[str, str] = {
             str(k).strip(): str(v).strip()
             for k, v in (aliases or {}).items()
@@ -367,6 +371,15 @@ class UnifiedSmartScriptDispatcher:
                     current = desc.alias_of.strip()
                     continue
                 return desc, ""
+            if current.startswith("depot://"):
+                return (
+                    PackDescriptor(
+                        pack_id=current,
+                        pack_format="depot_uri",
+                        source="depot_harness_bridge",
+                    ),
+                    "",
+                )
             return None, f"unknown pack_id: {pack_id!r}"
 
     def _emit_receipt(self, receipt: UnifiedDispatchReceipt, *, persist: bool) -> UnifiedDispatchReceipt:
@@ -563,6 +576,18 @@ class UnifiedSmartScriptDispatcher:
             if dry_run:
                 kwargs.setdefault("dry_run", True)
             return run_ops_pack_skill(desc.pack_id, **kwargs)
+
+        if desc.pack_format == "depot_uri":
+            if self._depot_runner is not None:
+                return self._depot_runner(desc.pack_id, run_inputs, dry_run)
+            from fractalpus.smartscripts.depot_harness_bridge import dispatch_depot_uri
+
+            return dispatch_depot_uri(
+                desc.pack_id,
+                run_inputs,
+                dry_run=dry_run,
+                harness_adapter=self._depot_harness_adapter,
+            )
 
         raise ValueError(f"Unsupported pack_format: {desc.pack_format!r}")
 

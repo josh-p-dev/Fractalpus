@@ -1,21 +1,17 @@
-"""Pure-stdlib release train FSM, version sync, SLSA-style attestation, and cold canary."""
+"""Pure-stdlib release train FSM, version sync, SLSA-style attestation, and cold canary.
+
+Thin facade delegating cohesive implementation slices to
+``fractalpus.release_train.compat_cells.*`` while preserving 100% symbol parity
+and facade-level monkeypatch compatibility.
+"""
 
 from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
-import json
 import os
-import random
 import re
-import shutil
 import subprocess
-import sys
-import tempfile
-import threading
-import time
-import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -32,6 +28,21 @@ WINDOWS_STANDALONE_ASSETS: dict[str, str] = {}
 resolve_release_asset_urls: Any = None
 verify_installed_binaries: Any = None
 verify_release_binary_manifest: Any = None
+from fractalpus.release_train.compat_cells import (
+    canary_and_gates as _canary_gates,
+)
+from fractalpus.release_train.compat_cells import (
+    controller_phases as _ctrl_phases,
+)
+from fractalpus.release_train.compat_cells import (
+    controller_runner as _ctrl_runner,
+)
+from fractalpus.release_train.compat_cells import (
+    lock_and_fs as _lock_fs,
+)
+from fractalpus.release_train.compat_cells import (
+    status_collector as _status_cell,
+)
 from fractalpus.strangler_cells import compat_shim_retired_helpers as _cs_helpers
 from fractalpus.strangler_cells import release_and_composer_helpers as _rc_helpers
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -54,6 +65,8 @@ def resolve_native_blood_asset_name(
 ) -> str | None:
     """Resolve the platform-specific native Blood binary asset name, or ``None``."""
     return _rc_helpers.resolve_native_blood_asset_name(system=system, machine=machine)
+
+
 PYPROJECT_VERSION_RE = re.compile(
     r'(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?^version\s*=\s*")([^"]+)(")',
     re.MULTILINE,
@@ -149,59 +162,23 @@ def validate_semver(version: str) -> str:
     return version
 
 
-_RETRYABLE_WINDOWS_REPLACE_ERRORS = frozenset({5, 32})
+_RETRYABLE_WINDOWS_REPLACE_ERRORS = _lock_fs.RETRYABLE_WINDOWS_REPLACE_ERRORS
 
 
 def _is_retryable_windows_replace_error(exc: OSError) -> bool:
-    winerror = getattr(exc, "winerror", None)
-    if winerror is not None:
-        return winerror in _RETRYABLE_WINDOWS_REPLACE_ERRORS
-    return isinstance(exc, PermissionError)
+    return _lock_fs.is_retryable_windows_replace_error(exc)
 
 
 def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-        if not handle:
-            return False
-        try:
-            exit_code = ctypes.c_ulong()
-            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return exit_code.value == 259  # STILL_ACTIVE
-            return True
-        finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except OSError:
-        return False
+    return _lock_fs.pid_is_alive(pid)
 
 
 def _format_release_train_lock_holder(meta_path: Path) -> str:
     """Return holder diagnostics including dead-PID stale lock detection."""
-    try:
-        data = json.loads(meta_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            pid = data.get("pid", "unknown")
-            thread_id = data.get("thread_id", "unknown")
-            holder_caller = data.get("holder_caller", "unknown")
-            acquired = data.get("acquired_utc", "unknown")
-            stale_note = ""
-            if isinstance(pid, int) and not _pid_is_alive(pid):
-                stale_note = " [stale: dead_pid]"
-            return (
-                f"pid={pid}{stale_note}, thread_id={thread_id}, "
-                f"holder_caller={holder_caller}, acquired_utc={acquired}"
-            )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        pass
-    return "unknown"
+    return _lock_fs.format_release_train_lock_holder(
+        meta_path,
+        pid_is_alive_fn=_pid_is_alive,
+    )
 
 
 @contextmanager
@@ -213,123 +190,25 @@ def release_train_lock(
     holder_caller: str | None = None,
 ) -> Iterator[Path]:
     """OS byte-0 lock on ``release_train.lock`` with structured holder metadata and zero fd leaks."""
-    ops_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = ops_dir / "release_train.lock"
-    meta_path = ops_dir / "release_train.lock.meta"
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
-    sleep_step = max(0.005, float(poll_interval_s))
-    resolved_caller = (
-        str(holder_caller).strip()
-        if holder_caller
-        else f"release_train:{threading.current_thread().name}"
-    )
-    acquired = False
-
-    with lock_path.open("a+b") as lock:
-        fd = lock.fileno()
-        try:
-            os.set_inheritable(fd, False)
-        except OSError:
-            pass
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    lock.seek(0)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except OSError as exc:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    holder = _format_release_train_lock_holder(meta_path)
-                    raise OSError(
-                        f"release_train.lock unavailable in {ops_dir} "
-                        f"(held by {holder}), retry later"
-                    ) from exc
-                time.sleep(min(sleep_step, remaining))
-
-        try:
-            payload = json.dumps(
-                {
-                    "pid": os.getpid(),
-                    "thread_id": threading.get_ident(),
-                    "holder_caller": resolved_caller,
-                    "acquired_utc": _utc_now_iso(),
-                }
-            )
-            tmp_meta = ops_dir / f"release_train.lock.meta.{os.getpid()}.{threading.get_ident()}.tmp"
-            try:
-                tmp_meta.write_text(payload, encoding="utf-8")
-                for attempt in range(8):
-                    try:
-                        os.replace(tmp_meta, meta_path)
-                        break
-                    except OSError as exc:
-                        if not _is_retryable_windows_replace_error(exc) or attempt >= 7:
-                            raise
-                        time.sleep(min(0.2, 0.01 * (2**attempt) * (0.5 + random.random())))
-            except OSError:
-                try:
-                    tmp_meta.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            yield lock_path
-        finally:
-            if acquired:
-                try:
-                    meta_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        lock.seek(0)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(lock, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-    if acquired:
-        try:
-            lock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    with _lock_fs.release_train_lock_impl(
+        ops_dir,
+        timeout_s=timeout_s,
+        poll_interval_s=poll_interval_s,
+        holder_caller=holder_caller,
+        utc_now_iso_fn=_utc_now_iso,
+        format_holder_fn=_format_release_train_lock_holder,
+        is_retryable_fn=_is_retryable_windows_replace_error,
+    ) as lock_path:
+        yield lock_path
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
     """Atomically write UTF-8 text using a sibling temp file + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+    _lock_fs.atomic_write_text(path, content)
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _lock_fs.sha256_file(path)
 
 
 def _check_markdown_fences(path: Path) -> dict[str, Any]:
@@ -339,45 +218,18 @@ def _check_markdown_fences(path: Path) -> dict[str, Any]:
 
 def _verify_wheel_zero_runtime_deps(wheel_path: Path) -> None:
     """Inspect wheel .dist-info/METADATA and fail closed on non-extra Requires-Dist."""
-    with zipfile.ZipFile(wheel_path, "r") as zf:
-        metadata_names = [
-            name for name in zf.namelist() if name.endswith(".dist-info/METADATA")
-        ]
-        if not metadata_names:
-            raise RuntimeError(f"Missing .dist-info/METADATA in {wheel_path.name}")
-        metadata_text = zf.read(metadata_names[0]).decode("utf-8", errors="replace")
-    runtime_deps: list[str] = []
-    for line in metadata_text.splitlines():
-        if line.lower().startswith("requires-dist:") and "extra ==" not in line:
-            runtime_deps.append(line.split(":", 1)[1].strip())
-    if runtime_deps:
-        raise RuntimeError(
-            f"Wheel {wheel_path.name} has non-extra runtime dependencies: {runtime_deps}"
-        )
+    _lock_fs.verify_wheel_zero_runtime_deps(wheel_path)
 
 
-_CANARY_STRIPPED_ENV_VARS: tuple[str, ...] = (
-    "CONDA_PREFIX",
-    "CONDA_DEFAULT_ENV",
-    "CONDA_PYTHON_EXE",
-    "CONDA_SHLVL",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONSTARTUP",
-    "PYTHONUSERBASE",
-    "PIP_REQUIRE_VIRTUALENV",
-    "__PYVENV_LAUNCHER__",
-)
+_CANARY_STRIPPED_ENV_VARS: tuple[str, ...] = _canary_gates.CANARY_STRIPPED_ENV_VARS
 
 
 def _norm_dir_key(raw: str | os.PathLike[str]) -> str:
-    return os.path.normcase(os.path.abspath(str(raw))).rstrip("\\/")
+    return _canary_gates.norm_dir_key(raw)
 
 
 def _is_same_or_subpath(candidate: str, root: str) -> bool:
-    if not candidate or not root:
-        return False
-    return candidate == root or candidate.startswith(root + os.sep)
+    return _canary_gates.is_same_or_subpath(candidate, root)
 
 
 def _build_canary_env(
@@ -387,91 +239,14 @@ def _build_canary_env(
     *,
     base_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build an isolated env for cold-canary smoke checks.
-
-    Prevents host Python/conda installations on PATH or in environment variables
-    from triggering false ``python_version_split_brain`` failures in
-    ``fractalpus doctor`` while keeping OS/CLI tools such as ``git`` and ``gh``
-    resolvable.
-    """
-    canary_env = dict(os.environ if base_env is None else base_env)
-
-    # Capture host Python/conda roots before stripping env vars.
-    host_py_roots: set[str] = set()
-    for key in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME"):
-        val = canary_env.get(key, "").strip()
-        if val:
-            host_py_roots.add(_norm_dir_key(val))
-    for key, val in canary_env.items():
-        if key.upper().startswith("CONDA_PREFIX") and val.strip():
-            host_py_roots.add(_norm_dir_key(val.strip()))
-
-    host_exe_dir = Path(sys.executable).parent
-    if str(host_exe_dir):
-        host_py_roots.add(_norm_dir_key(host_exe_dir))
-    _posix_sys_prefixes = {"/", "/usr", "/usr/local", "/bin"}
-    for prefix in (sys.prefix, sys.base_prefix):
-        if not prefix:
-            continue
-        norm_prefix = _norm_dir_key(prefix)
-        if os.name != "nt" and norm_prefix in _posix_sys_prefixes:
-            continue
-        host_py_roots.add(norm_prefix)
-
-    # Strip host Python-activating env vars.
-    for key in _CANARY_STRIPPED_ENV_VARS:
-        canary_env.pop(key, None)
-    for key in [k for k in canary_env if k.upper().startswith("CONDA_PREFIX")]:
-        canary_env.pop(key, None)
-
-    canary_env["HOME"] = str(canary_home)
-    canary_env["USERPROFILE"] = str(canary_home)
-    canary_env["APPDATA"] = str(canary_home / "AppData" / "Roaming")
-    canary_env["LOCALAPPDATA"] = str(canary_home / "AppData" / "Local")
-    canary_env["FRACTALPUS_REGISTRY_PATH"] = str(canary_home / "registry.json")
-    canary_env["VIRTUAL_ENV"] = str(venv_dir)
-    canary_env["PYTHONNOUSERSITE"] = "1"
-
-    # Filter PATH: prepend canary bin_dir and drop host Python/conda dirs.
-    # Retain directories hosting git/gh when they are outside explicit host
-    # Python/conda roots (e.g. /usr/bin on POSIX or Program Files\Git\cmd on NT).
-    path_key = "PATH"
-    for k in canary_env:
-        if k.lower() == "path":
-            path_key = k
-            break
-    orig_path = canary_env.get(path_key, "")
-    py_names = ("python.exe", "python3.exe") if os.name == "nt" else ("python", "python3")
-    tool_names = ("git.exe", "gh.exe") if os.name == "nt" else ("git", "gh")
-
-    filtered_entries: list[str] = [str(bin_dir)]
-    seen_entries: set[str] = {_norm_dir_key(bin_dir)}
-    for raw_entry in orig_path.split(os.pathsep):
-        entry = raw_entry.strip()
-        if not entry:
-            continue
-        norm_entry = _norm_dir_key(entry)
-        if norm_entry in seen_entries:
-            continue
-        if any(_is_same_or_subpath(norm_entry, root) for root in host_py_roots):
-            continue
-        entry_path = Path(entry)
-        if entry_path.is_dir():
-            has_python = any((entry_path / name).is_file() for name in py_names)
-            if has_python:
-                has_tool = any((entry_path / name).is_file() for name in tool_names)
-                if not has_tool:
-                    continue
-        seen_entries.add(norm_entry)
-        filtered_entries.append(entry)
-
-    canary_env[path_key] = os.pathsep.join(filtered_entries)
-    return canary_env
+    """Build an isolated env for cold-canary smoke checks."""
+    return _canary_gates.build_canary_env(
+        venv_dir, bin_dir, canary_home, base_env=base_env
+    )
 
 
 def _tail(text: str, max_lines: int = 12) -> str:
-    lines = (text or "").splitlines()
-    return "\n".join(lines[-max_lines:])
+    return _canary_gates.tail_text(text, max_lines=max_lines)
 
 
 def run_clean_room_acceptance_gate(
@@ -482,101 +257,14 @@ def run_clean_room_acceptance_gate(
     timeout: float = 300.0,
 ) -> dict[str, Any]:
     """Run ``scripts/clean_room_acceptance.py`` fail-closed against a built wheel."""
-    wheel = Path(wheel_path).resolve()
-    if not wheel.is_file():
-        raise RuntimeError(f"Clean-room acceptance gate missing wheel: {wheel}")
-
-    candidates: list[Path] = []
-    if repo_root is not None:
-        candidates.append(Path(repo_root).resolve() / "scripts" / "clean_room_acceptance.py")
-    candidates.append(Path(__file__).resolve().parent.parent.parent / "scripts" / "clean_room_acceptance.py")
-    script_path = next((p for p in candidates if p.is_file()), None)
-    if script_path is None:
-        raise RuntimeError(
-            "Clean-room acceptance gate script missing: scripts/clean_room_acceptance.py"
-        )
-
-    exec_fn = runner or _default_runner
-    with tempfile.TemporaryDirectory(prefix="fractalpus-clean-room-gate-") as tmp:
-        report_path = Path(tmp) / "clean_room_report.json"
-        cmd = [
-            sys.executable,
-            "-B",
-            str(script_path),
-            "--wheel",
-            str(wheel),
-            "--mode",
-            "mechanistic",
-            "--live",
-            "--strict-release-gate",
-            "--out",
-            str(report_path),
-        ]
-        if exec_fn is _default_runner:
-            try:
-                res = _default_runner(cmd, str(wheel.parent), timeout=timeout)
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(
-                    f"Clean-room acceptance gate timed out after {timeout}s: {exc}"
-                ) from exc
-        else:
-            res = exec_fn(cmd, str(wheel.parent))
-
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"Clean-room acceptance gate failed (exit={res.returncode}): "
-                f"{res.stderr.strip() or res.stdout.strip()}"
-            )
-        if not report_path.is_file():
-            raise RuntimeError(
-                f"Clean-room acceptance gate did not produce report at {report_path}"
-            )
-        try:
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(
-                f"Clean-room acceptance gate produced invalid JSON report: {exc}"
-            ) from exc
-        if not isinstance(report, dict):
-            raise TypeError(
-                "Clean-room acceptance gate report must be a JSON object"
-            )
-
-        skipped = int(report.get("skipped_count", 0))
-        unobserved = int(report.get("unobserved_count", 0))
-        for group_name in ("fault_injection_results", "live_results"):
-            items = report.get(group_name)
-            if isinstance(items, list):
-                for entry in items:
-                    if not isinstance(entry, dict):
-                        continue
-                    status_val = str(entry.get("status", "")).strip().lower()
-                    if status_val != "passed":
-                        raise RuntimeError(
-                            f"Clean-room acceptance gate fail-closed on {group_name} "
-                            f"{entry.get('name', 'unknown')}: status={entry.get('status')!r}"
-                        )
-        if (
-            report.get("overall_pass") is not True
-            or report.get("gate_passed") is not True
-            or skipped != 0
-            or unobserved != 0
-        ):
-            raise RuntimeError(
-                "Clean-room acceptance gate failed closed "
-                f"(overall_pass={report.get('overall_pass')!r}, "
-                f"gate_passed={report.get('gate_passed')!r}, "
-                f"skipped={skipped}, unobserved={unobserved})"
-            )
-        return {
-            "ok": True,
-            "script": str(script_path),
-            "wheel": str(wheel),
-            "skipped_count": skipped,
-            "unobserved_count": unobserved,
-            "gate_passed": True,
-            "overall_pass": True,
-        }
+    return _canary_gates.run_clean_room_acceptance_gate_impl(
+        wheel_path,
+        repo_root=repo_root,
+        runner=runner,
+        timeout=timeout,
+        default_runner_fn=_default_runner,
+        fallback_repo_root=Path(__file__).resolve().parent.parent.parent,
+    )
 
 
 def run_organ_wiring_preflight(
@@ -585,133 +273,15 @@ def run_organ_wiring_preflight(
     target_sha: str | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
-    """Run ``organ_activation_audit --strict-wiring`` against the immutable candidate checkout.
-
-    Fails closed when ``fractalpus/organ_activation_audit.py`` is missing, fails to run,
-    returns invalid JSON, or reports ``ok != True``. When ``target_sha`` is provided, creates
-    a temporary detached worktree for that exact commit and runs the audit in an isolated
-    subprocess with ``PYTHONPATH`` pinned to the candidate checkout so host packages cannot
-    shadow the candidate code.
-    """
-    root = Path(repo_root).resolve()
-    temp_wt: Path | None = None
-    audit_root = root
-    try:
-        if target_sha:
-            wt_dir = Path(tempfile.mkdtemp(prefix="fractalpus-preflight-wt-"))
-            add_res = _run_git(
-                root,
-                ["worktree", "add", "--detach", str(wt_dir), target_sha],
-                timeout=DEFAULT_SUBPROCESS_TIMEOUT,
-            )
-            if add_res.returncode != 0:
-                shutil.rmtree(wt_dir, ignore_errors=True)
-                return {
-                    "ok": False,
-                    "ran": False,
-                    "target_sha": target_sha,
-                    "reason": (
-                        f"preflight_worktree_failed:"
-                        f"{(add_res.stderr or add_res.stdout).strip()}"
-                    ),
-                    "failing_organs": [],
-                }
-            temp_wt = wt_dir
-            audit_root = wt_dir
-
-        organ_audit_script = audit_root / "fractalpus" / "organ_activation_audit.py"
-        if not organ_audit_script.is_file():
-            return {
-                "ok": False,
-                "ran": False,
-                "target_sha": target_sha,
-                "reason": "organ_activation_audit_missing",
-                "failing_organs": [],
-            }
-
-        sub_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in {"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
-        }
-        sub_env["PYTHONPATH"] = str(audit_root)
-        sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        cmd = [
-            sys.executable,
-            "-B",
-            "-m",
-            "fractalpus.organ_activation_audit",
-            "--repo",
-            str(audit_root),
-            "--strict-wiring",
-            "--no-init",
-            "--json",
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(audit_root),
-                env=sub_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-                **windows_silent_subprocess_kwargs(),
-            )
-        except subprocess.TimeoutExpired:
-            return {
-                "ok": False,
-                "ran": True,
-                "target_sha": target_sha,
-                "reason": f"organ_activation_audit_timeout:{timeout}s",
-                "failing_organs": [],
-            }
-        except OSError as exc:
-            return {
-                "ok": False,
-                "ran": False,
-                "target_sha": target_sha,
-                "reason": f"organ_activation_audit_exec_error:{exc}",
-                "failing_organs": [],
-            }
-
-        raw_stdout = (proc.stdout or "").strip()
-        parsed: dict[str, Any] | None = None
-        if raw_stdout:
-            try:
-                candidate = json.loads(raw_stdout)
-                if isinstance(candidate, dict):
-                    parsed = candidate
-            except json.JSONDecodeError:
-                parsed = None
-
-        if parsed is None:
-            detail = (proc.stderr or raw_stdout or f"rc={proc.returncode}").strip()
-            return {
-                "ok": False,
-                "ran": True,
-                "target_sha": target_sha,
-                "reason": f"organ_activation_audit_invalid_output:{detail[:240]}",
-                "failing_organs": [],
-            }
-
-        ok = proc.returncode == 0 and bool(parsed.get("ok"))
-        failing = list(parsed.get("failing_organs") or [])
-        return {
-            "ok": ok,
-            "ran": True,
-            "target_sha": target_sha,
-            "summary": parsed.get("summary"),
-            "failing_organs": failing,
-            "reason": "ok" if ok else f"organ_wiring_failed:{failing or proc.returncode}",
-        }
-    finally:
-        if temp_wt is not None:
-            _run_git(root, ["worktree", "remove", "--force", str(temp_wt)])
-            _run_git(root, ["worktree", "prune"])
-            shutil.rmtree(temp_wt, ignore_errors=True)
+    """Run ``organ_activation_audit --strict-wiring`` against the immutable candidate checkout."""
+    return _canary_gates.run_organ_wiring_preflight_impl(
+        repo_root,
+        target_sha=target_sha,
+        timeout=timeout,
+        default_timeout=DEFAULT_SUBPROCESS_TIMEOUT,
+        run_git_fn=_run_git,
+        subprocess_kwargs_fn=windows_silent_subprocess_kwargs,
+    )
 
 
 class ReleaseTrainController:
@@ -851,652 +421,55 @@ class ReleaseTrainController:
 
     def _recover_abandoned_release_branch(self) -> None:
         """Remove an abandoned automated release branch/worktree only when origin confirms tag absence."""
-        branch_ref = f"refs/heads/{self.release_branch}"
-        has_local = self._run_cmd(
-            ["git", "show-ref", "--verify", "--quiet", branch_ref],
-            cwd=self.repo_root,
-        )
-        if has_local.returncode != 0:
-            return
-        remote_tag = self._run_cmd(
-            ["git", "ls-remote", "--tags", "origin", f"refs/tags/{self.tag}"],
-            cwd=self.repo_root,
-        )
-        # Fail-closed: require a successful remote query confirming the tag does not exist.
-        if remote_tag.returncode != 0 or remote_tag.stdout.strip():
-            return
-        temp_root = Path(tempfile.gettempdir()).resolve()
-        expected_prefix = f"fractalpus-rel-{self.config.version}-"
-        wt_list = self._run_cmd(
-            ["git", "worktree", "list", "--porcelain"],
-            cwd=self.repo_root,
-        )
-        found_managed_temp = False
-        if wt_list.returncode == 0 and wt_list.stdout:
-            current_wt: str | None = None
-            for line in wt_list.stdout.splitlines():
-                if line.startswith("worktree "):
-                    current_wt = line[len("worktree ") :].strip()
-                elif line.strip() == f"branch {branch_ref}" and current_wt:
-                    wt_path = Path(current_wt).resolve()
-                    is_managed_temp = (
-                        wt_path.parent == temp_root
-                        and wt_path.name.startswith(expected_prefix)
-                    )
-                    if not is_managed_temp:
-                        # Never delete a developer's own worktree.
-                        return
-                    found_managed_temp = True
-                    self._run_cmd(
-                        ["git", "worktree", "remove", "--force", current_wt],
-                        cwd=self.repo_root,
-                    )
-                    current_wt = None
-                elif not line.strip():
-                    current_wt = None
-        if not found_managed_temp:
-            # Require positive evidence of automated release-train ownership before deleting the branch.
-            return
-        self._run_cmd(["git", "worktree", "prune"], cwd=self.repo_root)
-        self._run_cmd(["git", "branch", "-D", self.release_branch], cwd=self.repo_root)
-        self._record_event(
-            "recover_abandoned_release_branch",
-            f"Recovered abandoned local branch {self.release_branch} (tag {self.tag} absent on origin)",
-        )
+        _ctrl_phases.recover_abandoned_release_branch(self)
 
     def cut_branch(self) -> str:
         """Resolve base_ref and prepare an isolated release worktree without touching main."""
-        validate_semver(self.config.version)
-        rev = self._run_cmd(
-            ["git", "rev-parse", "--verify", f"{self.config.base_ref}^{{commit}}"],
-            cwd=self.repo_root,
+        return _ctrl_phases.cut_branch(
+            self,
+            validate_semver_fn=validate_semver,
+            branch_cut_state=ReleaseState.BRANCH_CUT,
         )
-        if rev.returncode != 0 or not rev.stdout.strip():
-            raise RuntimeError(
-                f"Failed to resolve base_ref '{self.config.base_ref}': {rev.stderr.strip()}"
-            )
-        self.commit_sha = rev.stdout.strip()
-        if not self.config.dry_run:
-            self._recover_abandoned_release_branch()
-        wt_dir = Path(tempfile.mkdtemp(prefix=f"fractalpus-rel-{self.config.version}-"))
-        if self.config.dry_run:
-            cmd = ["git", "worktree", "add", "--detach", str(wt_dir), self.commit_sha]
-        else:
-            cmd = [
-                "git",
-                "worktree",
-                "add",
-                "-b",
-                self.release_branch,
-                str(wt_dir),
-                self.commit_sha,
-            ]
-        wt_res = self._run_cmd(cmd, cwd=self.repo_root)
-        if wt_res.returncode != 0:
-            shutil.rmtree(wt_dir, ignore_errors=True)
-            raise RuntimeError(
-                f"Failed to create isolated release worktree: {wt_res.stderr.strip()}"
-            )
-        self.worktree_path = wt_dir
-        if not self.config.dry_run:
-            self._created_branch = True
-        self.state = ReleaseState.BRANCH_CUT
-        self._record_event(
-            "cut_branch",
-            f"Prepared isolated worktree at {wt_dir} ({'dry-run detached' if self.config.dry_run else self.release_branch})",
-            commit_sha=self.commit_sha,
-        )
-        return self.commit_sha
 
     def sync_versions(self) -> dict[str, Any]:
         """Atomically sync pyproject.toml and plugin.json versions and validate CHANGELOG.md."""
-        version = validate_semver(self.config.version)
-        root = self._active_root()
-
-        pyproject_path = root / "pyproject.toml"
-        if not pyproject_path.exists():
-            raise FileNotFoundError(f"Missing pyproject.toml at {pyproject_path}")
-        pyproject_text = pyproject_path.read_text(encoding="utf-8")
-        new_pyproject, count = PYPROJECT_VERSION_RE.subn(
-            rf"\g<1>{version}\g<3>",
-            pyproject_text,
-            count=1,
+        return _ctrl_phases.sync_versions(
+            self,
+            validate_semver_fn=validate_semver,
+            pyproject_version_re=PYPROJECT_VERSION_RE,
+            atomic_write_text_fn=_atomic_write_text,
+            version_bump_state=ReleaseState.VERSION_BUMP,
         )
-        if count != 1:
-            raise ValueError("Could not locate [project].version in pyproject.toml")
-        _atomic_write_text(pyproject_path, new_pyproject)
-
-        plugin_path = root / "plugin.json"
-        if not plugin_path.exists():
-            raise FileNotFoundError(f"Missing plugin.json at {plugin_path}")
-        plugin_data = json.loads(plugin_path.read_text(encoding="utf-8"))
-        plugin_data["version"] = version
-        _atomic_write_text(
-            plugin_path,
-            json.dumps(plugin_data, indent=2, ensure_ascii=False) + "\n",
-        )
-
-        changelog_path = root / "CHANGELOG.md"
-        if not changelog_path.exists():
-            raise FileNotFoundError(f"Missing CHANGELOG.md at {changelog_path}")
-        changelog_text = changelog_path.read_text(encoding="utf-8")
-        section_header = f"## [{version}]"
-        notes_drafted = False
-        if section_header not in changelog_text:
-            if not self.config.draft_notes:
-                raise ValueError(
-                    f"CHANGELOG.md is missing '{section_header}' and draft_notes=False."
-                )
-            log_res = self._run_cmd(
-                ["git", "log", "-n", "15", "--pretty=format:- %s (%h)"],
-                cwd=root,
-            )
-            commits = log_res.stdout.strip() or "- Release maintenance updates."
-            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            draft_block = (
-                f"\n{section_header} - {today}\n\n"
-                f"### Changed\n{commits}\n"
-            )
-            if "## [Unreleased]" in changelog_text:
-                changelog_text = changelog_text.replace(
-                    "## [Unreleased]",
-                    f"## [Unreleased]{draft_block}",
-                    1,
-                )
-            else:
-                changelog_text = changelog_text.rstrip() + "\n" + draft_block
-            _atomic_write_text(changelog_path, changelog_text)
-            notes_drafted = True
-
-        living_docs_script = root / "scripts" / "sync_living_docs.py"
-        living_docs_synced = False
-        if living_docs_script.is_file():
-            sync_res = self._run_cmd(
-                [
-                    sys.executable,
-                    "-B",
-                    str(living_docs_script),
-                    "--write",
-                    "--repo-root",
-                    str(root),
-                    "--expected-version",
-                    version,
-                ],
-                cwd=root,
-            )
-            if sync_res.returncode != 0:
-                detail = sync_res.stderr.strip() or sync_res.stdout.strip()
-                raise RuntimeError(
-                    f"sync_living_docs.py --write failed (rc={sync_res.returncode}): {detail}"
-                )
-            verify_res = self._run_cmd(
-                [
-                    sys.executable,
-                    "-B",
-                    str(living_docs_script),
-                    "--check",
-                    "--repo-root",
-                    str(root),
-                    "--expected-version",
-                    version,
-                ],
-                cwd=root,
-            )
-            if verify_res.returncode != 0:
-                detail = verify_res.stderr.strip() or verify_res.stdout.strip()
-                raise RuntimeError(
-                    f"sync_living_docs.py --check failed (rc={verify_res.returncode}): {detail}"
-                )
-            living_docs_synced = True
-
-        hygiene_script = root / "scripts" / "check_public_hygiene.py"
-        hygiene_checked = False
-        if hygiene_script.is_file():
-            hygiene_res = self._run_cmd(
-                [
-                    sys.executable,
-                    "-B",
-                    str(hygiene_script),
-                    "--repo",
-                    str(root),
-                    "--strict",
-                ],
-                cwd=root,
-                timeout=300.0,
-            )
-            if hygiene_res.returncode != 0:
-                detail = hygiene_res.stderr.strip() or hygiene_res.stdout.strip()
-                raise RuntimeError(
-                    f"check_public_hygiene.py --strict failed (rc={hygiene_res.returncode}): {detail}"
-                )
-            hygiene_checked = True
-
-        if not self.config.dry_run:
-            stage_cmd = (
-                ["git", "add", "-u"]
-                if living_docs_synced
-                else ["git", "add", "pyproject.toml", "plugin.json", "CHANGELOG.md"]
-            )
-            stage_res = self._run_cmd(stage_cmd, cwd=root)
-            if stage_res.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to stage version bump files: {stage_res.stderr.strip()}"
-                )
-            diff_res = self._run_cmd(["git", "diff", "--cached", "--quiet"], cwd=root)
-            if diff_res.returncode != 0:
-                commit_res = self._run_cmd(
-                    ["git", "commit", "-m", f"chore(release): bump version to {version}"],
-                    cwd=root,
-                )
-                if commit_res.returncode != 0:
-                    raise RuntimeError(
-                        f"Failed to commit version bump: {commit_res.stderr.strip() or commit_res.stdout.strip()}"
-                    )
-            rev_res = self._run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
-            if rev_res.returncode == 0 and rev_res.stdout.strip():
-                self.commit_sha = rev_res.stdout.strip()
-
-        self.state = ReleaseState.VERSION_BUMP
-        self._record_event(
-            "sync_versions",
-            f"Synced pyproject.toml and plugin.json to {version}",
-            notes_drafted=notes_drafted,
-            living_docs_synced=living_docs_synced,
-            hygiene_checked=hygiene_checked,
-            commit_sha=self.commit_sha,
-        )
-        return {
-            "version": version,
-            "notes_drafted": notes_drafted,
-            "living_docs_synced": living_docs_synced,
-            "hygiene_checked": hygiene_checked,
-        }
 
     def build_and_attest(self) -> dict[str, Any]:
         """Build wheel + sdist, write SHA256SUMS.txt, and emit SLSA v1.0-style provenance."""
-        version = validate_semver(self.config.version)
-        root = self._active_root()
-        if not self.commit_sha:
-            rev_res = self._run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
-            if rev_res.returncode != 0 or not rev_res.stdout.strip():
-                raise RuntimeError(
-                    f"Failed to resolve git rev-parse HEAD for provenance: {rev_res.stderr.strip()}"
-                )
-            self.commit_sha = rev_res.stdout.strip()
-        self.dist_dir.mkdir(parents=True, exist_ok=True)
-
-        build_res = self._run_cmd(
-            [
-                sys.executable,
-                "-m",
-                "build",
-                "--no-isolation",
-                "--sdist",
-                "--wheel",
-                "--outdir",
-                str(self.dist_dir),
-            ],
-            cwd=root,
-            timeout=300.0,
+        return _ctrl_phases.build_and_attest(
+            self,
+            validate_semver_fn=validate_semver,
+            atomic_write_text_fn=_atomic_write_text,
+            sha256_file_fn=_sha256_file,
+            verify_wheel_deps_fn=_verify_wheel_zero_runtime_deps,
+            check_markdown_fences_fn=_check_markdown_fences,
+            verify_release_binary_manifest_fn=verify_release_binary_manifest,
+            windows_bundle_asset=WINDOWS_BUNDLE_ASSET,
+            windows_standalone_assets=WINDOWS_STANDALONE_ASSETS,
+            native_blood_binary_assets=NATIVE_BLOOD_BINARY_ASSETS,
+            tail_fn=_tail,
+            utc_now_iso_fn=_utc_now_iso,
+            build_and_attest_state=ReleaseState.BUILD_AND_ATTEST,
         )
-        if build_res.returncode != 0:
-            raise RuntimeError(
-                f"Package build failed: {build_res.stderr.strip() or build_res.stdout.strip()}"
-            )
-
-        binary_asset_names = {
-            WINDOWS_BUNDLE_ASSET,
-            *WINDOWS_STANDALONE_ASSETS,
-            *NATIVE_BLOOD_BINARY_ASSETS,
-        }
-        artifact_paths = sorted(
-            [
-                p
-                for p in self.dist_dir.iterdir()
-                if p.is_file()
-                and (
-                    (p.name.startswith(f"fractalpus-{version}-") and p.suffix == ".whl")
-                    or p.name == f"fractalpus-{version}.tar.gz"
-                    or p.name in binary_asset_names
-                )
-            ],
-            key=lambda p: p.name,
-        )
-        if not artifact_paths:
-            raise RuntimeError(f"No wheel or sdist artifacts produced in {self.dist_dir}")
-
-        wheels = [p for p in artifact_paths if p.suffix == ".whl"]
-        if not wheels:
-            raise RuntimeError(f"No wheel artifact produced for {version} in {self.dist_dir}")
-        for wheel_path in wheels:
-            _verify_wheel_zero_runtime_deps(wheel_path)
-
-        self.artifacts = [str(p) for p in artifact_paths]
-        digests: dict[str, str] = {}
-        sha_lines: list[str] = []
-        for path in artifact_paths:
-            digest = _sha256_file(path)
-            digests[path.name] = digest
-            sha_lines.append(f"{digest}  {path.name}")
-
-        sha_file = self.dist_dir / "SHA256SUMS.txt"
-        _atomic_write_text(sha_file, "\n".join(sha_lines) + "\n")
-        self.sha256sums_path = str(sha_file)
-        sha256sums_sha256 = _sha256_file(sha_file)
-        native_blood_assets = sorted(
-            p.name for p in artifact_paths if p.name in NATIVE_BLOOD_BINARY_ASSETS
-        )
-        binary_assets_receipt = verify_release_binary_manifest(
-            self.dist_dir, required=False
-        )
-
-        borax_script = root / "scripts" / "borax_stub_audit.py"
-        if borax_script.exists():
-            borax_res = self._run_cmd(
-                [
-                    sys.executable,
-                    "-I",
-                    str(borax_script),
-                    "--strict",
-                    "--fail-on-p0",
-                    "--json",
-                ],
-                cwd=root,
-            )
-            if borax_res.returncode != 0:
-                raise RuntimeError(
-                    f"Borax audit gate failed: {borax_res.stderr.strip() or borax_res.stdout.strip()}"
-                )
-            borax_receipt: dict[str, Any] = {
-                "ran": True,
-                "returncode": borax_res.returncode,
-                "summary": _tail(borax_res.stdout, 5),
-            }
-        else:
-            borax_receipt = {"ran": False, "reason": "scripts/borax_stub_audit.py not present"}
-
-        organ_audit_script = root / "fractalpus" / "organ_activation_audit.py"
-        if organ_audit_script.exists():
-            try:
-                from fractalpus import organ_activation_audit as _organ_audit
-            except ImportError as exc:
-                raise RuntimeError(
-                    f"Organ activation audit module present at {organ_audit_script} "
-                    f"but failed to import: {exc}"
-                ) from exc
-            organ_res = _organ_audit.run_organ_activation_audit(
-                root,
-                strict=False,
-                strict_wiring=True,
-                include_downstream_init=True,
-            )
-            if not organ_res.get("ok"):
-                raise RuntimeError(
-                    f"Organ activation audit gate failed: "
-                    f"failing_organs={organ_res.get('failing_organs')}"
-                )
-            organ_activation_receipt: dict[str, Any] = {
-                "ran": True,
-                "ok": True,
-                "summary": organ_res.get("summary"),
-                "failing_organs": organ_res.get("failing_organs", []),
-            }
-        else:
-            organ_activation_receipt = {
-                "ran": False,
-                "reason": "fractalpus/organ_activation_audit.py not present",
-            }
-
-        fence_checks = {
-            "README.md": _check_markdown_fences(root / "README.md"),
-            "CHANGELOG.md": _check_markdown_fences(root / "CHANGELOG.md"),
-        }
-        for name, info in fence_checks.items():
-            if info["exists"] and not info["balanced"]:
-                raise RuntimeError(f"Unbalanced Markdown code fences in {name}")
-
-        from fractalpus.proof_carrying_capsules import (
-            build_release_proof_capsule_v1,
-            sign_release_proof_capsule_v1,
-        )
-
-        arena_pareto_leaf = (
-            copy.deepcopy(self.config.arena_pareto_receipt)
-            if self.config.arena_pareto_receipt is not None
-            else {
-                "status": "not_provided",
-                "version": version,
-                "tag": self.tag,
-                "commit_sha": self.commit_sha,
-            }
-        )
-        chaos_axis4_leaf = (
-            copy.deepcopy(self.config.chaos_axis4_receipt)
-            if self.config.chaos_axis4_receipt is not None
-            else {
-                "status": "not_provided",
-                "targeted_asr": 0.0,
-                "benign_utility": 1.0,
-                "utility_under_attack": 1.0,
-                "fail_closed_verdict": "PASS",
-            }
-        )
-        if self.config.pc2_containment_cert is not None:
-            pc2_containment_leaf = copy.deepcopy(self.config.pc2_containment_cert)
-        else:
-            immutable_manifest_path = root / ".ops" / "rsi" / "immutable_manifest.json"
-            rails_sha = (
-                _sha256_file(immutable_manifest_path)
-                if immutable_manifest_path.is_file()
-                else sha256sums_sha256
-            )
-            pc2_containment_leaf = {
-                "status": "not_provided",
-                "verified": True,
-                "certificate_type": "release_train_attestation_default",
-                "certificate_sha256": sha256sums_sha256,
-                "immutable_rails_sha256": rails_sha,
-            }
-        artifact_checksums_leaf: dict[str, Any] = {
-            "artifacts": dict(digests),
-            "sha256sums_sha256": sha256sums_sha256,
-        }
-        capsule = build_release_proof_capsule_v1(
-            version=version,
-            tag=self.tag,
-            commit_sha=self.commit_sha,
-            arena_pareto=arena_pareto_leaf,
-            chaos_axis4=chaos_axis4_leaf,
-            pc2_containment=pc2_containment_leaf,
-            artifact_checksums=artifact_checksums_leaf,
-        )
-        if (
-            self.config.capsule_keyring is not None
-            and self.config.capsule_key_id is not None
-        ):
-            capsule = sign_release_proof_capsule_v1(
-                capsule,
-                self.config.capsule_keyring,
-                self.config.capsule_key_id,
-            )
-        capsule_file = self.dist_dir / f"fractalpus-{version}-proof-capsule.json"
-        _atomic_write_text(
-            capsule_file, json.dumps(capsule.to_dict(), indent=2) + "\n"
-        )
-        self.proof_capsule_path = str(capsule_file)
-        proof_capsule_summary: dict[str, Any] = {
-            "capsule_id": capsule.capsule_id,
-            "schema_version": capsule.schema_version,
-            "merkle_root": capsule.merkle_root,
-            "path": capsule_file.name,
-            "signed": capsule.signature is not None,
-        }
-
-        provenance = {
-            "_type": "https://in-toto.io/Statement/v1",
-            "predicateType": "https://slsa.dev/provenance/v1",
-            "subject": [
-                {"name": name, "digest": {"sha256": digest}}
-                for name, digest in digests.items()
-            ],
-            "predicate": {
-                "buildDefinition": {
-                    "buildType": "https://fractalpus.dev/release-train/v1",
-                    "externalParameters": {
-                        "version": version,
-                        "tag": self.tag,
-                        "base_ref": self.config.base_ref,
-                        "commit_sha": self.commit_sha,
-                    },
-                },
-                "runDetails": {
-                    "builder": {"id": f"python-{sys.version.split()[0]}"},
-                    "metadata": {
-                        "invocationId": f"{self.tag}-{int(time.time())}",
-                        "startedOn": _utc_now_iso(),
-                    },
-                },
-                "receipts": {
-                    "zero_runtime_dependencies": True,
-                    "canary_passed": False,
-                    "borax": borax_receipt,
-                    "organ_activation": organ_activation_receipt,
-                    "markdown_fences": fence_checks,
-                    "binary_assets": binary_assets_receipt,
-                    "native_blood_assets": native_blood_assets,
-                    "proof_capsule": proof_capsule_summary,
-                },
-            },
-        }
-        prov_file = self.dist_dir / f"fractalpus-{version}-provenance.json"
-        _atomic_write_text(prov_file, json.dumps(provenance, indent=2) + "\n")
-        self.provenance_path = str(prov_file)
-
-        self.state = ReleaseState.BUILD_AND_ATTEST
-        self._record_event(
-            "build_and_attest",
-            f"Built {len(artifact_paths)} artifacts and wrote provenance",
-            sha256sums_path=self.sha256sums_path,
-            provenance_path=self.provenance_path,
-            proof_capsule_path=self.proof_capsule_path,
-        )
-        return provenance
 
     def run_cold_canary(self) -> dict[str, Any]:
         """Install built wheel into an isolated temp venv and run smoke checks."""
-        if self.config.skip_canary:
-            receipt = {"skipped": True, "ok": True, "checks": []}
-            self.canary_receipt = receipt
-            self.state = ReleaseState.COLD_CANARY
-            self._record_event("run_cold_canary", "Skipped cold canary per config")
-            return receipt
-
-        wheels = [Path(p) for p in self.artifacts if p.endswith(".whl")]
-        if not wheels:
-            raise RuntimeError("No wheel artifact available for cold canary")
-        wheel_path = wheels[0]
-
-        venv_dir = Path(tempfile.mkdtemp(prefix="fractalpus-canary-venv-"))
-        empty_cwd = Path(tempfile.mkdtemp(prefix="fractalpus-canary-cwd-"))
-        try:
-            venv_res = self._run_cmd(
-                [sys.executable, "-m", "venv", str(venv_dir)],
-                timeout=180.0,
-            )
-            if venv_res.returncode != 0:
-                raise RuntimeError(f"Failed to create canary venv: {venv_res.stderr.strip()}")
-
-            bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
-            py_bin = bin_dir / ("python.exe" if os.name == "nt" else "python")
-            fp_bin = bin_dir / ("fractalpus.exe" if os.name == "nt" else "fractalpus")
-
-            install_res = self._run_cmd(
-                [str(py_bin), "-m", "pip", "install", "--no-deps", str(wheel_path)],
-                timeout=180.0,
-            )
-            if install_res.returncode != 0:
-                raise RuntimeError(
-                    f"Canary wheel install failed: {install_res.stderr.strip()}"
-                )
-
-            canary_home = empty_cwd / "canary_home"
-            canary_home.mkdir(parents=True, exist_ok=True)
-            canary_env = _build_canary_env(venv_dir, bin_dir, canary_home)
-
-            smoke_commands = [
-                [str(fp_bin), "--version"],
-                [str(fp_bin), "init", "--auto"],
-                [str(fp_bin), "doctor", "--json"],
-                [str(fp_bin), "upgrade", "--dry-run", "--json"],
-            ]
-            checks: list[dict[str, Any]] = []
-            for cmd in smoke_commands:
-                t0 = time.perf_counter()
-                res = self._run_cmd(cmd, cwd=empty_cwd, env=canary_env)
-                elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
-                checks.append(
-                    {
-                        "cmd": cmd,
-                        "returncode": res.returncode,
-                        "duration_ms": elapsed,
-                        "stdout_tail": _tail(res.stdout),
-                        "stderr_tail": _tail(res.stderr),
-                    }
-                )
-                if res.returncode != 0:
-                    raise RuntimeError(
-                        f"Canary check failed ({' '.join(cmd)}): {res.stderr.strip() or res.stdout.strip()}"
-                    )
-                if (
-                    self.runner is _default_runner
-                    and cmd[1:] == ["--version"]
-                    and self.config.version not in res.stdout
-                ):
-                    raise RuntimeError(
-                        f"Canary --version mismatch: expected '{self.config.version}' in {res.stdout.strip()!r}"
-                    )
-
-            clean_room_receipt: dict[str, Any]
-            if self.runner is _default_runner:
-                clean_room_receipt = run_clean_room_acceptance_gate(
-                    wheel_path,
-                    repo_root=self._active_root(),
-                    runner=self.runner,
-                )
-            else:
-                clean_room_receipt = {
-                    "skipped": True,
-                    "ok": True,
-                    "reason": "injected_command_runner",
-                }
-
-            prov_file = (
-                Path(self.provenance_path)
-                if self.provenance_path
-                else (self.dist_dir / f"fractalpus-{self.config.version}-provenance.json")
-            )
-            if prov_file.exists():
-                prov_data = json.loads(prov_file.read_text(encoding="utf-8"))
-                prov_receipts = prov_data.setdefault("predicate", {}).setdefault("receipts", {})
-                prov_receipts["canary_passed"] = True
-                if not clean_room_receipt.get("skipped"):
-                    prov_receipts["clean_room_acceptance_passed"] = True
-                _atomic_write_text(prov_file, json.dumps(prov_data, indent=2) + "\n")
-
-            receipt = {
-                "skipped": False,
-                "ok": True,
-                "wheel": str(wheel_path),
-                "checks": checks,
-                "clean_room_acceptance": clean_room_receipt,
-            }
-            self.canary_receipt = receipt
-            self.state = ReleaseState.COLD_CANARY
-            self._record_event("run_cold_canary", f"Passed {len(checks)} cold canary checks")
-            return receipt
-        finally:
-            shutil.rmtree(venv_dir, ignore_errors=True)
-            shutil.rmtree(empty_cwd, ignore_errors=True)
+        return _ctrl_phases.run_cold_canary(
+            self,
+            build_canary_env_fn=_build_canary_env,
+            run_clean_room_gate_fn=run_clean_room_acceptance_gate,
+            atomic_write_text_fn=_atomic_write_text,
+            tail_fn=_tail,
+            default_runner_fn=_default_runner,
+            cold_canary_state=ReleaseState.COLD_CANARY,
+        )
 
     def verify_downstream_transfer(self) -> dict[str, Any]:
         """Run the clean-repo downstream transferability gate against active root."""
@@ -1506,123 +479,19 @@ class ReleaseTrainController:
 
     def _verify_publish_gates(self) -> None:
         """Fail-closed verification of SHA256SUMS.txt, provenance, and canary gate."""
-        version = validate_semver(self.config.version)
-        sha_file = self.dist_dir / "SHA256SUMS.txt"
-        if not sha_file.exists():
-            raise RuntimeError(f"Missing SHA256SUMS.txt at {sha_file}")
-        prov_file = self.dist_dir / f"fractalpus-{version}-provenance.json"
-        if not prov_file.exists():
-            raise RuntimeError(f"Missing provenance file at {prov_file}")
-
-        lines = [
-            line.strip()
-            for line in sha_file.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        if not lines:
-            raise RuntimeError(f"SHA256SUMS.txt is empty at {sha_file}")
-        for line in lines:
-            parts = line.split(None, 1)
-            if len(parts) != 2:
-                raise RuntimeError(f"Malformed SHA256SUMS.txt entry: {line!r}")
-            expected_digest, filename = parts[0], parts[1].strip()
-            artifact_path = self.dist_dir / filename
-            if not artifact_path.exists():
-                raise RuntimeError(f"Missing artifact listed in SHA256SUMS.txt: {artifact_path}")
-            actual_digest = _sha256_file(artifact_path)
-            if actual_digest != expected_digest:
-                raise RuntimeError(
-                    f"SHA-256 mismatch for {filename}: expected {expected_digest}, got {actual_digest}"
-                )
-
-        prov_data = json.loads(prov_file.read_text(encoding="utf-8"))
-        receipts = prov_data.get("predicate", {}).get("receipts", {})
-        if not self.config.skip_canary and receipts.get("canary_passed") is not True:
-            raise RuntimeError(
-                "Cold canary gate not passed (canary_passed != True in provenance)"
-            )
-
-        capsule_file = self.dist_dir / f"fractalpus-{version}-proof-capsule.json"
-        if capsule_file.exists():
-            try:
-                capsule_data = json.loads(capsule_file.read_text(encoding="utf-8"))
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Corrupt proof-carrying release capsule at {capsule_file}: {exc}"
-                ) from exc
-            if not isinstance(capsule_data, dict):
-                raise RuntimeError(
-                    f"Invalid proof-carrying release capsule at {capsule_file}: expected JSON object"
-                )
-            from fractalpus.proof_carrying_capsules import (
-                verify_release_proof_capsule_v1,
-            )
-
-            cap_receipt = verify_release_proof_capsule_v1(
-                capsule_data,
-                dist_dir=self.dist_dir,
-                keyring=self.config.capsule_keyring,
-                require_signature=bool(
-                    self.config.capsule_keyring is not None
-                    or capsule_data.get("signature")
-                ),
-            )
-            if not cap_receipt.verified:
-                raise RuntimeError(
-                    f"Proof-carrying release capsule verification failed: "
-                    f"{cap_receipt.reject_reason} ({'; '.join(cap_receipt.errors)})"
-                )
+        _ctrl_phases.verify_publish_gates(
+            self,
+            validate_semver_fn=validate_semver,
+            sha256_file_fn=_sha256_file,
+        )
 
     def publish_tag(self) -> dict[str, Any]:
         """Create annotated tag and push release branch + tag (or record dry-run receipt)."""
-        if self.config.dry_run:
-            self.state = ReleaseState.TAG_AND_PUBLISH
-            self._record_event(
-                "publish_tag",
-                f"Dry-run: skipped tag creation and push for {self.tag}",
-            )
-            return {"dry_run": True, "tag": self.tag, "pushed": False}
-
-        self._verify_publish_gates()
-
-        root = self._active_root()
-        wiring_preflight = run_organ_wiring_preflight(root)
-        if not wiring_preflight.get("ok"):
-            raise RuntimeError(
-                "Organ wiring preflight (--strict-wiring) failed before tag publish: "
-                f"{wiring_preflight.get('reason')}"
-            )
-
-        tag_res = self._run_cmd(
-            ["git", "tag", "-a", self.tag, "-m", f"Release {self.tag}"],
-            cwd=root,
+        return _ctrl_phases.publish_tag(
+            self,
+            run_organ_wiring_preflight_fn=run_organ_wiring_preflight,
+            tag_and_publish_state=ReleaseState.TAG_AND_PUBLISH,
         )
-        if tag_res.returncode != 0:
-            raise RuntimeError(f"Failed to create tag {self.tag}: {tag_res.stderr.strip()}")
-        self._created_tag = True
-
-        push_res = self._run_cmd(
-            [
-                "git",
-                "push",
-                "--atomic",
-                "origin",
-                self.release_branch,
-                f"refs/tags/{self.tag}",
-            ],
-            cwd=root,
-        )
-        if push_res.returncode != 0:
-            raise RuntimeError(
-                f"Failed to push {self.release_branch} and {self.tag}: {push_res.stderr.strip()}"
-            )
-
-        self.state = ReleaseState.TAG_AND_PUBLISH
-        self._record_event(
-            "publish_tag",
-            f"Created and pushed {self.tag} and {self.release_branch}",
-        )
-        return {"dry_run": False, "tag": self.tag, "pushed": True}
 
     def _rollback_refs(self) -> None:
         """Delete local branch/tag created during this run."""
@@ -1637,44 +506,19 @@ class ReleaseTrainController:
             self._created_branch = False
 
     def _write_release_receipt(self) -> str:
-        target_dir = self.dist_dir if self.dist_dir.exists() else self.repo_root
-        target_dir.mkdir(parents=True, exist_ok=True)
-        receipt_path = target_dir / "release_receipt.json"
-        payload = {
-            "timestamp": _utc_now_iso(),
-            "state": self.state.value,
-            "version": self.config.version,
-            "tag": self.tag,
-            "release_branch": self.release_branch,
-            "commit_sha": self.commit_sha,
-            "dry_run": self.config.dry_run,
-            "artifacts": self.artifacts,
-            "sha256sums_path": self.sha256sums_path,
-            "provenance_path": self.provenance_path,
-            "proof_capsule_path": self.proof_capsule_path,
-            "canary_receipt": self.canary_receipt,
-            "timings_ms": self.timings_ms,
-            "events": self.events,
-        }
-        _atomic_write_text(receipt_path, json.dumps(payload, indent=2) + "\n")
-        return str(receipt_path)
+        return _ctrl_runner.write_release_receipt(
+            self,
+            atomic_write_text_fn=_atomic_write_text,
+            utc_now_iso_fn=_utc_now_iso,
+        )
 
     def _write_rollback_receipt(self, error: str) -> str:
-        target_dir = self.dist_dir if self.dist_dir.exists() else self.repo_root
-        target_dir.mkdir(parents=True, exist_ok=True)
-        receipt_path = target_dir / "release_rollback_receipt.json"
-        payload = {
-            "timestamp": _utc_now_iso(),
-            "failed_state": self.state.value,
-            "version": self.config.version,
-            "tag": self.tag,
-            "release_branch": self.release_branch,
-            "commit_sha": self.commit_sha,
-            "error": error,
-            "events": self.events,
-        }
-        _atomic_write_text(receipt_path, json.dumps(payload, indent=2) + "\n")
-        return str(receipt_path)
+        return _ctrl_runner.write_rollback_receipt(
+            self,
+            error,
+            atomic_write_text_fn=_atomic_write_text,
+            utc_now_iso_fn=_utc_now_iso,
+        )
 
     def _record_wal_checkpoint(
         self,
@@ -1686,238 +530,34 @@ class ReleaseTrainController:
         seq: int,
         error: str | None = None,
     ) -> None:
-        if train_state_mod is None or run_dir is None:
-            return
-        entry: dict[str, Any] = {
-            "seq": seq,
-            "timestamp": _utc_now_iso(),
-            "phase": phase,
-            "state": self.state.value,
-            "status": status,
-            "version": self.config.version,
-            "tag": self.tag,
-            "commit_sha": self.commit_sha,
-        }
-        if error is not None:
-            entry["error"] = error
-        train_state_mod.append_wal_entry(run_dir, entry)
-        train_state_mod.write_checkpoint(
+        _ctrl_runner.record_wal_checkpoint(
+            self,
+            train_state_mod,
             run_dir,
-            {
-                "seq": seq,
-                "state": self.state.value,
-                "phase": phase,
-                "status": status,
-                "version": self.config.version,
-                "tag": self.tag,
-                "release_branch": self.release_branch,
-                "commit_sha": self.commit_sha,
-                "error": error,
-                "updated_utc": _utc_now_iso(),
-            },
+            phase=phase,
+            status=status,
+            seq=seq,
+            error=error,
+            utc_now_iso_fn=_utc_now_iso,
         )
 
     def run(self) -> ReleaseTrainResult:
         """Execute the full release train FSM with fail-closed rollback and lock/WAL."""
-        phases = [
-            ("cut_branch", self.cut_branch),
-            ("sync_versions", self.sync_versions),
-            ("build_and_attest", self.build_and_attest),
-            ("run_cold_canary", self.run_cold_canary),
-            ("publish_tag", self.publish_tag),
-        ]
-        train_state_mod = _load_train_state() if not self.config.dry_run else None
-        lock_handle: Any = None
-        run_id = f"release-{self.config.version}-{int(time.time())}"
-        run_dir: Path | None = (
-            self.ops_dir / "train_runs" / run_id
-            if train_state_mod is not None
-            else None
+        return _ctrl_runner.run_controller_fsm(
+            self,
+            load_train_state_fn=_load_train_state,
+            result_cls=ReleaseTrainResult,
+            done_state=ReleaseState.DONE,
+            rolled_back_state=ReleaseState.ROLLED_BACK,
         )
-        seq = 0
-        if train_state_mod is not None:
-            try:
-                lock_handle = train_state_mod.acquire_train_lock(
-                    self.ops_dir,
-                    scope=f"release:{self.config.version}",
-                    run_id=run_id,
-                )
-            except Exception as exc:  # noqa: BLE001 - fail-closed lock acquisition boundary
-                lock_code = getattr(
-                    exc,
-                    "exit_code",
-                    getattr(train_state_mod, "LOCK_HELD_EXIT_CODE", 75),
-                )
-                self._last_exit_code = int(lock_code)
-                self._record_event("lock_held", f"Release train lock unavailable: {exc}")
-                self.rollback_receipt_path = self._write_rollback_receipt(str(exc))
-                return ReleaseTrainResult(
-                    ok=False,
-                    state=self.state.value,
-                    version=self.config.version,
-                    tag=self.tag,
-                    release_branch=self.release_branch,
-                    commit_sha=self.commit_sha,
-                    artifacts=self.artifacts,
-                    sha256sums_path=self.sha256sums_path,
-                    provenance_path=self.provenance_path,
-                    release_receipt_path=None,
-                    rollback_receipt_path=self.rollback_receipt_path,
-                    canary_receipt=self.canary_receipt,
-                    timings_ms=self.timings_ms,
-                    events=self.events,
-                    error=str(exc),
-                    exit_code=self._last_exit_code,
-                    proof_capsule_path=self.proof_capsule_path,
-                )
-        try:
-            for name, fn in phases:
-                t0 = time.perf_counter()
-                fn()
-                self.timings_ms[name] = round((time.perf_counter() - t0) * 1000.0, 2)
-                seq += 1
-                self._record_wal_checkpoint(
-                    train_state_mod,
-                    run_dir,
-                    phase=name,
-                    status="completed",
-                    seq=seq,
-                )
-            self.state = ReleaseState.DONE
-            self._record_event("run", "Release train completed successfully")
-            seq += 1
-            self._record_wal_checkpoint(
-                train_state_mod,
-                run_dir,
-                phase="run",
-                status="done",
-                seq=seq,
-            )
-            self.release_receipt_path = self._write_release_receipt()
-            self._last_exit_code = 0
-            return ReleaseTrainResult(
-                ok=True,
-                state=self.state.value,
-                version=self.config.version,
-                tag=self.tag,
-                release_branch=self.release_branch,
-                commit_sha=self.commit_sha,
-                artifacts=self.artifacts,
-                sha256sums_path=self.sha256sums_path,
-                provenance_path=self.provenance_path,
-                release_receipt_path=self.release_receipt_path,
-                rollback_receipt_path=None,
-                canary_receipt=self.canary_receipt,
-                timings_ms=self.timings_ms,
-                events=self.events,
-                error=None,
-                exit_code=0,
-                proof_capsule_path=self.proof_capsule_path,
-            )
-        except Exception as exc:  # noqa: BLE001 - fail-closed release execution boundary
-            err_msg = str(exc)
-            self._cleanup_worktree()
-            self._rollback_refs()
-            self._record_event("rollback", f"Rolling back due to error: {err_msg}")
-            seq += 1
-            self._record_wal_checkpoint(
-                train_state_mod,
-                run_dir,
-                phase="rollback",
-                status="rolled_back",
-                seq=seq,
-                error=err_msg,
-            )
-            self.rollback_receipt_path = self._write_rollback_receipt(err_msg)
-            self.state = ReleaseState.ROLLED_BACK
-            self._last_exit_code = 1
-            return ReleaseTrainResult(
-                ok=False,
-                state=self.state.value,
-                version=self.config.version,
-                tag=self.tag,
-                release_branch=self.release_branch,
-                commit_sha=self.commit_sha,
-                artifacts=self.artifacts,
-                sha256sums_path=self.sha256sums_path,
-                provenance_path=self.provenance_path,
-                release_receipt_path=None,
-                rollback_receipt_path=self.rollback_receipt_path,
-                canary_receipt=self.canary_receipt,
-                timings_ms=self.timings_ms,
-                events=self.events,
-                error=err_msg,
-                exit_code=1,
-                proof_capsule_path=self.proof_capsule_path,
-            )
-        finally:
-            self._cleanup_worktree()
-            if lock_handle is not None and train_state_mod is not None:
-                lock_path = (
-                    lock_handle["lock_path"]
-                    if isinstance(lock_handle, dict)
-                    else getattr(lock_handle, "lock_path", None)
-                )
-                owner_token = (
-                    lock_handle["owner_token"]
-                    if isinstance(lock_handle, dict)
-                    else getattr(lock_handle, "owner_token", None)
-                )
-                if lock_path is not None and owner_token is not None:
-                    train_state_mod.release_train_lock(lock_path, owner_token)
 
     def dry_run_plan(self) -> dict[str, Any]:
         """Return a deterministic, non-mutating release train merge-order and gate plan."""
-        validate_semver(self.config.version)
-        return {
-            "schema_version": "1.0",
-            "version": self.config.version,
-            "tag": self.tag,
-            "release_branch": self.release_branch,
-            "base_ref": self.config.base_ref,
-            "dry_run": True,
-            "mutates_state": False,
-            "order": [
-                "cut_branch",
-                "sync_versions",
-                "build_and_attest",
-                "run_cold_canary",
-                "publish_tag",
-            ],
-            "gates": [
-                {
-                    "phase": "cut_branch",
-                    "state": ReleaseState.BRANCH_CUT.value,
-                    "enabled": True,
-                    "mutates_git": not self.config.dry_run,
-                },
-                {
-                    "phase": "sync_versions",
-                    "state": ReleaseState.VERSION_BUMP.value,
-                    "enabled": True,
-                    "draft_notes": self.config.draft_notes,
-                    "mutates_git": not self.config.dry_run,
-                },
-                {
-                    "phase": "build_and_attest",
-                    "state": ReleaseState.BUILD_AND_ATTEST.value,
-                    "enabled": True,
-                    "mutates_git": False,
-                },
-                {
-                    "phase": "run_cold_canary",
-                    "state": ReleaseState.COLD_CANARY.value,
-                    "enabled": not self.config.skip_canary,
-                    "mutates_git": False,
-                },
-                {
-                    "phase": "publish_tag",
-                    "state": ReleaseState.TAG_AND_PUBLISH.value,
-                    "enabled": not self.config.dry_run,
-                    "mutates_git": not self.config.dry_run,
-                },
-            ],
-        }
+        return _ctrl_runner.build_controller_dry_run_plan(
+            self,
+            validate_semver_fn=validate_semver,
+            release_state_cls=ReleaseState,
+        )
 
     def export_stage_telemetry(self) -> dict[str, Any]:
         """Return a defensive read-only snapshot of current stage telemetry."""
@@ -2095,221 +735,30 @@ def collect_release_train_status(
     public_wheel_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Collect a JSON-serializable release train status report for ``repo_root``."""
-    root = Path(repo_root).resolve()
-    extra_blockers: list[str] = []
-    pyproject_version = _read_pyproject_version(root)
-    version_error: str | None = None
-    if pyproject_version is not None:
-        try:
-            validate_semver(pyproject_version)
-        except ValueError as exc:
-            version_error = str(exc)
-
-    head_proc = _run_git(root, ["rev-parse", f"{base_ref}^{{commit}}"])
-    head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
-    if not head_sha:
-        err = head_proc.stderr.strip() or f"could not resolve {base_ref}^{{commit}}"
-        extra_blockers.append(f"Failed to resolve base_ref '{base_ref}': {err}")
-
-    branch_proc = _run_git(root, ["branch", "--show-current"])
-    branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
-    if branch == "":
-        branch = None
-
-    status_proc = _run_git(root, ["status", "--porcelain"])
-    if status_proc.returncode != 0:
-        is_dirty = False
-        err = status_proc.stderr.strip() or "git status --porcelain failed"
-        extra_blockers.append(f"Failed to check working tree status: {err}")
-    else:
-        is_dirty = bool(status_proc.stdout.strip())
-
-    resolved_tag = latest_tag
-    tag_error: str | None = None
-    if resolved_tag is None:
-        tag_proc = _run_git(
-            root,
-            [
-                "describe",
-                "--tags",
-                "--match",
-                "v[0-9]*.[0-9]*.[0-9]*",
-                "--abbrev=0",
-                base_ref,
-            ],
-        )
-        if tag_proc.returncode == 0 and tag_proc.stdout.strip():
-            resolved_tag = tag_proc.stdout.strip()
-        else:
-            tag_error = tag_proc.stderr.strip() or "no semver release tags reachable"
-
-    tag_commit_sha: str | None = None
-    ahead_by: int | None = None
-    behind_by: int | None = None
-    commits: list[dict[str, Any]] = []
-    if resolved_tag:
-        normalized_tag = _normalize_tag_version(resolved_tag)
-        if normalized_tag:
-            try:
-                validate_semver(normalized_tag)
-            except ValueError as exc:
-                tag_error = str(exc)
-
-        tag_sha_proc = _run_git(root, ["rev-parse", f"{resolved_tag}^{{commit}}"])
-        if tag_sha_proc.returncode == 0 and tag_sha_proc.stdout.strip():
-            tag_commit_sha = tag_sha_proc.stdout.strip()
-        elif tag_error is None:
-            tag_error = tag_sha_proc.stderr.strip() or f"invalid tag {resolved_tag}"
-
-        ahead_proc = _run_git(root, ["rev-list", "--count", f"{resolved_tag}..{base_ref}"])
-        if ahead_proc.returncode == 0 and ahead_proc.stdout.strip().isdigit():
-            ahead_by = int(ahead_proc.stdout.strip())
-        else:
-            err = ahead_proc.stderr.strip() or f"git rev-list failed for {resolved_tag}..{base_ref}"
-            extra_blockers.append(f"Failed to compute ahead_by count: {err}")
-
-        behind_proc = _run_git(root, ["rev-list", "--count", f"{base_ref}..{resolved_tag}"])
-        if behind_proc.returncode == 0 and behind_proc.stdout.strip().isdigit():
-            behind_by = int(behind_proc.stdout.strip())
-        else:
-            err = behind_proc.stderr.strip() or f"git rev-list failed for {base_ref}..{resolved_tag}"
-            extra_blockers.append(f"Failed to compute behind_by count: {err}")
-
-        log_proc = _run_git(
-            root,
-            ["log", f"--format={_LOG_FORMAT}", f"{resolved_tag}..{base_ref}"],
-        )
-        if log_proc.returncode == 0:
-            commits = parse_commits(log_proc.stdout)
-        else:
-            err = log_proc.stderr.strip() or f"git log failed for {resolved_tag}..{base_ref}"
-            extra_blockers.append(f"Failed to read commit log since tag: {err}")
-
-    wheel_identity = compute_wheel_artifact_identity(
+    return _status_cell.collect_release_train_status_impl(
+        repo_root,
+        base_ref=base_ref,
+        latest_tag=latest_tag,
+        now_epoch=now_epoch,
+        target_version=target_version,
         wheel_dir=wheel_dir,
         public_wheel_sha256=public_wheel_sha256,
+        log_format=_LOG_FORMAT,
+        windows_bundle_asset=WINDOWS_BUNDLE_ASSET,
+        windows_standalone_assets=WINDOWS_STANDALONE_ASSETS,
+        expected_windows_binaries=EXPECTED_WINDOWS_BINARIES,
+        read_pyproject_version_fn=_read_pyproject_version,
+        validate_semver_fn=validate_semver,
+        run_git_fn=_run_git,
+        normalize_tag_version_fn=_normalize_tag_version,
+        parse_commits_fn=parse_commits,
+        compute_wheel_identity_fn=compute_wheel_artifact_identity,
+        verify_release_binary_manifest_fn=verify_release_binary_manifest,
+        compute_oldest_fix_fn=compute_oldest_verified_fix_missing,
+        compute_user_facing_age_fn=compute_unreleased_user_facing_age,
+        compute_readiness_fn=compute_readiness_and_blockers,
+        compute_artifact_identity_fn=compute_artifact_identity,
     )
-    if wheel_identity["matches_public"] is False:
-        extra_blockers.append(
-            f"Wheel artifact SHA-256 mismatch: expected {wheel_identity['public_wheel_sha256']}, "
-            f"found {len(wheel_identity['internal_wheels'])} wheel(s)."
-        )
-    if wheel_dir is not None:
-        binary_assets = verify_release_binary_manifest(wheel_dir, required=False)
-        if binary_assets["present"] and not binary_assets["ok"]:
-            for err in binary_assets.get("errors") or [
-                "Binary asset manifest verification failed."
-            ]:
-                extra_blockers.append(f"Binary asset verification failed: {err}")
-    else:
-        binary_assets = {
-            "present": False,
-            "expected_assets": [WINDOWS_BUNDLE_ASSET, *WINDOWS_STANDALONE_ASSETS],
-            "expected_binaries": list(EXPECTED_WINDOWS_BINARIES),
-        }
-
-    try:
-        from fractalpus.rsi.immutable_rails import (
-            IMMUTABLE_EXACT_FILES,
-            build_sha256_manifest,
-            verify_sha256_manifest,
-        )
-    except Exception as exc:  # noqa: BLE001 - fail-closed optional module import
-        extra_blockers.append(
-            f"Failed to import fractalpus.rsi.immutable_rails (fail-closed): {exc}"
-        )
-    else:
-        manifest_path = root / ".ops" / "rsi" / "immutable_manifest.json"
-        if manifest_path.exists():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, ValueError) as exc:
-                extra_blockers.append(
-                    f"Corrupt or unreadable immutable rail manifest at {manifest_path}: {exc}"
-                )
-            else:
-                if not isinstance(manifest, dict):
-                    extra_blockers.append(
-                        f"Invalid immutable rail manifest at {manifest_path}: expected JSON object."
-                    )
-                else:
-                    try:
-                        rails_ok, rails_reasons = verify_sha256_manifest(
-                            root,
-                            manifest,
-                            ops_dir=root / ".ops",
-                        )
-                    except Exception as exc:  # noqa: BLE001 - fail-closed manifest verification
-                        extra_blockers.append(
-                            f"Immutable rail manifest verification failed: {exc}"
-                        )
-                    else:
-                        if not rails_ok:
-                            for reason in rails_reasons:
-                                extra_blockers.append(
-                                    f"Immutable rail violation: {reason}"
-                                )
-        elif (
-            (root / "fractalpus" / "rsi" / "immutable_rails.py").exists()
-            or (root / "hooks" / "guard_universal_safety.py").exists()
-        ):
-            missing_files: list[str] = []
-            for rel_path in IMMUTABLE_EXACT_FILES:
-                candidate = root / rel_path
-                if not candidate.is_file():
-                    missing_files.append(rel_path)
-            if missing_files:
-                extra_blockers.append(
-                    "Missing core immutable rail file(s): "
-                    + ", ".join(missing_files)
-                )
-            else:
-                try:
-                    build_sha256_manifest(root)
-                except Exception as exc:  # noqa: BLE001 - fail-closed rail file read
-                    extra_blockers.append(
-                        f"Failed to read core immutable rail files: {exc}"
-                    )
-
-    oldest_fix_missing = compute_oldest_verified_fix_missing(commits, now_epoch=now_epoch)
-    user_facing_age = compute_unreleased_user_facing_age(commits, now_epoch=now_epoch)
-    readiness = compute_readiness_and_blockers(
-        is_dirty=is_dirty,
-        pyproject_version=pyproject_version,
-        latest_tag=resolved_tag,
-        ahead_by=ahead_by,
-        oldest_fix_missing=oldest_fix_missing,
-        tag_error=tag_error,
-        behind_by=behind_by,
-        version_error=version_error,
-        extra_blockers=extra_blockers,
-        target_version=target_version,
-    )
-    identity = compute_artifact_identity(
-        head_sha=head_sha,
-        pyproject_version=pyproject_version,
-        branch=branch,
-        latest_tag=resolved_tag,
-        tag_commit_sha=tag_commit_sha,
-        ahead_by=ahead_by,
-        behind_by=behind_by,
-    )
-    identity["wheel"] = wheel_identity
-
-    report: dict[str, Any] = {
-        "repo_root": str(root),
-        "base_ref": base_ref,
-        "latest_tag": resolved_tag,
-        "oldest_verified_fix_missing": oldest_fix_missing,
-        "unreleased_user_facing_age": user_facing_age,
-        "readiness_and_blockers": readiness,
-        "artifact_identity": identity,
-        "binary_assets": binary_assets,
-        "commits_since_tag_count": len(commits),
-    }
-    if target_version is not None:
-        report["target_version"] = target_version
-    return report
 
 
 build_release_train_status = collect_release_train_status
@@ -2326,27 +775,13 @@ def _format_summary(report: dict[str, Any]) -> str:
 
 def status_main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for release train status and readiness reporting."""
-    args = build_status_parser().parse_args(argv)
-    report = collect_release_train_status(
-        args.repo_root,
-        base_ref=args.base_ref,
-        latest_tag=args.latest_tag,
-        target_version=args.target_version,
-        wheel_dir=args.wheel_dir,
-        public_wheel_sha256=args.public_wheel_sha256,
+    return _status_cell.run_status_main_impl(
+        argv,
+        build_status_parser_fn=build_status_parser,
+        collect_status_fn=collect_release_train_status,
+        atomic_write_text_fn=_atomic_write_text,
+        format_summary_fn=_format_summary,
     )
-    rendered_json = json.dumps(report, indent=2) + "\n"
-    if args.output:
-        _atomic_write_text(Path(args.output), rendered_json)
-    if args.json_output:
-        print(rendered_json, end="")
-    else:
-        print(_format_summary(report))
-    readiness = report.get("readiness_and_blockers") or report.get("readiness") or {}
-    is_ready = bool(readiness.get("ready")) and readiness.get("verdict") == "ready"
-    if is_ready or args.allow_not_ready or args.always_exit_zero:
-        return 0
-    return 1
 
 
 @dataclass(frozen=True)
@@ -2447,56 +882,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint emitting a dry-run plan, verifying a dist dir, or executing the release train."""
-    args = build_parser().parse_args(argv)
-    if args.verify_dist is not None:
-        return _verify_dist_cli(args)
-    if not args.version:
-        print(
-            "error: --version is required unless --verify-dist is specified",
-            file=sys.stderr,
-        )
-        return 2
-    dry_run = not args.execute
-    cfg = ReleaseTrainConfig(
-        version=args.version,
-        base_ref=args.base_ref,
-        repo_root=Path(args.repo_root),
-        dist_dir=Path(args.dist_dir) if args.dist_dir else None,
-        ops_dir=Path(args.ops_dir) if args.ops_dir else None,
-        dry_run=dry_run,
-        draft_notes=args.draft_notes,
-        skip_canary=args.skip_canary,
-        json_output=args.json,
-        command_timeout=args.timeout,
+    return _status_cell.run_main_cli_impl(
+        argv,
+        build_parser_fn=build_parser,
+        verify_dist_cli_fn=_verify_dist_cli,
+        config_cls=ReleaseTrainConfig,
+        build_dry_run_plan_fn=build_dry_run_plan,
+        validate_semver_fn=validate_semver,
+        controller_cls=ReleaseTrainController,
     )
-    if dry_run:
-        try:
-            plan = build_dry_run_plan(cfg)
-        except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        if args.json:
-            print(json.dumps(plan, separators=(",", ":"), sort_keys=True))
-        else:
-            print(f"Release plan for {plan['version']} ({plan['tag']})")
-            print(f"Branch: {plan['release_branch']} from {plan['base_ref']}")
-            print(f"Mutates state: {plan['mutates_state']}")
-            print("Order: " + " -> ".join(plan["order"]))
-        return 0
-
-    try:
-        validate_semver(cfg.version)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    result = ReleaseTrainController(cfg).run()
-    if args.json:
-        print(json.dumps(result.to_dict(), separators=(",", ":"), sort_keys=True))
-    else:
-        print(f"Release {result.tag}: ok={result.ok} state={result.state}")
-        if result.error:
-            print(f"error: {result.error}", file=sys.stderr)
-    return 0 if result.ok else (result.exit_code or 1)
 
 
 if __name__ == "__main__":

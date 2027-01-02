@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -559,6 +560,269 @@ def _collect_modified_files(
     return modified
 
 
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+(.*\S)\s*$")
+_HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+")
+_RULE_LINE_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
+
+
+def _normalize_version_label(version: str) -> str:
+    """Format a version string cleanly with a leading ``v`` for numeric versions."""
+    cleaned = str(version or "").strip()
+    if not cleaned:
+        return "unknown"
+    if cleaned[0].isdigit():
+        return f"v{cleaned}"
+    return cleaned
+
+
+def _extract_release_highlights(
+    body: str,
+    *,
+    highlight_limit: int = 8,
+    preview_line_limit: int = 16,
+) -> tuple[list[str], str]:
+    """Clean GitHub release markdown and extract readable highlight lines + preview.
+
+    Pure, read-only helper: strips HTML comments and collapses excessive blank lines.
+    """
+    raw = str(body or "")
+    if not raw.strip():
+        return ([], "")
+
+    cleaned = _HTML_COMMENT_RE.sub("", raw).replace("\r\n", "\n").replace("\r", "\n")
+    normalized_lines: list[str] = []
+    blank_streak = 0
+    for line in cleaned.split("\n"):
+        stripped_end = line.rstrip()
+        if not stripped_end.strip():
+            blank_streak += 1
+            if blank_streak <= 1 and normalized_lines:
+                normalized_lines.append("")
+            continue
+        blank_streak = 0
+        normalized_lines.append(stripped_end)
+
+    while normalized_lines and not normalized_lines[-1].strip():
+        normalized_lines.pop()
+
+    if not normalized_lines:
+        return ([], "")
+
+    highlights: list[str] = []
+    for line in normalized_lines:
+        bullet_match = _BULLET_LINE_RE.match(line)
+        if bullet_match:
+            item = bullet_match.group(1).strip()
+            if item:
+                highlights.append(item)
+                if len(highlights) >= highlight_limit:
+                    break
+
+    if not highlights:
+        for line in normalized_lines:
+            stripped = line.strip()
+            if not stripped or _HEADING_LINE_RE.match(stripped) or _RULE_LINE_RE.match(stripped):
+                continue
+            highlights.append(stripped)
+            if len(highlights) >= highlight_limit:
+                break
+
+    preview_lines = normalized_lines[:preview_line_limit]
+    changelog_preview = "\n".join(preview_lines).strip()
+    if len(normalized_lines) > preview_line_limit:
+        changelog_preview = f"{changelog_preview}\n..."
+    return (highlights, changelog_preview)
+
+
+def _assess_version_diff(
+    installed_version: str,
+    latest_tag: str,
+    *,
+    parse_ver_fn: Callable[[str], Any],
+) -> dict[str, Any]:
+    """Compare ``installed_version`` against ``latest_tag`` into a plain-English diff."""
+    inst_raw = str(installed_version or "").strip()
+    latest_raw = str(latest_tag or "").strip()
+    inst_label = _normalize_version_label(inst_raw)
+    latest_label = _normalize_version_label(latest_raw)
+    upgrade_command = "fractalpus upgrade --latest"
+
+    inst_ver = parse_ver_fn(inst_raw) if inst_raw else ()
+    latest_ver = parse_ver_fn(latest_raw) if latest_raw else ()
+
+    if not latest_raw or not inst_ver or not latest_ver:
+        status = "unknown"
+        version_diff = f"{inst_label} vs {latest_label}"
+        summary = (
+            f"Could not reliably compare installed version {inst_label} "
+            f"against latest release {latest_label}."
+        )
+        upgrade_preview = f"Run: {upgrade_command}"
+    elif latest_ver > inst_ver:
+        status = "update_available"
+        version_diff = f"{inst_label} -> {latest_label}"
+        summary = f"Update available: {inst_label} -> {latest_label}."
+        upgrade_preview = f"Run: {upgrade_command}"
+    elif latest_ver == inst_ver:
+        status = "up_to_date"
+        version_diff = f"{inst_label} (up to date)"
+        summary = f"You are up to date on {inst_label}."
+        upgrade_preview = "No upgrade needed."
+    else:
+        status = "ahead_of_latest"
+        version_diff = f"{inst_label} (ahead of {latest_label})"
+        summary = (
+            f"Your installed version {inst_label} is ahead of the latest "
+            f"published release {latest_label}."
+        )
+        upgrade_preview = "No upgrade needed (already ahead of latest release)."
+
+    return {
+        "status": status,
+        "update_available": status == "update_available",
+        "version_diff": version_diff,
+        "summary": summary,
+        "upgrade_command": upgrade_command,
+        "upgrade_preview": upgrade_preview,
+    }
+
+
+def build_upgrade_check_payload(
+    *,
+    installed_version: str,
+    release: dict[str, Any] | None,
+    parse_ver_fn: Callable[[str], Any],
+    auto_upgrade_hook_enabled: bool = False,
+) -> dict[str, Any]:
+    """Build the unified JSON-serializable payload for ``fractalpus upgrade --check``."""
+    rel = release if isinstance(release, dict) else {}
+    latest_tag = str(rel.get("tag_name") or "").strip()
+    release_url = str(rel.get("html_url") or "").strip()
+    release_name = str(rel.get("name") or "").strip()
+    published_at = str(rel.get("published_at") or "").strip()
+    body = str(rel.get("body") or "")
+
+    diff = _assess_version_diff(
+        installed_version,
+        latest_tag,
+        parse_ver_fn=parse_ver_fn,
+    )
+    highlights, changelog_preview = _extract_release_highlights(body)
+
+    return {
+        "ok": True,
+        "offline": False,
+        "installed_version": str(installed_version or "").strip(),
+        "latest_release": latest_tag,
+        "update_available": diff["update_available"],
+        "status": diff["status"],
+        "summary": diff["summary"],
+        "version_diff": diff["version_diff"],
+        "release_name": release_name,
+        "published_at": published_at,
+        "highlights": highlights,
+        "changelog_preview": changelog_preview,
+        "upgrade_command": diff["upgrade_command"],
+        "upgrade_preview": diff["upgrade_preview"],
+        "auto_upgrade_hook_enabled": bool(auto_upgrade_hook_enabled),
+        "release_url": release_url,
+    }
+
+
+def build_upgrade_check_offline_payload(
+    installed_version: str,
+    error: str,
+    *,
+    auto_upgrade_hook_enabled: bool = False,
+) -> dict[str, Any]:
+    """Build a graceful offline/error payload for ``fractalpus upgrade --check``."""
+    inst_clean = str(installed_version or "").strip()
+    inst_label = _normalize_version_label(inst_clean)
+    err_clean = str(error or "network error").strip()
+    return {
+        "ok": False,
+        "offline": True,
+        "status": "offline",
+        "installed_version": inst_clean,
+        "latest_release": "",
+        "update_available": False,
+        "upgrade_command": "fractalpus upgrade --latest",
+        "upgrade_preview": "Retry when online: fractalpus upgrade --check",
+        "auto_upgrade_hook_enabled": bool(auto_upgrade_hook_enabled),
+        "release_url": "",
+        "release_name": "",
+        "published_at": "",
+        "highlights": [],
+        "changelog_preview": "",
+        "version_diff": f"{inst_label} (offline)",
+        "error": err_clean,
+        "summary": (
+            f"Offline or unable to reach GitHub Releases ({err_clean}). "
+            f"Installed version {inst_label} was not changed."
+        ),
+    }
+
+
+def format_upgrade_check_text(payload: dict[str, Any]) -> str:
+    """Format an ``upgrade --check`` payload as crisp, plain-English terminal text."""
+    lines: list[str] = []
+    if payload.get("offline"):
+        inst = str(payload.get("installed_version") or "").strip() or "unknown"
+        lines.append("status: offline")
+        lines.append(f"installed: {inst}")
+        summary = str(payload.get("summary") or "").strip()
+        if summary:
+            lines.append(summary)
+        nxt = str(payload.get("upgrade_preview") or "").strip()
+        if nxt:
+            lines.append(f"next: {nxt}")
+        return "\n".join(lines)
+
+    version_diff = str(payload.get("version_diff") or "").strip()
+    summary = str(payload.get("summary") or "").strip()
+    if version_diff:
+        lines.append(f"version: {version_diff}")
+    if summary:
+        lines.append(f"summary: {summary}")
+
+    release_name = str(payload.get("release_name") or "").strip()
+    published_at = str(payload.get("published_at") or "").strip()
+    if release_name and published_at:
+        lines.append(f"release: {release_name} ({published_at})")
+    elif release_name:
+        lines.append(f"release: {release_name}")
+    elif published_at:
+        lines.append(f"published: {published_at}")
+
+    highlights = list(payload.get("highlights") or [])
+    changelog_preview = str(payload.get("changelog_preview") or "").strip()
+    if highlights:
+        lines.append("highlights:")
+        for item in highlights:
+            lines.append(f"  - {item}")
+    elif changelog_preview:
+        lines.append("changelog:")
+        for line in changelog_preview.splitlines():
+            lines.append(f"  {line}")
+    else:
+        lines.append("changelog: No release notes were published for this release.")
+
+    release_url = str(payload.get("release_url") or "").strip()
+    if release_url:
+        lines.append(f"url: {release_url}")
+
+    if payload.get("update_available"):
+        cmd = str(payload.get("upgrade_command") or "fractalpus upgrade --latest").strip()
+        lines.append(f"upgrade: {cmd}")
+    else:
+        preview = str(payload.get("upgrade_preview") or "").strip()
+        if preview:
+            lines.append(f"upgrade: {preview}")
+
+    return "\n".join(lines)
+
+
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "MIGRATION_NOTE_V1_2",
     "_refresh_plugin_install",
@@ -569,4 +833,10 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_sync_repo_lockfile",
     "_try_prune_cards",
     "_collect_modified_files",
+    "_normalize_version_label",
+    "_extract_release_highlights",
+    "_assess_version_diff",
+    "build_upgrade_check_payload",
+    "build_upgrade_check_offline_payload",
+    "format_upgrade_check_text",
 )

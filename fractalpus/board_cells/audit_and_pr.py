@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import pathlib
 import re
 import tempfile
@@ -122,6 +123,208 @@ def _parse_positive_int(raw: Any) -> int | None:
         val = int(text)
         return val if val > 0 else None
     return None
+
+
+def _parse_issue_scope(raw: Any, *, flag_name: str = "--issue") -> list[int]:
+    """Parse optional epic/issue scope filter into deduplicated positive integers."""
+    if raw is None:
+        return []
+    items: list[Any]
+    if isinstance(raw, bool):
+        raise TypeError(f"{flag_name} must be a positive integer, got {raw!r}")
+    if isinstance(raw, int):
+        items = [raw]
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        items = [part.strip() for part in text.split(",") if part.strip()]
+    elif isinstance(raw, Sequence):
+        items = list(raw)
+    else:
+        raise TypeError(f"{flag_name} must be a positive integer or list of integers, got {raw!r}")
+
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in items:
+        if isinstance(item, str) and "," in item:
+            for sub in _parse_issue_scope(item, flag_name=flag_name):
+                if sub not in seen:
+                    seen.add(sub)
+                    out.append(sub)
+            continue
+        num = _parse_positive_int(item)
+        if num is None:
+            raise ValueError(f"{flag_name} must contain positive integers, got {item!r}")
+        if num not in seen:
+            seen.add(num)
+            out.append(num)
+    return out
+
+
+def _issue_parent_epic_refs(issue: Mapping[str, Any]) -> set[int]:
+    """Extract parent Epic/issue numbers from metadata fields or body/title markers."""
+    from .drift_helpers import _PARENT_EPIC_REF_RE
+    from .subissues import _extract_issue_parent_number
+
+    refs: set[int] = set()
+    parent_num = _extract_issue_parent_number(dict(issue))
+    if parent_num is not None:
+        refs.add(parent_num)
+    epic_val = issue.get("epic")
+    epic_num = _parse_positive_int(
+        epic_val.get("number") if isinstance(epic_val, Mapping) else epic_val
+    )
+    if epic_num is not None:
+        refs.add(epic_num)
+    combined = f"{issue.get('title') or ''}\n{issue.get('body') or ''}"
+    for match in _PARENT_EPIC_REF_RE.finditer(combined):
+        raw_num = match.group(1) or match.group(2)
+        parsed = _parse_positive_int(raw_num)
+        if parsed is not None:
+            refs.add(parsed)
+    return refs
+
+
+def filter_issues_by_scope(
+    issues: Sequence[dict[str, Any]],
+    *,
+    epic_nums: Sequence[int] = (),
+    issue_nums: Sequence[int] = (),
+) -> tuple[list[dict[str, Any]], set[int] | None]:
+    """Filter issues strictly to target Epic(s) (+ linked sub-issues) and/or Issue(s)."""
+    from .subissues import _extract_issue_subissues
+
+    epic_list = [int(n) for n in epic_nums if _parse_positive_int(n) is not None]
+    issue_list = [int(n) for n in issue_nums if _parse_positive_int(n) is not None]
+    if not epic_list and not issue_list:
+        return list(issues), None
+
+    allowed: set[int] = set(issue_list) | set(epic_list)
+    by_num: dict[int, dict[str, Any]] = {}
+    parent_to_children: dict[int, set[int]] = {}
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        num = _parse_positive_int(issue.get("number"))
+        if num is None:
+            continue
+        by_num[num] = issue
+        for sub in _extract_issue_subissues(issue):
+            sub_num = _parse_positive_int(sub.get("number"))
+            if sub_num is not None:
+                parent_to_children.setdefault(num, set()).add(sub_num)
+        for parent_num in _issue_parent_epic_refs(issue):
+            parent_to_children.setdefault(parent_num, set()).add(num)
+
+    # Expand linked sub-issues transitively from requested epics.
+    frontier = list(epic_list)
+    visited: set[int] = set()
+    while frontier:
+        current = frontier.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        for child_num in parent_to_children.get(current, ()):
+            if child_num not in allowed:
+                allowed.add(child_num)
+                frontier.append(child_num)
+
+    filtered = [
+        issue
+        for issue in issues
+        if isinstance(issue, dict) and _parse_positive_int(issue.get("number")) in allowed
+    ]
+    return filtered, allowed
+
+
+def build_remediation_cmd(finding: Mapping[str, Any], *, repo: str = "") -> str:
+    """Return a deterministic executable remediation CLI command for an audit finding."""
+    existing_cmd = str(finding.get("remediation_cmd") or "").strip()
+    if existing_cmd:
+        return existing_cmd
+
+    kind = str(finding.get("kind") or "").strip()
+    num = _parse_positive_int(finding.get("issue_number"))
+    issue_token = str(num) if num is not None else "<ISSUE_NUM>"
+    repo_flag = f" -R {repo}" if repo else ""
+    existing_rem = str(finding.get("remediation") or "").strip()
+
+    if kind == "orphan_sub_issue":
+        return f"fractalpus board link{repo_flag} --epic <EPIC_NUM> --issue {issue_token}"
+    if kind == "missing_level_label":
+        return f"gh issue edit {issue_token}{repo_flag} --add-label level:L2"
+    if kind in {"issue_hollow_spec", "living_memory_missing"}:
+        return f"fractalpus board enrich{repo_flag} --issue {issue_token}"
+    if kind == "merged_pr_unclosed_issue":
+        if existing_rem.startswith(("gh ", "fractalpus ")):
+            return existing_rem
+        return f'gh issue close {issue_token}{repo_flag} --comment "Closed by merged PR"'
+    if kind in {"status_conflict", "stale_in_progress"}:
+        if existing_rem.startswith("fractalpus board transition"):
+            return existing_rem
+        return f"fractalpus board transition{repo_flag} --issue {issue_token} --status ready"
+    if kind == "mega_epic_orphan":
+        return f"fractalpus board relate{repo_flag} --from {issue_token} --to <EPIC_NUM> --kind portfolio_child --link"
+    if kind == "mega_epic_unlinked_epic":
+        return f"fractalpus board relate{repo_flag} --from <MEGA_EPIC_NUM> --to {issue_token} --kind portfolio_child --link"
+    if kind == "mega_epic_close_readiness":
+        if existing_rem.startswith("fractalpus board "):
+            return existing_rem
+        return f"fractalpus board close{repo_flag} --issue {issue_token}"
+    if kind == "mega_epic_starvation":
+        return f"fractalpus board transition{repo_flag} --issue <CHILD_NUM> --status in-progress"
+    if kind in {"mega_epic_missing_sections", "mega_epic_dormant_capability"}:
+        return f"gh issue edit {issue_token}{repo_flag} --body-file <updated_body.md>"
+    if kind == "mega_epic_label_mismatch":
+        if existing_rem.startswith("gh issue edit"):
+            return existing_rem
+        return f"gh issue edit {issue_token}{repo_flag} --remove-label type:epic"
+    if kind == "mega_epic_relation_cycle":
+        return f"gh issue view {issue_token}{repo_flag} --comments"
+    if existing_rem.startswith(("fractalpus ", "gh ")):
+        return existing_rem
+    return f"gh issue view {issue_token}{repo_flag}"
+
+
+def _attach_remediation_cmds(report: dict[str, Any], *, repo: str = "") -> None:
+    findings = report.get("findings")
+    if not isinstance(findings, list):
+        return
+    for finding in findings:
+        if isinstance(finding, dict):
+            finding["remediation_cmd"] = build_remediation_cmd(finding, repo=repo)
+
+
+def _inject_remediation_cmd_lines(markdown: str, findings: Sequence[Mapping[str, Any]]) -> str:
+    """Ensure every rendered Markdown finding includes its deterministic ``remediation_cmd``."""
+    if not findings:
+        return markdown
+    by_key: dict[tuple[int, str], str] = {}
+    for f in findings:
+        num = _parse_positive_int(f.get("issue_number"))
+        kind = str(f.get("kind") or "")
+        cmd = str(f.get("remediation_cmd") or "").strip()
+        if num is not None and kind and cmd:
+            by_key[(num, kind)] = cmd
+    if not by_key:
+        return markdown
+    out_lines: list[str] = []
+    current_key: tuple[int, str] | None = None
+    header_re = re.compile(r"^- \*\*#(\d+)\b.*?\(`([^`]+)`\):")
+    for line in markdown.splitlines():
+        m = header_re.match(line)
+        if m:
+            current_key = (int(m.group(1)), m.group(2))
+            out_lines.append(line)
+            continue
+        out_lines.append(line)
+        if current_key is not None and line.startswith("  - Fix:"):
+            cmd = by_key.pop(current_key, "")
+            if cmd:
+                out_lines.append(f"  - remediation_cmd: `{cmd}`")
+            current_key = None
+    return "\n".join(out_lines)
 
 
 def _parse_json_dict_list(raw: str, *, label: str) -> list[dict[str, Any]]:
@@ -411,12 +614,27 @@ def cmd_audit(args: argparse.Namespace) -> int:
     _render_markdown = _facade_attr("render_board_audit_markdown", render_board_audit_markdown)
 
     repo = _resolve_repo(args.repo)
+    raw_epic = getattr(args, "epic", None)
+    if raw_epic is None:
+        raw_epic = os.environ.get("FRACTALPUS_BOARD_AUDIT_EPIC")
+    raw_issue = getattr(args, "issue", None)
+    if raw_issue is None:
+        raw_issue = os.environ.get("FRACTALPUS_BOARD_AUDIT_ISSUE")
+    epic_nums = _parse_issue_scope(raw_epic, flag_name="--epic")
+    issue_nums = _parse_issue_scope(raw_issue, flag_name="--issue")
+    is_scoped = bool(epic_nums or issue_nums)
+
     issues, open_prs, merged_prs = _fetch_data(repo)
+    scoped_issues, allowed_issue_nums = filter_issues_by_scope(
+        issues,
+        epic_nums=epic_nums,
+        issue_nums=issue_nums,
+    )
     ops_dir = str(args.ops_dir or "").strip()
     ops_dir_provided = bool(ops_dir)
     shift_cards = _load_shift_cards(ops_dir) if ops_dir_provided else []
     report = _analyze_drift(
-        issues,
+        scoped_issues,
         open_prs=open_prs,
         merged_prs=merged_prs,
         shift_cards=shift_cards,
@@ -426,14 +644,21 @@ def cmd_audit(args: argparse.Namespace) -> int:
         strict=bool(args.strict),
         semantic=bool(getattr(args, "semantic", False)),
     )
+    _attach_remediation_cmds(report, repo=repo)
+    if is_scoped:
+        report["scope"] = {
+            "epic": list(epic_nums),
+            "issue": list(issue_nums),
+            "issue_numbers": sorted(allowed_issue_nums or ()),
+        }
     disjoint_report: DisjointnessAuditReport | None = None
     if getattr(args, "check_disjoint", False):
-        disjoint_report = audit_wave_disjointness(issues)
+        disjoint_report = audit_wave_disjointness(scoped_issues)
         report["wave_disjointness"] = disjoint_report.to_dict()
         if not disjoint_report.disjoint and bool(args.strict):
             report["strict_failed"] = True
     report["portfolio_rollup"] = _compute_portfolio_rollup_summary(
-        issues,
+        scoped_issues,
         disjointness_report=disjoint_report,
     )
     summary_data = report.get("summary") or {}
@@ -476,10 +701,16 @@ def cmd_audit(args: argparse.Namespace) -> int:
             "strict_failed": bool(report.get("strict_failed", False)),
         }
         if args.json:
+            if is_scoped:
+                summary_payload["scope"] = report["scope"]
             print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
         else:
+            scope_suffix = ""
+            if is_scoped:
+                scope_ids = ",".join(str(n) for n in sorted(allowed_issue_nums or ()))
+                scope_suffix = f" scope={scope_ids}"
             print(
-                f"[gh_board audit] repo={repo} total={summary_payload['total']} "
+                f"[gh_board audit] repo={repo}{scope_suffix} total={summary_payload['total']} "
                 f"P0={summary_payload['P0']} P1={summary_payload['P1']} P2={summary_payload['P2']} "
                 f"strict_failed={summary_payload['strict_failed']}"
             )
@@ -487,7 +718,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print(_render_markdown(report))
+        rendered = _render_markdown(report)
+        rendered = _inject_remediation_cmd_lines(rendered, list(report.get("findings") or []))
+        print(rendered)
     return 1 if report["strict_failed"] else 0
 
 

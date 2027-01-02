@@ -243,6 +243,55 @@ def _format_guidance(status: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+_AUDIT_EPIC_ENV = "FRACTALPUS_BOARD_AUDIT_EPIC"
+_AUDIT_ISSUE_ENV = "FRACTALPUS_BOARD_AUDIT_ISSUE"
+
+
+def _extract_audit_scope_flags(
+    forwarded: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Extract ``--epic`` / ``--issue`` flags from ``fractalpus board audit`` args."""
+    if not forwarded or forwarded[0] != "audit" or _should_skip_preflight(forwarded):
+        return forwarded, [], []
+    clean: list[str] = [forwarded[0]]
+    epics: list[str] = []
+    issues: list[str] = []
+    idx = 1
+    while idx < len(forwarded):
+        tok = forwarded[idx]
+        if tok == "--epic":
+            if idx + 1 >= len(forwarded):
+                raise ValueError("--epic requires a positive integer argument")
+            val = str(forwarded[idx + 1]).strip()
+            epics.append(val)
+            idx += 2
+            continue
+        if tok.startswith("--epic="):
+            val = tok.split("=", 1)[1].strip()
+            if not val:
+                raise ValueError("--epic requires a positive integer argument")
+            epics.append(val)
+            idx += 1
+            continue
+        if tok == "--issue":
+            if idx + 1 >= len(forwarded):
+                raise ValueError("--issue requires a positive integer argument")
+            val = str(forwarded[idx + 1]).strip()
+            issues.append(val)
+            idx += 2
+            continue
+        if tok.startswith("--issue="):
+            val = tok.split("=", 1)[1].strip()
+            if not val:
+                raise ValueError("--issue requires a positive integer argument")
+            issues.append(val)
+            idx += 1
+            continue
+        clean.append(tok)
+        idx += 1
+    return clean, epics, issues
+
+
 def _dispatch_board(forwarded: list[str]) -> int:
     if not _should_skip_preflight(forwarded):
         status = detect_github_board_readiness()
@@ -253,8 +302,37 @@ def _dispatch_board(forwarded: list[str]) -> int:
                 sys.stderr.write(_format_guidance(status))
             return 1
 
-    cli = get_cli_module()
-    return cli._dispatch_script_main("gh_board", forwarded, prog_label="fractalpus board", pass_argv=True)
+    try:
+        clean_forwarded, audit_epics, audit_issues = _extract_audit_scope_flags(forwarded)
+    except ValueError as exc:
+        sys.stderr.write(f"fractalpus board audit: {exc}\n")
+        return 2
+
+    prev_epic = os.environ.get(_AUDIT_EPIC_ENV)
+    prev_issue = os.environ.get(_AUDIT_ISSUE_ENV)
+    try:
+        if audit_epics:
+            os.environ[_AUDIT_EPIC_ENV] = ",".join(audit_epics)
+        if audit_issues:
+            os.environ[_AUDIT_ISSUE_ENV] = ",".join(audit_issues)
+        cli = get_cli_module()
+        return cli._dispatch_script_main(
+            "gh_board",
+            clean_forwarded,
+            prog_label="fractalpus board",
+            pass_argv=True,
+        )
+    finally:
+        if audit_epics:
+            if prev_epic is None:
+                os.environ.pop(_AUDIT_EPIC_ENV, None)
+            else:
+                os.environ[_AUDIT_EPIC_ENV] = prev_epic
+        if audit_issues:
+            if prev_issue is None:
+                os.environ.pop(_AUDIT_ISSUE_ENV, None)
+            else:
+                os.environ[_AUDIT_ISSUE_ENV] = prev_issue
 
 
 def cmd_board(args: argparse.Namespace) -> int:

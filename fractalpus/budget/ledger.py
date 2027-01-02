@@ -37,7 +37,6 @@ from fractalpus.budget.ledger_cells.models import (  # noqa: F401
     DEFAULT_DOGFOOD_RUN_SCOPE,
     DEFAULT_EMBEDDED_LLM_SCOPE_CAPS,
     DEFAULT_JEV_SCOPE_CAPS,
-    HOSTED_JEV_ENDPOINT,
     HOSTED_JEV_MODEL_ID,
     HOSTED_JEV_PRICING_BASIS,
     LEGACY_DEFAULT_SCOPE_CAPS,
@@ -52,8 +51,6 @@ from fractalpus.budget.ledger_cells.models import (  # noqa: F401
     OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M,
     OPENROUTER_DEEPSEEK_V41_1214_TEE_MODEL,
     OPENROUTER_ENDPOINT,
-    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
-    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     UNCAPPED_HIGH_WATERMARK_USD,
     BudgetLedgerError,
     BudgetReconciliationReceipt,
@@ -75,6 +72,11 @@ from fractalpus.budget.runaway_loop_breaker import (
 from fractalpus.strangler_cells import budget_ledger_helpers as _helpers
 
 _T = TypeVar("_T")
+
+# Canonical SSOT constants kept on ledger.py.
+HOSTED_JEV_ENDPOINT: str = "https://api.typesafe.ai/v1/systemone"
+TYPESAFE_STD_2027_INPUT_USD_PER_1M: float = 0.042
+TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: float = 0.0
 
 # Re-exported helper aliases for full public & internal compatibility.
 _find_budget_ledger_s0_binary = _rollup_cell._find_budget_ledger_s0_binary

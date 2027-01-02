@@ -279,11 +279,18 @@ def test_disk_floor_gate_no_worktree_pool_checks_repo_drive_not_low_temp_drive(
     monkeypatch.delenv("FRACTALPUS_NO_WORKTREE_POOL", raising=False)
     monkeypatch.delenv("FRACTALPUS_DISABLE_DISK_GUARD", raising=False)
 
-    # Simulate distinct volumes: repo_dir has 120 GB free, temp_dir has 2 GB free.
-    monkeypatch.setattr(
-        "fractalpus.bus.launch_cells.disk_floor_gate._drive_key",
-        lambda p: "REPO:" if "repo_vol" in str(p) else "TEMP:",
-    )
+    # Simulate distinct volumes via public stdlib boundary: repo_dir has 120 GB free, temp_dir has 2 GB free.
+    real_splitdrive = os.path.splitdrive
+
+    def fake_splitdrive(p: str | os.PathLike[str]) -> tuple[str, str]:
+        s = os.fspath(p)
+        if "repo_vol" in s:
+            return ("REPO:", s)
+        if "temp_vol" in s:
+            return ("TEMP:", s)
+        return real_splitdrive(s)
+
+    monkeypatch.setattr(os.path, "splitdrive", fake_splitdrive)
 
     def fake_usage(path: str | pathlib.Path) -> _Usage:
         if "repo_vol" in str(path):

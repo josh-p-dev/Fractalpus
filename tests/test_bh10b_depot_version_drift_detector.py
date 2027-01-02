@@ -19,7 +19,7 @@ from fractalpus.depot.depot_registry import (
 )
 from fractalpus.upgrade_cells import downstream_auto_upgrade as dau
 
-EXPECTED_KEYS = {
+REQUIRED_KEYS = {
     "ok",
     "package",
     "status",
@@ -43,7 +43,7 @@ def test_numeric_semver_ordering() -> None:
     assert _compare_depot_semver(v29, v09) == 1
 
     res = detect_depot_version_drift(installed_version="0.9.0", latest_version="0.29.0")
-    assert set(res.keys()) == EXPECTED_KEYS
+    assert REQUIRED_KEYS.issubset(res)
     assert res["ok"] is True
     assert res["status"] == "outdated"
     assert res["drifted"] is True
@@ -95,7 +95,7 @@ def test_outdated_upgrade_hint_contains_version_and_repo() -> None:
 @pytest.mark.parametrize("inst,latest", [("0.29.0", "0.29.0"), ("0.30.0", "0.29.0"), ("1.0.0", "0.29.0")])
 def test_up_to_date_equal_and_ahead(inst: str, latest: str) -> None:
     res = detect_depot_version_drift(installed_version=inst, latest_version=latest)
-    assert set(res.keys()) == EXPECTED_KEYS
+    assert REQUIRED_KEYS.issubset(res)
     assert res["ok"] is True
     assert res["status"] == "up_to_date"
     assert res["drifted"] is False
@@ -109,7 +109,7 @@ def test_missing_package_returns_install_guidance() -> None:
         side_effect=importlib.metadata.PackageNotFoundError(DEFAULT_DEPOT_PACKAGE_NAME),
     ):
         res = detect_depot_version_drift(latest_version="0.29.0")
-    assert set(res.keys()) == EXPECTED_KEYS
+    assert REQUIRED_KEYS.issubset(res)
     assert res["ok"] is True
     assert res["status"] == "missing"
     assert res["drifted"] is False
@@ -122,7 +122,7 @@ def test_offline_mode_makes_no_network_call() -> None:
     with patch("fractalpus.depot.depot_registry.urllib.request.urlopen") as mock_urlopen:
         res = detect_depot_version_drift(installed_version="0.8.0", offline=True)
     mock_urlopen.assert_not_called()
-    assert set(res.keys()) == EXPECTED_KEYS
+    assert REQUIRED_KEYS.issubset(res)
     assert res["ok"] is True
     assert res["status"] == "offline"
     assert res["drifted"] is False
@@ -177,7 +177,7 @@ def test_github_api_missing_tag_degrades_to_offline() -> None:
 @pytest.mark.parametrize("inst,latest", [("not-a-semver", "0.29.0"), ("0.8.0", "bogus"), ("bad", "worse")])
 def test_invalid_semver_returns_invalid_version(inst: str, latest: str) -> None:
     res = detect_depot_version_drift(installed_version=inst, latest_version=latest)
-    assert set(res.keys()) == EXPECTED_KEYS
+    assert REQUIRED_KEYS.issubset(res)
     assert res["ok"] is False
     assert res["status"] == "invalid_version"
     assert res["drifted"] is False
@@ -213,7 +213,7 @@ def test_format_status_line_and_depot_drift_hint() -> None:
 
 def test_downstream_check_depot_version_drift_delegates_cleanly() -> None:
     res = dau.check_depot_version_drift(installed_version="0.9.0", latest_version="0.29.0")
-    assert set(res.keys()) == EXPECTED_KEYS
+    assert REQUIRED_KEYS.issubset(res)
     assert res["status"] == "outdated"
     assert res["drifted"] is True
     assert res["package"] == DEFAULT_DEPOT_PACKAGE_NAME

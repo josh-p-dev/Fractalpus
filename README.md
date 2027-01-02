@@ -40,6 +40,14 @@
 
 ## Start Here
 
+### 60-Second Quickstart (Offline, $0)
+
+```bash
+fractalpus start
+```
+
+One command detects your local environment (`claude`, `codex`, `gh` auth, `blood`, and `smartscript-depot`), prints crisp **What / How / Why** opt-in cards, writes a starter `.ops/fractalpus.json` if missing, verifies hook isolation, and runs the offline demo tour — with zero API keys and zero network calls.
+
 ### Step 1 — First-Time Install & Setup (Paste Into Any Fresh Chat)
 
 If Fractalpus is not installed yet, paste this plain-English prompt into any Antigravity or coding-agent chat inside your repository. No slash commands needed yet:

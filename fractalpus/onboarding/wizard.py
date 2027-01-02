@@ -8,6 +8,7 @@ offline demo tour, and returns a machine-readable JSON receipt.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
@@ -141,6 +142,146 @@ def _detect_stack(repo_root: Path) -> tuple[list[str], list[str]]:
     return langs_fallback, runners_fallback
 
 
+def _detect_gh_auth() -> dict[str, Any]:
+    """Check ``gh`` CLI availability and offline auth state with zero network calls."""
+    gh_bin = shutil.which("gh")
+    env_token = bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
+    home = Path.home()
+    hosts_candidates = [
+        home / ".config" / "gh" / "hosts.yml",
+        Path(os.environ.get("APPDATA", "")) / "GitHub CLI" / "hosts.yml"
+        if os.environ.get("APPDATA")
+        else None,
+    ]
+    hosts_file = next(
+        (p for p in hosts_candidates if p is not None and p.is_file()),
+        None,
+    )
+    authenticated = env_token or (hosts_file is not None)
+    if gh_bin and authenticated:
+        status = "authenticated"
+    elif gh_bin:
+        status = "unauthenticated"
+    elif authenticated:
+        status = "token_only"
+    else:
+        status = "missing"
+    return {
+        "detected": bool(gh_bin),
+        "authenticated": authenticated,
+        "status": status,
+        "path": gh_bin,
+        "offline_check": True,
+    }
+
+
+def _detect_tools() -> dict[str, dict[str, Any]]:
+    """Offline auto-detection of the 5 optional Day-0 tools (zero network calls)."""
+    home = Path.home()
+    claude_bin = shutil.which("claude")
+    claude_present = bool(
+        claude_bin or os.environ.get("CLAUDE_CODE") or (home / ".claude").is_dir()
+    )
+    codex_bin = shutil.which("codex")
+    codex_present = bool(
+        codex_bin or os.environ.get("CODEX_HOME") or (home / ".codex").is_dir()
+    )
+    blood_bin = shutil.which("blood")
+    blood_present = bool(
+        blood_bin or os.environ.get("BLOOD_HOME") or (home / ".blood").is_dir()
+    )
+    depot_bin = shutil.which("smartscript-depot")
+    depot_spec = importlib.util.find_spec("smartscript_depot") is not None
+    depot_present = bool(
+        depot_bin or depot_spec or os.environ.get("SMARTSCRIPT_DEPOT_HOME")
+    )
+    return {
+        "claude": {
+            "detected": claude_present,
+            "status": "ready" if claude_present else "missing",
+            "path": claude_bin,
+            "offline_check": True,
+        },
+        "codex": {
+            "detected": codex_present,
+            "status": "ready" if codex_present else "missing",
+            "path": codex_bin,
+            "offline_check": True,
+        },
+        "gh": _detect_gh_auth(),
+        "blood": {
+            "detected": blood_present,
+            "status": "ready" if blood_present else "missing",
+            "path": blood_bin,
+            "offline_check": True,
+        },
+        "smartscript-depot": {
+            "detected": depot_present,
+            "status": "ready" if depot_present else "missing",
+            "path": depot_bin,
+            "module_available": depot_spec,
+            "offline_check": True,
+        },
+    }
+
+
+def build_capability_cards(tools: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build crisp What / How / Why opt-in cards for the 5 auto-detected tools."""
+    specs = [
+        (
+            "claude",
+            "Claude Code",
+            "Headless cross-family reviewer and parallel builder CLI.",
+            "Install `claude` CLI and opt in with `fractalpus peer-review --engine claude`.",
+            "Independent second-family review catches blind spots before merge.",
+        ),
+        (
+            "codex",
+            "Codex CLI",
+            "Scoped peer-sniper and audit CLI for PR red-teaming and forensics.",
+            "Install `codex` CLI and configure `.codex/hooks.json` via `fractalpus init`.",
+            "Adds fast cross-harness verification without changing your primary editor.",
+        ),
+        (
+            "gh",
+            "GitHub CLI (gh)",
+            "Connects Epics, Sub-Issues, PRs, and CI status to your swarm.",
+            "Run `gh auth login` (or set `GH_TOKEN`) when you are ready to go online.",
+            "Turns GitHub Issues into living project memory and enables stream-merging.",
+        ),
+        (
+            "blood",
+            "Blood Runtime",
+            "Deterministic local S0 compiler/runtime for fast zero-token scripts.",
+            "Install `blood` and add it to PATH; run via `fractalpus smartscript run`.",
+            "Cuts token spend and latency on repeatable checks and scrubbers.",
+        ),
+        (
+            "smartscript-depot",
+            "SmartScript Depot",
+            "Reusable catalog of composable S0+S1+S2 workflow SmartScripts.",
+            "Install `smartscript-depot` (`pip install smartscript-depot`) to mount `depot://`.",
+            "Reuses proven automation recipes across repos instead of reinventing them.",
+        ),
+    ]
+    cards: list[dict[str, Any]] = []
+    for tool_id, name, what, how, why in specs:
+        info = tools.get(tool_id, {})
+        cards.append(
+            {
+                "id": tool_id,
+                "name": name,
+                "detected": bool(info.get("detected", False)),
+                "status": str(info.get("status", "missing")),
+                "opt_in": True,
+                "what": what,
+                "how": how,
+                "why": why,
+            }
+        )
+    return cards
+
+
 def detect_environment(repo_root: Path) -> dict[str, Any]:
     languages, test_runners = _detect_stack(repo_root)
     return {
@@ -153,6 +294,7 @@ def detect_environment(repo_root: Path) -> dict[str, Any]:
         "languages": languages,
         "test_runners": test_runners,
         "harnesses": _detect_harnesses(),
+        "tools": _detect_tools(),
     }
 
 
@@ -300,6 +442,7 @@ def run_start_wizard(
         org_name = _prompt_with_default("Organization / repo name", default_org)
 
     environment = detect_environment(resolved_root)
+    capability_cards = build_capability_cards(environment.get("tools", {}))
     config_receipt = ensure_starter_config(
         resolved_root,
         force=force,
@@ -351,9 +494,12 @@ def run_start_wizard(
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": ok,
+        "offline": True,
+        "cost_usd": 0,
         "mode": mode,
         "repo_root": str(resolved_root),
         "environment": environment,
+        "capability_cards": capability_cards,
         "config": config_receipt,
         "hooks": hooks_receipt,
         "health": health_receipt,
@@ -388,6 +534,16 @@ def format_wizard_receipt(receipt: dict[str, Any]) -> str:
     ]
     if not demo.get("skipped") and demo.get("summary"):
         lines.extend(["", str(demo["summary"])])
+    cards = receipt.get("capability_cards", [])
+    if cards:
+        lines.extend(["", "Capability Cards (opt-in, offline $0):"])
+        for card in cards:
+            status = card.get("status", "missing")
+            name = card.get("name", card.get("id", "?"))
+            lines.append(f"  [{status}] {name}")
+            lines.append(f"    What: {card.get('what', '')}")
+            lines.append(f"    How:  {card.get('how', '')}")
+            lines.append(f"    Why:  {card.get('why', '')}")
     lines.extend(
         [
             "",

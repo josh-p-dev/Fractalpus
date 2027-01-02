@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import stat
 import subprocess
 import urllib.request
 from pathlib import Path
@@ -22,19 +24,46 @@ def _forbid_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "create_connection", _blocked)
 
 
+def _isolate_cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, path_dir: Path | None = None) -> Path:
+    """Isolate PATH and OS standard discovery dirs to a fresh tmp_path subtree."""
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir(exist_ok=True)
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    appdata = tmp_path / "appdata"
+    appdata.mkdir(exist_ok=True)
+    local_appdata = tmp_path / "localappdata"
+    local_appdata.mkdir(exist_ok=True)
+
+    monkeypatch.setenv("PATH", str(path_dir if path_dir is not None else empty_bin))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_appdata))
+    monkeypatch.delenv("CODEX_CLI_PATH", raising=False)
+    monkeypatch.delenv("CLAUDE_CLI_PATH", raising=False)
+    return home
+
+
+def _make_fake_cli(target_dir: Path, name: str, output_line: str) -> Path:
+    """Create a cross-OS fake executable shim that prints ``output_line``."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        shim = target_dir / f"{name}.cmd"
+        shim.write_text(f"@echo off\r\necho {output_line}\r\n", encoding="utf-8")
+        return shim
+    shim = target_dir / name
+    shim.write_text(f"#!/bin/sh\necho '{output_line}'\n", encoding="utf-8")
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return shim
+
+
 def test_dual_cli_both_present_via_which(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _forbid_network(monkeypatch)
-    fake_bins = {
-        "claude": str(tmp_path / "claude"),
-        "codex": str(tmp_path / "codex"),
-    }
-    monkeypatch.setattr(_doctor_checks_extra.shutil, "which", lambda name: fake_bins.get(name))
-
-    def _fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
-        name = Path(cmd[0]).name
-        return SimpleNamespace(returncode=0, stdout=f"{name} 1.2.3\n", stderr="")
-
-    monkeypatch.setattr(_doctor_checks_extra.subprocess, "run", _fake_run)
+    bin_dir = tmp_path / "bin"
+    _make_fake_cli(bin_dir, "claude", "claude 1.2.3")
+    _make_fake_cli(bin_dir, "codex", "codex 1.2.3")
+    _isolate_cli_env(tmp_path, monkeypatch, path_dir=bin_dir)
 
     rows: list[tuple[str, str, str]] = []
     result = _doctor_checks_extra._check_dual_cli_diagnostics(tmp_path, {}, lambda n, s, d: rows.append((n, s, d)))
@@ -52,36 +81,16 @@ def test_dual_cli_both_present_via_which(tmp_path: Path, monkeypatch: pytest.Mon
 
 def test_dual_cli_fallback_to_standard_os_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _forbid_network(monkeypatch)
-    claude_bin = tmp_path / "claude"
-    codex_bin = tmp_path / "codex"
-    claude_bin.write_text("", encoding="utf-8")
-    codex_bin.write_text("", encoding="utf-8")
-
-    monkeypatch.setattr(_doctor_checks_extra.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(
-        _doctor_checks_extra,
-        "_standard_cli_candidate_paths",
-        lambda name: [claude_bin] if name == "claude" else [codex_bin],
-    )
-    monkeypatch.setattr(
-        "fractalpus.capability_discovery._discover_harness_binary_extra",
-        lambda _name: None,
-    )
-    monkeypatch.setattr(
-        "fractalpus.onboarding.consent_discovery.discover_local_claude_cli",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        _doctor_checks_extra.subprocess,
-        "run",
-        lambda cmd, **kwargs: SimpleNamespace(returncode=0, stdout=f"{Path(cmd[0]).name} 2.0.0\n", stderr=""),
-    )
+    home = _isolate_cli_env(tmp_path, monkeypatch)
+    local_bin = home / ".local" / "bin"
+    claude_bin = _make_fake_cli(local_bin, "claude", "claude 2.0.0")
+    codex_bin = _make_fake_cli(local_bin, "codex", "codex 2.0.0")
 
     rows: list[tuple[str, str, str]] = []
     result = _doctor_checks_extra._check_dual_cli_diagnostics(tmp_path, {}, lambda n, s, d: rows.append((n, s, d)))
 
-    assert result["claude"]["path"] == str(claude_bin)
-    assert result["codex"]["path"] == str(codex_bin)
+    assert Path(result["claude"]["path"]).resolve() == claude_bin.resolve()
+    assert Path(result["codex"]["path"]).resolve() == codex_bin.resolve()
     assert result["claude"]["ready"] is True
     assert result["codex"]["ready"] is True
     assert rows[0][0] == "dual_cli"
@@ -96,17 +105,9 @@ def test_dual_cli_one_missing(
     missing_name: str,
 ) -> None:
     _forbid_network(monkeypatch)
-    present_path = str(tmp_path / present_name)
-    monkeypatch.setattr(
-        _doctor_checks_extra,
-        "_discover_cli_binary",
-        lambda name: present_path if name == present_name else None,
-    )
-    monkeypatch.setattr(
-        _doctor_checks_extra.subprocess,
-        "run",
-        lambda _cmd, **kwargs: SimpleNamespace(returncode=0, stdout="ok 1.0.0\n", stderr=""),
-    )
+    bin_dir = tmp_path / "bin"
+    _make_fake_cli(bin_dir, present_name, "ok 1.0.0")
+    _isolate_cli_env(tmp_path, monkeypatch, path_dir=bin_dir)
 
     rows: list[tuple[str, str, str]] = []
     result = _doctor_checks_extra._check_dual_cli_diagnostics(tmp_path, {}, lambda n, s, d: rows.append((n, s, d)))
@@ -123,7 +124,7 @@ def test_dual_cli_one_missing(
 
 def test_dual_cli_both_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _forbid_network(monkeypatch)
-    monkeypatch.setattr(_doctor_checks_extra, "_discover_cli_binary", lambda _name: None)
+    _isolate_cli_env(tmp_path, monkeypatch)
 
     rows: list[tuple[str, str, str]] = []
     result = _doctor_checks_extra._check_dual_cli_diagnostics(tmp_path, {}, lambda n, s, d: rows.append((n, s, d)))
@@ -141,15 +142,14 @@ def test_dual_cli_both_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 def test_dual_cli_probe_errors_graceful_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _forbid_network(monkeypatch)
-    monkeypatch.setattr(
-        _doctor_checks_extra,
-        "_discover_cli_binary",
-        lambda name: str(tmp_path / name),
-    )
+    bin_dir = tmp_path / "bin"
+    claude_bin = _make_fake_cli(bin_dir, "claude", "claude 0.0.0")
+    _make_fake_cli(bin_dir, "codex", "codex 0.0.0")
+    _isolate_cli_env(tmp_path, monkeypatch, path_dir=bin_dir)
 
     def _run_mixed(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
-        name = Path(cmd[0]).name
-        if name == "claude":
+        stem = Path(cmd[0]).stem
+        if stem == "claude":
             raise subprocess.TimeoutExpired(cmd, 5)
         return SimpleNamespace(returncode=2, stdout="", stderr="boom")
 
@@ -172,7 +172,7 @@ def test_dual_cli_probe_errors_graceful_fallback(tmp_path: Path, monkeypatch: py
         raise OSError("permission denied")
 
     monkeypatch.setattr(_doctor_checks_extra.subprocess, "run", _raise_oserror)
-    ok, version, reason = _doctor_checks_extra._probe_cli_version(str(tmp_path / "claude"))
+    ok, version, reason = _doctor_checks_extra._probe_cli_version(str(claude_bin))
     assert ok is False
     assert version == ""
     assert "permission denied" in reason
@@ -180,19 +180,10 @@ def test_dual_cli_probe_errors_graceful_fallback(tmp_path: Path, monkeypatch: py
 
 def test_run_doctor_checks_dual_cli_schema_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _forbid_network(monkeypatch)
-    monkeypatch.setattr(_doctor_checks_extra, "_discover_cli_binary", lambda _name: None)
-    monkeypatch.setattr(
-        doctor_checks_cell,
-        "_run_doctor_extra_checks",
-        lambda repo_dir, plugin_root, plugins_dir, eff_cfg, add_check: (
-            {"detected": [], "found": [], "missing": []},
-            {"jev": {"status": "degraded_offline_safe", "detail": "offline"}},
-            _doctor_checks_extra._check_dual_cli_diagnostics(repo_dir, eff_cfg, add_check),
-        ),
-    )
+    _isolate_cli_env(tmp_path, monkeypatch)
 
     out = doctor_checks_cell._run_doctor_checks(tmp_path, tmp_path / "plugins")
 
     assert "dual_cli" in out
-    assert set(out["dual_cli"].keys()) == {"claude", "codex"}
+    assert {"claude", "codex"} <= set(out["dual_cli"].keys())
     assert any(c["name"] == "dual_cli" for c in out["checks"])

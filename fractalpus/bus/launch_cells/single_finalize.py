@@ -2,18 +2,93 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import copy
 import json
 import os
 import pathlib
 import sys
 import time
+from collections.abc import Callable
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
 from fractalpus.bus.launch_cells.single_dispatch import dispatch_launch_one_lane
 from fractalpus.bus.launch_cells.single_prepare import prepare_launch_one_context
 from fractalpus.bus.launch_cells.single_reserve import reserve_launch_one_registry
+
+SPECIALIZATION_TIMEOUT_S = 1.5
+
+
+def _timed_call(fn: Callable[[], Any]) -> tuple[Any, float]:
+    """Execute ``fn`` and return ``(result, elapsed_ms)``."""
+    t0 = time.perf_counter()
+    res = fn()
+    return res, round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def _run_concurrent_finalize_steps(
+    *,
+    render_hashes_fn: Callable[[], Any],
+    emit_receipt_fn: Callable[[], Any],
+    record_spec_fn: Callable[[], Any] | None,
+    specialization_timeout_s: float = SPECIALIZATION_TIMEOUT_S,
+) -> tuple[dict[str, Any], float, Any, float, dict[str, Any], float, bool]:
+    """Run hashes, routing receipt, and optional specialization concurrently.
+
+    Uses ``executor.shutdown(wait=False, cancel_futures=True)`` so a stalled
+    optional remote specialization call cannot block finalize persistence past
+    ``specialization_timeout_s``.
+    """
+    task_count = 3 if record_spec_fn is not None else 2
+    t_start = time.perf_counter()
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=task_count,
+        thread_name_prefix="launch-finalize",
+    )
+    pcp_hashes: dict[str, Any] = {}
+    fin_pcp_hashes_ms = 0.0
+    rdr: Any = None
+    fin_routing_receipt_ms = 0.0
+    spec_info: dict[str, Any] = {}
+    fin_specialization_ms = 0.0
+    spec_timed_out = False
+    try:
+        fut_hashes = executor.submit(_timed_call, render_hashes_fn)
+        fut_receipt = executor.submit(_timed_call, emit_receipt_fn)
+        fut_spec = (
+            executor.submit(_timed_call, record_spec_fn)
+            if record_spec_fn is not None
+            else None
+        )
+
+        raw_hashes, fin_pcp_hashes_ms = fut_hashes.result()
+        if isinstance(raw_hashes, dict):
+            pcp_hashes = raw_hashes
+
+        rdr, fin_routing_receipt_ms = fut_receipt.result()
+
+        if fut_spec is not None:
+            remaining = max(0.0, float(specialization_timeout_s) - (time.perf_counter() - t_start))
+            try:
+                raw_spec, fin_specialization_ms = fut_spec.result(timeout=remaining)
+                if isinstance(raw_spec, dict):
+                    spec_info = raw_spec
+            except concurrent.futures.TimeoutError:
+                spec_timed_out = True
+                fin_specialization_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    return (
+        pcp_hashes,
+        fin_pcp_hashes_ms,
+        rdr,
+        fin_routing_receipt_ms,
+        spec_info,
+        fin_specialization_ms,
+        spec_timed_out,
+    )
 
 
 def finalize_launch_one_lane(
@@ -156,34 +231,69 @@ def finalize_launch_one_lane(
         if effective_overlay.get("squad_overlay"):
             card_extra["squad_overlay"] = effective_overlay["squad_overlay"]
             rec["squad_overlay"] = effective_overlay["squad_overlay"]
-    t_fin_step = time.perf_counter()
-    pcp_hashes = (
-        {}
-        if bool(getattr(args, "dry_run", False))
-        else ob._render_launch_pcp_hashes(
-            card=card_obj,
-            workspace_root=worker_root,
-            overlay=effective_overlay,
+    is_dry_run = bool(getattr(args, "dry_run", False))
+    pcp_hashes: dict[str, Any] = {}
+    fin_pcp_hashes_ms = 0.0
+    rdr: Any = None
+    fin_routing_receipt_ms = 0.0
+    spec_info: dict[str, Any] = {}
+    fin_specialization_ms = 0.0
+    spec_timed_out = False
+    if not is_dry_run:
+        pre_prompt_sha = str((pre_dispatch_binding or {}).get("prompt_sha256") or "")
+        budget_res_id = str(rec.get("budget_reservation_id") or "")
+        slot_val = args.slot
+        use_jev_val: str | bool = "auto" if not bool(getattr(args, "no_jev", False)) else False
+        eff_model_val = used_model or resolved_model
+        record_spec_fn = (
+            None
+            if pre_spec_one
+            else lambda: ob._record_launch_specialization(
+                ops_dir=budget_ops_dir,
+                conversation_id=cid,
+                task_text=brief_text,
+                task_family=task_family_val,
+                level=pcp_level,
+                role=pcp_role,
+                tags=tags,
+                delivered_prompt_sha256=pre_prompt_sha,
+                use_jev=use_jev_val,
+            )
         )
-    )
-    fin_pcp_hashes_ms = round((time.perf_counter() - t_fin_step) * 1000.0, 2)
+        (
+            pcp_hashes,
+            fin_pcp_hashes_ms,
+            rdr,
+            fin_routing_receipt_ms,
+            spec_info,
+            fin_specialization_ms,
+            spec_timed_out,
+        ) = _run_concurrent_finalize_steps(
+            render_hashes_fn=lambda: ob._render_launch_pcp_hashes(
+                card=card_obj,
+                workspace_root=worker_root,
+                overlay=effective_overlay,
+            ),
+            emit_receipt_fn=lambda: ob._emit_launch_routing_receipt(
+                ops_dir=budget_ops_dir,
+                conversation_id=cid,
+                budget_reservation_id=budget_res_id,
+                slot=slot_val,
+                level=pcp_level,
+                role=pcp_role,
+                model=eff_model_val,
+                tags=tags,
+                dispatch_policy=launch_dispatch_policy,
+            ),
+            record_spec_fn=record_spec_fn,
+            specialization_timeout_s=SPECIALIZATION_TIMEOUT_S,
+        )
     card_extra.update(pcp_hashes)
     if pcp_hashes.get("overlay_receipt_sha256") and auto_overlay_id:
         card_extra["auto_overlay_id"] = auto_overlay_id
     if pre_spec_one:
         card_extra.update({k: v for k, v in pre_spec_one.items() if k != "specialist_memory_projection"})
-    elif not bool(getattr(args, "dry_run", False)):
-        spec_info = ob._record_launch_specialization(
-            ops_dir=budget_ops_dir,
-            conversation_id=cid,
-            task_text=brief_text,
-            task_family=task_family_val,
-            level=pcp_level,
-            role=pcp_role,
-            tags=tags,
-            delivered_prompt_sha256=pcp_hashes.get("prompt_sha256", ""),
-            use_jev="auto" if not bool(getattr(args, "no_jev", False)) else False,
-        )
+    elif spec_info:
         card_extra.update(spec_info)
     ov_sq_one = effective_overlay.get("squad_overlay") if isinstance(effective_overlay, dict) else None
     canonical_sq_one = (
@@ -195,23 +305,6 @@ def finalize_launch_one_lane(
     if canonical_sq_one:
         card_extra["squad_id"] = canonical_sq_one
         rec["squad_id"] = canonical_sq_one
-    t_fin_step = time.perf_counter()
-    rdr = (
-        None
-        if bool(getattr(args, "dry_run", False))
-        else ob._emit_launch_routing_receipt(
-            ops_dir=budget_ops_dir,
-            conversation_id=cid,
-            budget_reservation_id=str(rec.get("budget_reservation_id") or ""),
-            slot=args.slot,
-            level=pcp_level,
-            role=pcp_role,
-            model=used_model or resolved_model,
-            tags=tags,
-            dispatch_policy=launch_dispatch_policy,
-        )
-    )
-    fin_routing_receipt_ms = round((time.perf_counter() - t_fin_step) * 1000.0, 2)
     if isinstance(rdr, dict):
         if rdr.get("receipt_id"):
             card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
@@ -243,7 +336,6 @@ def finalize_launch_one_lane(
         card_extra["handoff_from_cid"] = handoff_from_cid
     if handoff_synthesis_summary:
         card_extra["handoff_synthesis"] = dict(handoff_synthesis_summary)
-    ob._patch_written_shift_cards(written_cards, card_extra)
 
     rec["pcp_level"] = pcp_level
     rec["pcp_role"] = pcp_role
@@ -251,15 +343,6 @@ def finalize_launch_one_lane(
         rec["composable_role"] = pcp_role
     rec["pcp_card_path"] = str(card_out)
     rec["pcp_card_indices"] = [str(p) for p in written_cards]
-    if reg_path is not None:
-        ob._update_manifest_record_locked(
-            reg_path,
-            proj_id=proj_id,
-            slot=args.slot,
-            rec=rec,
-            conversation_id=cid,
-            require_match=True,
-        )
 
     if retire_old_cid:
         try:
@@ -300,16 +383,7 @@ def finalize_launch_one_lane(
         )
         rec["l0_startup_receipt_path"] = str(l0_rcpt_path)
         rec["l0_startup_receipt"] = l0_rcpt
-        ob._patch_written_shift_cards(written_cards, {"l0_startup_receipt_path": str(l0_rcpt_path)})
-        if reg_path is not None:
-            ob._update_manifest_record_locked(
-                reg_path,
-                proj_id=proj_id,
-                slot=args.slot,
-                rec=rec,
-                conversation_id=cid,
-                require_match=True,
-            )
+        card_extra["l0_startup_receipt_path"] = str(l0_rcpt_path)
 
     if norm_bus_lvl == "l2" and len(raw_owned_globs) >= 1 and all("*" not in g for g in raw_owned_globs):
         rec["warning"] = "SNIPER_FAST_PATH_RECOMMENDED"
@@ -331,6 +405,8 @@ def finalize_launch_one_lane(
     phase_timings_ms["finalize"] = {
         "pcp_hashes_ms": fin_pcp_hashes_ms,
         "routing_receipt_ms": fin_routing_receipt_ms,
+        "specialization_ms": fin_specialization_ms,
+        "specialization_timed_out": spec_timed_out,
         "finalize_total_ms": finalize_total_ms,
     }
     launch_start_perf = getattr(args, "_launch_start_perf", None)
@@ -344,6 +420,18 @@ def finalize_launch_one_lane(
             2,
         )
     rec["phase_timings_ms"] = phase_timings_ms
+
+    # Coalesce shift-card patch and locked manifest update to one call each per lane.
+    ob._patch_written_shift_cards(written_cards, card_extra)
+    if reg_path is not None:
+        ob._update_manifest_record_locked(
+            reg_path,
+            proj_id=proj_id,
+            slot=args.slot,
+            rec=rec,
+            conversation_id=cid,
+            require_match=True,
+        )
 
     lf._emit_bus_decision_effect(
         action="cmd_launch_one",

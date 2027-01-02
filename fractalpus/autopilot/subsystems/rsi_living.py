@@ -208,6 +208,79 @@ def _scar_identity(scar: Mapping[str, Any]) -> tuple[str, str]:
     return fingerprint, touched_glob
 
 
+def _select_disjoint_scar_batch(
+    actionable_scars: list[Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    """Select a deterministic disjoint batch of actionable scars."""
+    batch: list[dict[str, str]] = []
+    seen_fps: set[str] = set()
+    seen_globs: set[str] = set()
+    for scar in sorted(actionable_scars, key=_scar_identity):
+        fp, touched_glob = _scar_identity(scar)
+        if fp in seen_fps:
+            continue
+        if touched_glob != "*" and touched_glob in seen_globs:
+            continue
+        seen_fps.add(fp)
+        if touched_glob != "*":
+            seen_globs.add(touched_glob)
+        batch.append({"fingerprint": fp, "touched_glob": touched_glob})
+    return batch
+
+
+def _maybe_emit_pending_tournament(
+    *,
+    rsi_dir: Path,
+    repo_path: Path,
+    actionable_scars: list[Mapping[str, Any]],
+    disjointness_verified: bool,
+    cycle_id: str,
+    now_iso: str,
+    dry_run: bool,
+) -> tuple[dict[str, Any], str | None]:
+    """Emit a bounded ``borax_tournament_pending.json`` trigger when disjoint scars exist."""
+    rel_path = str((RSI_DIR_REL_PATH / PENDING_TOURNAMENT_FILENAME).as_posix())
+    pending_path = rsi_dir / PENDING_TOURNAMENT_FILENAME
+    if dry_run:
+        return {"status": "skipped_dry_run", "path": rel_path, "emitted": False}, None
+    if not actionable_scars:
+        return {"status": "idle", "path": rel_path, "emitted": False}, None
+    if pending_path.is_file():
+        return {"status": "already_pending", "path": rel_path, "emitted": False}, None
+
+    disjoint_batch = _select_disjoint_scar_batch(actionable_scars)
+    if not disjoint_batch:
+        return {"status": "no_disjoint_batch", "path": rel_path, "emitted": False}, None
+
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "created_utc": now_iso,
+        "cycle_id": cycle_id,
+        "repo_root": str(repo_path),
+        "disjointness_verified": bool(disjointness_verified),
+        "reason": "actionable_disjoint_scars",
+        "scar_count": len(disjoint_batch),
+        "scar_fingerprints": [item["fingerprint"] for item in disjoint_batch],
+        "touched_globs": sorted({item["touched_glob"] for item in disjoint_batch}),
+        "scars": disjoint_batch,
+    }
+    err = _atomic_write_json(pending_path, payload)
+    if err is not None:
+        return {
+            "status": "error",
+            "path": rel_path,
+            "emitted": False,
+            "error": err,
+        }, err
+    return {
+        "status": "emitted",
+        "path": rel_path,
+        "emitted": True,
+        "scar_count": len(disjoint_batch),
+        "created_utc": now_iso,
+    }, None
+
+
 def _dispatch_actionable_scars(
     *,
     ops_dir: Path,
@@ -482,10 +555,6 @@ def run_rsi_living_tick(
         persist_errors: dict[str, str] = {}
         writes: tuple[tuple[str, str | None], ...] = (
             (
-                LIVING_CYCLE_FILENAME,
-                _atomic_write_json(rsi_dir / LIVING_CYCLE_FILENAME, receipt),
-            ),
-            (
                 COMPILED_GUARDS_FILENAME,
                 _atomic_write_json(
                     rsi_dir / COMPILED_GUARDS_FILENAME, compiled_guards_payload
@@ -508,8 +577,33 @@ def run_rsi_living_tick(
                 persist_errors[filename] = err
             else:
                 persisted.append(str((RSI_DIR_REL_PATH / filename).as_posix()))
-        receipt["persisted_files"] = persisted
+
+        pending_trigger, pending_err = _maybe_emit_pending_tournament(
+            rsi_dir=rsi_dir,
+            repo_path=repo_path,
+            actionable_scars=actionable_scars,
+            disjointness_verified=bool(plan.get("disjointness_verified", False)),
+            cycle_id=cycle_id,
+            now_iso=now_iso,
+            dry_run=effective_dry_run,
+        )
+        receipt["borax_tournament_trigger"] = pending_trigger
+        if pending_err is not None:
+            persist_errors[PENDING_TOURNAMENT_FILENAME] = pending_err
+        elif pending_trigger.get("emitted"):
+            persisted.append(
+                str((RSI_DIR_REL_PATH / PENDING_TOURNAMENT_FILENAME).as_posix())
+            )
+
+        living_cycle_rel = str((RSI_DIR_REL_PATH / LIVING_CYCLE_FILENAME).as_posix())
+        receipt["persisted_files"] = [*persisted, living_cycle_rel]
         if persist_errors:
+            receipt["persist_errors"] = dict(persist_errors)
+
+        living_err = _atomic_write_json(rsi_dir / LIVING_CYCLE_FILENAME, receipt)
+        if living_err is not None:
+            persist_errors[LIVING_CYCLE_FILENAME] = living_err
+            receipt["persisted_files"] = persisted
             receipt["persist_errors"] = persist_errors
 
     return receipt

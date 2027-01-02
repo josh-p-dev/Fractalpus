@@ -40,7 +40,7 @@ def test_version_receipt_and_human_format_contract() -> None:
     assert "pub verb_digest: str" in health_src
     assert "git_sha: git_sha()" in health_src
     assert "verb_digest: verb_digest()" in health_src
-    assert "fractalpus-native 0.1.0+$sha (blood 0.0.23, verbs=$digest, crates=$n)" in health_src
+    assert "$bin $ver+$sha (blood $tc, verbs=$digest, crates=$n)" in health_src
     assert "version_human()" in router_src
 
 

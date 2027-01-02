@@ -2,15 +2,15 @@
 """Proprioception reflexes: drift alarms, auto-nudges, escaped-detection KPI, and bus tidy auto-heal."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.subprocess_utils import (
@@ -24,6 +24,17 @@ DEFAULT_RSI_EVENTS_REL_PATH: Path = Path(".ops") / "rsi" / "events.jsonl"
 
 _CLOSED_SHIFT_STATUSES: frozenset[str] = frozenset({"closed", "archived", "retired"})
 _DRIFT_HEALTH_STATES: frozenset[str] = frozenset({"drift_warning", "critical_org_failure"})
+_CONCRETE_RECEIPT_SEVERITIES: frozenset[str] = frozenset({"critical", "high"})
+_CONCRETE_RECEIPT_PROBES: frozenset[str] = frozenset(
+    {
+        "main_ci_red_release_stall",
+        "proprioception_ci_latency_gate",
+        "ci_gate",
+        "main_ci",
+        "release_stall",
+        "blocker",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -277,7 +288,7 @@ def _default_transport(
             "conversation_id": cid,
             "path": str(sentinel_path),
         }
-    except Exception as inbox_exc:
+    except (OSError, ImportError, RuntimeError, ValueError, TypeError) as inbox_exc:
         try:
             proc = subprocess.run(
                 resolve_windowless_fractalpus_cli_cmd(
@@ -298,7 +309,7 @@ def _default_transport(
                 "stderr": proc.stderr,
                 "inbox_error": str(inbox_exc),
             }
-        except Exception as cli_exc:
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as cli_exc:
             return {
                 "ok": False,
                 "transport": "unavailable",
@@ -327,7 +338,7 @@ def _default_tidy_runner() -> dict[str, Any]:
             "stdout": proc.stdout,
             "stderr": proc.stderr,
         }
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         return {
             "ok": False,
             "command": cmd,
@@ -364,6 +375,81 @@ def _extract_drifting_cids(snap: Mapping[str, Any]) -> list[str]:
             _add(cid)
 
     return cids
+
+
+def _extract_telemetry_readiness(snap: Mapping[str, Any]) -> tuple[bool, int, int]:
+    """Return ``(has_explicit_counts, telemetry_records, active_shifts)`` from a snapshot."""
+    raw_counts_obj = snap.get("raw_counts")
+    raw_counts = raw_counts_obj if isinstance(raw_counts_obj, Mapping) else {}
+
+    has_telemetry = "telemetry_records" in raw_counts or "telemetry_records" in snap
+    has_shifts = "active_shifts" in raw_counts or "active_shifts" in snap
+    if not (has_telemetry and has_shifts):
+        return False, 0, 0
+
+    telemetry_raw = (
+        raw_counts.get("telemetry_records")
+        if "telemetry_records" in raw_counts
+        else snap.get("telemetry_records")
+    )
+    shifts_raw = (
+        raw_counts.get("active_shifts")
+        if "active_shifts" in raw_counts
+        else snap.get("active_shifts")
+    )
+    return True, _safe_int(telemetry_raw), _safe_int(shifts_raw)
+
+
+def _has_concrete_live_receipt(snap: Mapping[str, Any]) -> bool:
+    """Return True when the snapshot carries a concrete CI, blocker, or release-stall receipt."""
+    if bool(snap.get("release_stall")) or bool(snap.get("main_ci_red")):
+        return True
+    if str(snap.get("ci_conclusion") or "").strip().lower() == "failure":
+        return True
+    if snap.get("blocker") or snap.get("blockers") or snap.get("concrete_receipt"):
+        return True
+
+    signals = snap.get("signals")
+    if isinstance(signals, (list, tuple)):
+        for raw_sig in signals:
+            if isinstance(raw_sig, Mapping):
+                sig = raw_sig
+            else:
+                try:
+                    sig = normalize_mapping(raw_sig)
+                except TypeError:
+                    continue
+            probe = str(sig.get("probe") or "").strip().lower()
+            severity = str(sig.get("severity_hint") or sig.get("severity") or "").strip().lower()
+            metrics_obj = sig.get("metrics")
+            metrics = metrics_obj if isinstance(metrics_obj, Mapping) else {}
+
+            if bool(metrics.get("alert_fired")):
+                return True
+            if str(metrics.get("ci_conclusion") or "").strip().lower() == "failure":
+                return True
+            if bool(metrics.get("blocked")) or bool(metrics.get("blocker")):
+                return True
+            if probe in _CONCRETE_RECEIPT_PROBES and severity in _CONCRETE_RECEIPT_SEVERITIES:
+                return True
+    return False
+
+
+def _is_cold_telemetry_only(
+    snap: Mapping[str, Any],
+    *,
+    drifting_cids: list[str],
+    escaped_detections: list[Any] | tuple[Any, ...],
+) -> bool:
+    """Return True when a drift/failure verdict rests solely on an unpopulated cold snapshot."""
+    has_counts, telemetry_records, active_shifts = _extract_telemetry_readiness(snap)
+    if not has_counts:
+        return False
+    if telemetry_records > 0 or active_shifts > 0:
+        return False
+    if drifting_cids or escaped_detections:
+        return False
+    return not _has_concrete_live_receipt(snap)
 
 
 def apply_reflexes(
@@ -432,111 +518,176 @@ def apply_reflexes(
     # A. Drift / Org-Failure Alarm & Direct Auto-Nudge
     if health_state in _DRIFT_HEALTH_STATES:
         drifting_cids = _extract_drifting_cids(snap)
-        drift_fired = False
-
-        for cid in drifting_cids:
+        if _is_cold_telemetry_only(
+            snap,
+            drifting_cids=drifting_cids,
+            escaped_detections=escaped_detections,
+        ):
+            cold_family = f"observability_cold:{health_state}"
+            cold_target = active_l0 or "global"
             if should_fire(
                 state,
-                "role_drift_nudge",
-                cid,
+                cold_family,
+                cold_target,
                 now_ts=effective_now,
                 cooldown_s=cooldown_s,
             ):
-                nudge_msg = (
-                    f"[PROPRIOCEPTION AUTO-NUDGE] health={health_state}. "
-                    f"Diagnosis: {diagnosis or 'role drift detected'}. "
-                    f"Action: {corrective_action or 'Return to assigned role scope and report status.'}"
-                )
-                receipt: Any = None
-                if not dry_run:
-                    receipt = send(cid, nudge_msg)
                 mark_fired(
+                    state,
+                    cold_family,
+                    cold_target,
+                    now_ts=effective_now,
+                    meta={
+                        "health_state": "observability_cold",
+                        "original_health_state": health_state,
+                        "shift_id": shift_id,
+                    },
+                )
+                cold_record: dict[str, Any] = {
+                    "action": "observability_cold",
+                    "failure_family": cold_family,
+                    "health_state": "observability_cold",
+                    "original_health_state": health_state,
+                    "shift_id": shift_id,
+                    "telemetry_records": 0,
+                    "active_shifts": 0,
+                    "paged_l0": False,
+                    "dry_run": bool(dry_run),
+                }
+                actions_taken.append(cold_record)
+                if not dry_run:
+                    _append_jsonl(
+                        resolved_rsi_events_path,
+                        {
+                            "event_type": "PROPRIOCEPTION_OBSERVABILITY_COLD",
+                            "shift_id": shift_id,
+                            "health_state": "observability_cold",
+                            "original_health_state": health_state,
+                            "telemetry_records": 0,
+                            "active_shifts": 0,
+                            "paged_l0": False,
+                            "diagnosis": diagnosis,
+                            "corrective_action": corrective_action,
+                            "drifting_cids": drifting_cids,
+                            "l0_cid": active_l0,
+                            "ts_utc": now_iso,
+                        },
+                    )
+                    rsi_events_written += 1
+            else:
+                skipped_by_cooldown.append(
+                    {
+                        "failure_family": cold_family,
+                        "target_cid": cold_target,
+                        "cooldown_s": float(cooldown_s),
+                    }
+                )
+        else:
+            drift_fired = False
+
+            for cid in drifting_cids:
+                if should_fire(
                     state,
                     "role_drift_nudge",
                     cid,
                     now_ts=effective_now,
-                    meta={"health_state": health_state},
-                )
-                nudge_record: dict[str, Any] = {
-                    "conversation_id": cid,
-                    "failure_family": "role_drift_nudge",
-                    "health_state": health_state,
-                    "message": nudge_msg,
-                    "dry_run": bool(dry_run),
-                }
-                if receipt is not None:
-                    nudge_record["receipt"] = receipt
-                nudges_sent.append(nudge_record)
-                actions_taken.append({"action": "role_drift_nudge", **nudge_record})
-                drift_fired = True
-            else:
-                skipped_by_cooldown.append(
-                    {
+                    cooldown_s=cooldown_s,
+                ):
+                    nudge_msg = (
+                        f"[PROPRIOCEPTION AUTO-NUDGE] health={health_state}. "
+                        f"Diagnosis: {diagnosis or 'role drift detected'}. "
+                        f"Action: {corrective_action or 'Return to assigned role scope and report status.'}"
+                    )
+                    receipt: Any = None
+                    if not dry_run:
+                        receipt = send(cid, nudge_msg)
+                    mark_fired(
+                        state,
+                        "role_drift_nudge",
+                        cid,
+                        now_ts=effective_now,
+                        meta={"health_state": health_state},
+                    )
+                    nudge_record: dict[str, Any] = {
+                        "conversation_id": cid,
                         "failure_family": "role_drift_nudge",
-                        "target_cid": cid,
-                        "cooldown_s": float(cooldown_s),
+                        "health_state": health_state,
+                        "message": nudge_msg,
+                        "dry_run": bool(dry_run),
                     }
-                )
+                    if receipt is not None:
+                        nudge_record["receipt"] = receipt
+                    nudges_sent.append(nudge_record)
+                    actions_taken.append({"action": "role_drift_nudge", **nudge_record})
+                    drift_fired = True
+                else:
+                    skipped_by_cooldown.append(
+                        {
+                            "failure_family": "role_drift_nudge",
+                            "target_cid": cid,
+                            "cooldown_s": float(cooldown_s),
+                        }
+                    )
 
-        if active_l0:
-            alarm_family = f"org_alarm:{health_state}"
-            if should_fire(
-                state,
-                alarm_family,
-                active_l0,
-                now_ts=effective_now,
-                cooldown_s=cooldown_s,
-            ):
-                alarm_msg = (
-                    f"[ORG_PROPRIOCEPTION_ALARM] health={health_state} "
-                    f"shift={shift_id}. "
-                    f"Diagnosis: {diagnosis or 'unspecified'}. "
-                    f"Corrective action: {corrective_action or 'inspect active lanes'}."
-                )
-                receipt = None
-                if not dry_run:
-                    receipt = send(active_l0, alarm_msg)
-                mark_fired(
+            if active_l0:
+                alarm_family = f"org_alarm:{health_state}"
+                if should_fire(
                     state,
                     alarm_family,
                     active_l0,
                     now_ts=effective_now,
-                    meta={"health_state": health_state, "shift_id": shift_id},
-                )
-                alarm_record: dict[str, Any] = {
-                    "conversation_id": active_l0,
-                    "failure_family": alarm_family,
-                    "health_state": health_state,
-                    "message": alarm_msg,
-                    "dry_run": bool(dry_run),
-                }
-                if receipt is not None:
-                    alarm_record["receipt"] = receipt
-                alarms_sent.append(alarm_record)
-                actions_taken.append({"action": "org_alarm", **alarm_record})
-                drift_fired = True
-            else:
-                skipped_by_cooldown.append(
-                    {
+                    cooldown_s=cooldown_s,
+                ):
+                    alarm_msg = (
+                        f"[ORG_PROPRIOCEPTION_ALARM] health={health_state} "
+                        f"shift={shift_id}. "
+                        f"Diagnosis: {diagnosis or 'unspecified'}. "
+                        f"Corrective action: {corrective_action or 'inspect active lanes'}."
+                    )
+                    receipt = None
+                    if not dry_run:
+                        receipt = send(active_l0, alarm_msg)
+                    mark_fired(
+                        state,
+                        alarm_family,
+                        active_l0,
+                        now_ts=effective_now,
+                        meta={"health_state": health_state, "shift_id": shift_id},
+                    )
+                    alarm_record: dict[str, Any] = {
+                        "conversation_id": active_l0,
                         "failure_family": alarm_family,
-                        "target_cid": active_l0,
-                        "cooldown_s": float(cooldown_s),
+                        "health_state": health_state,
+                        "message": alarm_msg,
+                        "dry_run": bool(dry_run),
                     }
-                )
+                    if receipt is not None:
+                        alarm_record["receipt"] = receipt
+                    alarms_sent.append(alarm_record)
+                    actions_taken.append({"action": "org_alarm", **alarm_record})
+                    drift_fired = True
+                else:
+                    skipped_by_cooldown.append(
+                        {
+                            "failure_family": alarm_family,
+                            "target_cid": active_l0,
+                            "cooldown_s": float(cooldown_s),
+                        }
+                    )
 
-        if not dry_run and (drift_fired or (not drifting_cids and not active_l0)):
-            rsi_event = {
-                "event_type": "PROPRIOCEPTION_DRIFT_ALARM",
-                "shift_id": shift_id,
-                "health_state": health_state,
-                "diagnosis": diagnosis,
-                "corrective_action": corrective_action,
-                "drifting_cids": drifting_cids,
-                "l0_cid": active_l0,
-                "ts_utc": now_iso,
-            }
-            _append_jsonl(resolved_rsi_events_path, rsi_event)
-            rsi_events_written += 1
+            if not dry_run and (drift_fired or (not drifting_cids and not active_l0)):
+                rsi_event = {
+                    "event_type": "PROPRIOCEPTION_DRIFT_ALARM",
+                    "shift_id": shift_id,
+                    "health_state": health_state,
+                    "diagnosis": diagnosis,
+                    "corrective_action": corrective_action,
+                    "drifting_cids": drifting_cids,
+                    "l0_cid": active_l0,
+                    "ts_utc": now_iso,
+                }
+                _append_jsonl(resolved_rsi_events_path, rsi_event)
+                rsi_events_written += 1
 
     # B. HumanCorrectionEscapedDetection Reflex & founder_interventions_per_shift -> 0 KPI
     for raw_item in escaped_detections:

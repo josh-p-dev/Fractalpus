@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -107,7 +108,7 @@ def test_s2_distillation_reachable_under_default_budget(tmp_path: Path, monkeypa
             captured["kwargs"] = kwargs
             return {"engine": "fake-s2", "arrival_tablets": [], "smartscripts": []}
 
-    monkeypatch.setattr(hook, "_load_hook_accelerators", lambda: _FakeAcc)
+    monkeypatch.setitem(sys.modules, "fractalpus.intel.hook_accelerators", _FakeAcc)
 
     deadline = time.monotonic() + (hook.DEFAULT_BUDGET_MS / 1000.0)
     res = hook._phase_s2_trace_distillation(

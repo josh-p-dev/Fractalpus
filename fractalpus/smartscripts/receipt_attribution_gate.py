@@ -27,6 +27,52 @@ DEFAULT_TOKENS_SAVED_PER_STEP = 120
 DEFAULT_BASELINE_LATENCY_MS_PER_STEP = 1500.0
 MIN_NON_ZERO_LATENCY_SAVED_MS = 1.0
 
+WORKFLOW_CLASS_END_USER = "end_user_workflow"
+WORKFLOW_CLASS_PLUMBING = "internal_plumbing"
+WORKFLOW_CLASS_SYNTHETIC = "synthetic_non_live"
+VALID_WORKFLOW_CLASSES = frozenset(
+    {
+        WORKFLOW_CLASS_END_USER,
+        WORKFLOW_CLASS_PLUMBING,
+        WORKFLOW_CLASS_SYNTHETIC,
+    }
+)
+INTERNAL_PLUMBING_SKILL_IDS = frozenset(
+    {
+        "pulse",
+        "py-lint",
+        "py-test",
+        "blood-check",
+        "blood-test",
+        "node-test",
+        "fleet_recompile_guard",
+        "fleet-recompile-guard",
+        "lint",
+        "test",
+        "health-check",
+        "heartbeat",
+        "watchdog",
+    }
+)
+LIVE_PROVENANCE_VALUES = frozenset(
+    {"live", "live_execution", "production", "user", "cli", "runtime"}
+)
+SYNTHETIC_PROVENANCE_VALUES = frozenset(
+    {
+        "synthetic",
+        "synthetic_test",
+        "test",
+        "dry_run",
+        "dry-run",
+        "fixture",
+        "mock",
+        "simulation",
+        "simulated",
+    }
+)
+PLUMBING_TAGS = frozenset({"plumbing", "internal_plumbing", "internal", "infra", "ci_plumbing"})
+_SYNTHETIC_MODES = frozenset({"dry_run", "synthetic", "test", "mock"})
+
 _VALID_SKILL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9._:/-]+")
 
@@ -46,6 +92,8 @@ class ReceiptAttributionVerdict:
     latency_saved_ms: float
     savings_basis: str
     executed_steps: int
+    workflow_class: str = WORKFLOW_CLASS_END_USER
+    provenance: str = "unspecified"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -153,15 +201,132 @@ def _count_executed_steps(receipt: Any) -> tuple[int, bool]:
     return 1, False
 
 
+_MISSING = object()
+
+
+def _has_field(obj: Any, name: str) -> bool:
+    if isinstance(obj, Mapping):
+        return name in obj
+    return hasattr(obj, name)
+
+
+def _get_field_checked(obj: Any, name: str) -> tuple[bool, Any]:
+    if isinstance(obj, Mapping):
+        if name in obj:
+            return True, obj[name]
+        return False, _MISSING
+    if hasattr(obj, name):
+        value = getattr(obj, name)
+        if value is None:
+            return False, _MISSING
+        return True, value
+    return False, _MISSING
+
+
+def _normalize_tags(value: Any) -> set[str]:
+    if isinstance(value, str):
+        return {part.strip().lower() for part in value.split(",") if part.strip()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return {str(item).strip().lower() for item in value if str(item).strip()}
+    return set()
+
+
+def classify_workflow(
+    receipt: Any,
+    *,
+    skill_id: str | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> tuple[str, str, bool]:
+    """Classify a receipt into `(workflow_class, provenance, provenance_valid)`.
+
+    Precedence prevents vanity inflation:
+    1. Explicit invalid/forged/empty provenance -> `(synthetic_non_live, raw, False)`.
+    2. Synthetic provenance, dry-run mode/flag, or synthetic workflow tag -> `synthetic_non_live`.
+    3. Plumbing skill ID, plumbing tag/category, or plumbing flag -> `internal_plumbing`.
+    4. Otherwise -> `end_user_workflow`.
+    """
+    present, raw_prov = _get_field_checked(receipt, "provenance")
+    if not present and context is not None and "provenance" in context:
+        present, raw_prov = True, context["provenance"]
+
+    if present:
+        if not isinstance(raw_prov, str):
+            return WORKFLOW_CLASS_SYNTHETIC, str(raw_prov), False
+        prov = raw_prov.strip().lower()
+        if not prov:
+            return WORKFLOW_CLASS_SYNTHETIC, "", False
+        if prov not in LIVE_PROVENANCE_VALUES and prov not in SYNTHETIC_PROVENANCE_VALUES:
+            return WORKFLOW_CLASS_SYNTHETIC, prov, False
+    else:
+        prov = "unspecified"
+
+    exec_mode = str(_get_field(receipt, "execution_mode", "") or "").strip().lower()
+    hit_or_miss = str(_get_field(receipt, "hit_or_miss", "") or "").strip().lower()
+    explicit_class = str(_get_field(receipt, "workflow_class", "") or "").strip().lower()
+    if not explicit_class and context is not None:
+        explicit_class = str(context.get("workflow_class", "") or "").strip().lower()
+
+    if (
+        prov in SYNTHETIC_PROVENANCE_VALUES
+        or bool(_get_field(receipt, "dry_run", False))
+        or bool(_get_field(receipt, "synthetic", False))
+        or exec_mode in _SYNTHETIC_MODES
+        or hit_or_miss in _SYNTHETIC_MODES
+        or explicit_class == WORKFLOW_CLASS_SYNTHETIC
+    ):
+        return WORKFLOW_CLASS_SYNTHETIC, prov, True
+
+    resolved_skill = (skill_id or "").strip().lower()
+    if not resolved_skill:
+        candidate, _ = resolve_canonical_skill_id(
+            _get_field(receipt, "skill_id"),
+            receipt=receipt,
+            context=context,
+        )
+        resolved_skill = (candidate or "").strip().lower()
+
+    tags = _normalize_tags(_get_field(receipt, "tags"))
+    if context is not None:
+        tags |= _normalize_tags(context.get("tags"))
+    category = str(_get_field(receipt, "category", "") or "").strip().lower()
+    kind = str(_get_field(receipt, "kind", "") or "").strip().lower()
+    tier = str(_get_field(receipt, "tier", "") or "").strip().lower()
+    is_plumbing_flag = bool(_get_field(receipt, "is_plumbing", False)) or bool(
+        _get_field(receipt, "plumbing", False)
+    )
+
+    if (
+        explicit_class == WORKFLOW_CLASS_PLUMBING
+        or is_plumbing_flag
+        or resolved_skill in INTERNAL_PLUMBING_SKILL_IDS
+        or bool(tags & PLUMBING_TAGS)
+        or category in PLUMBING_TAGS
+        or kind in PLUMBING_TAGS
+        or tier in PLUMBING_TAGS
+    ):
+        return WORKFLOW_CLASS_PLUMBING, prov, True
+
+    return WORKFLOW_CLASS_END_USER, prov, True
+
+
 def _is_live_effective_receipt(receipt: Any, zero_non_skipped: bool) -> bool:
     success = bool(_get_field(receipt, "success", False))
     if not success:
         return False
     if bool(_get_field(receipt, "dry_run", False)):
         return False
-    if str(_get_field(receipt, "execution_mode", "") or "").strip().lower() == "dry_run":
+    if bool(_get_field(receipt, "synthetic", False)):
         return False
-    if str(_get_field(receipt, "hit_or_miss", "") or "").strip().lower() == "dry_run":
+    if str(_get_field(receipt, "execution_mode", "") or "").strip().lower() in _SYNTHETIC_MODES:
+        return False
+    if str(_get_field(receipt, "hit_or_miss", "") or "").strip().lower() in _SYNTHETIC_MODES:
+        return False
+    present, raw_prov = _get_field_checked(receipt, "provenance")
+    if (
+        present
+        and isinstance(raw_prov, str)
+        and raw_prov.strip().lower() in SYNTHETIC_PROVENANCE_VALUES
+    ):
         return False
     return not zero_non_skipped
 
@@ -236,17 +401,38 @@ def evaluate_receipt_attribution(
     *,
     context: Mapping[str, Any] | None = None,
     allow_estimate: bool = True,
+    require_provenance: bool = False,
 ) -> ReceiptAttributionVerdict:
-    """Evaluate a receipt for canonical `skill_id` and non-zero live savings."""
+    """Evaluate a receipt for canonical `skill_id`, provenance, and non-zero live savings."""
     raw_skill_id = _get_field(receipt, "skill_id")
     resolved_skill_id, skill_id_source = resolve_canonical_skill_id(
         raw_skill_id, receipt=receipt, context=context
+    )
+    workflow_class, provenance, provenance_valid = classify_workflow(
+        receipt, skill_id=resolved_skill_id, context=context
     )
     _, zero_non_skipped = _count_executed_steps(receipt)
     is_live_effective = _is_live_effective_receipt(receipt, zero_non_skipped)
     tokens_saved, latency_saved, savings_basis, executed_steps = compute_savings_attribution(
         receipt, context=context, allow_estimate=allow_estimate
     )
+
+    if not provenance_valid or (require_provenance and provenance == "unspecified"):
+        return ReceiptAttributionVerdict(
+            passed=False,
+            verdict="rejected",
+            reason="invalid_or_missing_provenance",
+            skill_id=resolved_skill_id,
+            skill_id_source=skill_id_source,
+            is_live_effective=False,
+            tokens_saved_est=0,
+            baseline_tokens_saved=0,
+            latency_saved_ms=0.0,
+            savings_basis="rejected_provenance",
+            executed_steps=executed_steps,
+            workflow_class=WORKFLOW_CLASS_SYNTHETIC,
+            provenance=provenance,
+        )
 
     if resolved_skill_id is None:
         return ReceiptAttributionVerdict(
@@ -261,6 +447,8 @@ def evaluate_receipt_attribution(
             latency_saved_ms=latency_saved,
             savings_basis=savings_basis,
             executed_steps=executed_steps,
+            workflow_class=workflow_class,
+            provenance=provenance,
         )
 
     if is_live_effective and (tokens_saved <= 0 or latency_saved <= 0.0):
@@ -276,6 +464,8 @@ def evaluate_receipt_attribution(
             latency_saved_ms=latency_saved,
             savings_basis=savings_basis,
             executed_steps=executed_steps,
+            workflow_class=workflow_class,
+            provenance=provenance,
         )
 
     verdict_kind = "accepted" if skill_id_source == "explicit_skill_id" else "resolved"
@@ -291,6 +481,8 @@ def evaluate_receipt_attribution(
         latency_saved_ms=latency_saved,
         savings_basis=savings_basis,
         executed_steps=executed_steps,
+        workflow_class=workflow_class,
+        provenance=provenance,
     )
 
 
@@ -300,21 +492,29 @@ def enforce_receipt_attribution(
     context: Mapping[str, Any] | None = None,
     allow_estimate: bool = True,
     strict: bool = True,
+    require_provenance: bool = False,
 ) -> ReceiptAttributionVerdict:
     """Enforce receipt attribution and mutate resolved `skill_id` / savings fields."""
     verdict = evaluate_receipt_attribution(
-        receipt, context=context, allow_estimate=allow_estimate
+        receipt,
+        context=context,
+        allow_estimate=allow_estimate,
+        require_provenance=require_provenance,
     )
     if not verdict.passed and strict:
         raise ReceiptAttributionError(
             f"Receipt attribution rejected ({verdict.reason}): "
             f"skill_id={verdict.skill_id!r}, tokens_saved={verdict.tokens_saved_est}, "
-            f"latency_saved_ms={verdict.latency_saved_ms}",
+            f"latency_saved_ms={verdict.latency_saved_ms}, provenance={verdict.provenance!r}",
             verdict,
         )
 
     if verdict.skill_id is not None:
         _set_field(receipt, "skill_id", verdict.skill_id)
+    if isinstance(receipt, dict):
+        receipt["workflow_class"] = verdict.workflow_class
+        if verdict.provenance != "unspecified":
+            receipt["provenance"] = verdict.provenance
     if verdict.is_live_effective:
         _set_field(receipt, "baseline_tokens_saved", verdict.baseline_tokens_saved)
         _set_field(receipt, "tokens_saved_est", verdict.tokens_saved_est)
@@ -329,6 +529,7 @@ def audit_receipt_log(
     receipt_log_path: Path | str,
     *,
     allow_estimate: bool = False,
+    require_provenance: bool = False,
 ) -> dict[str, Any]:
     """Audit a JSONL execution receipt log and return aggregate attribution metrics."""
     path = Path(receipt_log_path)
@@ -338,9 +539,24 @@ def audit_receipt_log(
     resolved_from_fallback_count = 0
     unknown_skill_id_count = 0
     zero_savings_live_count = 0
+    invalid_provenance_count = 0
     total_tokens_saved = 0
     total_latency_saved_ms = 0.0
     rejected_samples: list[dict[str, Any]] = []
+
+    workflow_class_counts: dict[str, int] = {
+        WORKFLOW_CLASS_END_USER: 0,
+        WORKFLOW_CLASS_PLUMBING: 0,
+        WORKFLOW_CLASS_SYNTHETIC: 0,
+    }
+    end_user_passed_count = 0
+    end_user_rejected_count = 0
+    end_user_tokens_saved = 0
+    end_user_latency_saved_ms = 0.0
+    plumbing_tokens_saved = 0
+    plumbing_latency_saved_ms = 0.0
+    synthetic_tokens_saved = 0
+    synthetic_latency_saved_ms = 0.0
 
     if path.exists():
         with path.open("r", encoding="utf-8") as handle:
@@ -353,24 +569,46 @@ def audit_receipt_log(
                     row = json.loads(line)
                 except json.JSONDecodeError as exc:
                     rejected_count += 1
+                    workflow_class_counts[WORKFLOW_CLASS_SYNTHETIC] += 1
                     if len(rejected_samples) < 20:
                         rejected_samples.append(
                             {"line": line_number, "reason": f"invalid_json: {exc}"}
                         )
                     continue
-                verdict = evaluate_receipt_attribution(row, allow_estimate=allow_estimate)
+                verdict = evaluate_receipt_attribution(
+                    row,
+                    allow_estimate=allow_estimate,
+                    require_provenance=require_provenance,
+                )
+                wf_class = verdict.workflow_class
+                workflow_class_counts[wf_class] = workflow_class_counts.get(wf_class, 0) + 1
+
                 if verdict.passed:
                     passed_count += 1
                     if verdict.verdict == "resolved":
                         resolved_from_fallback_count += 1
                     total_tokens_saved += verdict.tokens_saved_est
                     total_latency_saved_ms += verdict.latency_saved_ms
+                    if wf_class == WORKFLOW_CLASS_END_USER:
+                        end_user_passed_count += 1
+                        end_user_tokens_saved += verdict.tokens_saved_est
+                        end_user_latency_saved_ms += verdict.latency_saved_ms
+                    elif wf_class == WORKFLOW_CLASS_PLUMBING:
+                        plumbing_tokens_saved += verdict.tokens_saved_est
+                        plumbing_latency_saved_ms += verdict.latency_saved_ms
+                    else:
+                        synthetic_tokens_saved += verdict.tokens_saved_est
+                        synthetic_latency_saved_ms += verdict.latency_saved_ms
                 else:
                     rejected_count += 1
+                    if wf_class == WORKFLOW_CLASS_END_USER:
+                        end_user_rejected_count += 1
                     if verdict.reason == "missing_or_unknown_skill_id":
                         unknown_skill_id_count += 1
                     elif verdict.reason == "zero_savings_on_live_execution":
                         zero_savings_live_count += 1
+                    elif verdict.reason == "invalid_or_missing_provenance":
+                        invalid_provenance_count += 1
                     if len(rejected_samples) < 20:
                         rejected_samples.append(
                             {
@@ -378,8 +616,27 @@ def audit_receipt_log(
                                 "reason": verdict.reason,
                                 "skill_id": verdict.skill_id,
                                 "skill_id_source": verdict.skill_id_source,
+                                "workflow_class": verdict.workflow_class,
+                                "provenance": verdict.provenance,
                             }
                         )
+
+    non_plumbing_summary = {
+        "end_user_receipt_count": workflow_class_counts[WORKFLOW_CLASS_END_USER],
+        "end_user_passed_count": end_user_passed_count,
+        "end_user_rejected_count": end_user_rejected_count,
+        "end_user_tokens_saved": end_user_tokens_saved,
+        "end_user_latency_saved_ms": end_user_latency_saved_ms,
+        "internal_plumbing_count": workflow_class_counts[WORKFLOW_CLASS_PLUMBING],
+        "internal_plumbing_tokens_saved": plumbing_tokens_saved,
+        "internal_plumbing_latency_saved_ms": plumbing_latency_saved_ms,
+        "synthetic_non_live_count": workflow_class_counts[WORKFLOW_CLASS_SYNTHETIC],
+        "synthetic_non_live_tokens_saved": synthetic_tokens_saved,
+        "synthetic_non_live_latency_saved_ms": synthetic_latency_saved_ms,
+        "raw_total_receipts": total_receipts,
+        "raw_total_tokens_saved": total_tokens_saved,
+        "raw_total_latency_saved_ms": total_latency_saved_ms,
+    }
 
     return {
         "total_receipts": total_receipts,
@@ -388,8 +645,11 @@ def audit_receipt_log(
         "resolved_from_fallback_count": resolved_from_fallback_count,
         "unknown_skill_id_count": unknown_skill_id_count,
         "zero_savings_live_count": zero_savings_live_count,
+        "invalid_provenance_count": invalid_provenance_count,
         "total_tokens_saved": total_tokens_saved,
         "total_latency_saved_ms": total_latency_saved_ms,
         "all_passed": rejected_count == 0,
         "rejected_samples": rejected_samples,
+        "workflow_class_counts": workflow_class_counts,
+        "non_plumbing_summary": non_plumbing_summary,
     }

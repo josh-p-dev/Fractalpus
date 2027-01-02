@@ -45,11 +45,6 @@ def test_post_retire_noop_emits_no_receipt_and_failure_is_recorded(
         "run_post_retire_hooks",
         lambda **kwargs: {"ok": True},
     )
-    monkeypatch.setattr(
-        retire_mod,
-        "_record_closed_loop_retire_outcomes",
-        lambda **kwargs: {},
-    )
 
     retire_mod._run_post_retire_hooks(
         repo_root=tmp_path,

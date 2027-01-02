@@ -602,6 +602,18 @@ def verify_release_bundle(
     return result
 
 
+def verify_clean_room_wheel_parity(
+    wheel_path: Path | str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Delegate clean-room wheel-install parity verification to the parity verifier cell."""
+    from fractalpus.upgrade_cells.provenance_clean_room_parity_verifier import (
+        verify_clean_room_wheel_parity as _verify_clean_room_wheel_parity,
+    )
+
+    return _verify_clean_room_wheel_parity(wheel_path, **kwargs)
+
+
 __all__ = [
     "GITHUB_ACTIONS_OIDC_ISSUER",
     "SIGSTORE_BUNDLE_MEDIA_PREFIX",
@@ -610,5 +622,6 @@ __all__ = [
     "compute_sha384_lower",
     "digests_match_sha384",
     "normalize_sha384",
+    "verify_clean_room_wheel_parity",
     "verify_release_bundle",
 ]

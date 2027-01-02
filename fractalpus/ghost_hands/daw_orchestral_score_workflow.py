@@ -10,12 +10,20 @@ Fail-closed guard rejects banned bypass commands such as ``-renderproject``,
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from fractalpus.desktop_pool.native_wasapi_meter_bridge import (
     evaluate_score_playback_telemetry,
 )
+from fractalpus.ghost_hands.daw_score_canon_verifier import (
+    DawScoreAction,
+    DawScoreCanonReceipt,
+    verify_daw_score_canon_compliance,
+)
+
+_DEFAULT_PLAN_TIMESTAMP_UTC = "1970-01-01T00:00:00+00:00"
 
 CANON_LAW_1_MODE = "hardware_input_only"
 WORKFLOW_NAME = "daw_orchestral_score_workflow"
@@ -208,6 +216,43 @@ def build_orchestral_score_plan(
     return steps
 
 
+def verify_orchestral_score_plan_canon(
+    steps: Sequence[HardwareActionStep],
+    *,
+    expected_sha384: str | None = None,
+) -> DawScoreCanonReceipt:
+    """Convert workflow steps into ``DawScoreAction`` records and verify Canon Law 1."""
+    actions: list[DawScoreAction] = []
+    for idx, step in enumerate(steps):
+        is_read_only = step.action_kind == "read_perception"
+        metadata = dict(step.metadata)
+        timestamp_utc = str(metadata.pop("timestamp_utc", _DEFAULT_PLAN_TIMESTAMP_UTC))
+        actions.append(
+            DawScoreAction(
+                action_index=idx,
+                action_kind=step.action_kind,
+                transport="read_only_perception" if is_read_only else "os_hardware",
+                target=step.target_label,
+                payload={
+                    "step_id": step.step_id,
+                    "phase": step.phase,
+                    "description": step.description,
+                    "shortcut": step.shortcut,
+                    "command_hint": step.command_hint,
+                },
+                metadata=metadata,
+                timestamp_utc=timestamp_utc,
+                read_only=is_read_only,
+            )
+        )
+    return verify_daw_score_canon_compliance(
+        actions,
+        require_non_empty=True,
+        expected_sha384=expected_sha384,
+        require_contiguous_indices=True,
+    )
+
+
 def run_daw_orchestral_score_workflow(
     *,
     score_title: str = "Epic Orchestral Cue",
@@ -234,6 +279,7 @@ def run_daw_orchestral_score_workflow(
         tracks=tracks,
         command_overrides=command_overrides,
     )
+    canon_receipt = verify_orchestral_score_plan_canon(plan)
     telemetry = evaluate_score_playback_telemetry(
         now_ms=now_ms,
         target_pids=target_pids,
@@ -264,4 +310,5 @@ def run_daw_orchestral_score_workflow(
         "banned_bypass_detected": False,
         "plan": [step.to_dict() for step in plan],
         "telemetry": telemetry,
+        "canon_law_1_receipt": canon_receipt.to_dict(),
     }

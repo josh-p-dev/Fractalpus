@@ -21,10 +21,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.smartscripts.sandbox_replay_verifier import (
+    REASON_DETERMINISTIC,
+    ReplayVerdictReceipt,
+    compute_normalized_replay_sha256,
+    normalize_line_endings_text,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 TRANSFER_SCHEMA_VERSION = "smartscript.v2.transfer"
 SMARTSCRIPT_V2_SCHEMA = "smartscript.v2"
+REPLAY_PROVENANCE_SCHEMA = "smartscript.v2.replay_provenance"
 DEFAULT_STORE_RELPATH = ".ops/smartscripts"
 REPO_ROOT_PLACEHOLDER = "<REPO_ROOT>"
 REDACTED_SECRET_PLACEHOLDER = "<REDACTED_SECRET>"
@@ -112,6 +119,14 @@ class SanitizationLeakError(CompoundingError):
 
 class OutboundShareConsentError(CompoundingError, PermissionError):
     """Raised when outbound compounding export lacks valid verbatim human consent."""
+
+
+class SandboxReplayGateError(CompoundingError):
+    """Raised when a cross-project bundle fails the cross-OS sandbox replay gate."""
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA384_HEX_RE = re.compile(r"^[0-9a-f]{96}$")
 
 
 _CONSENT_PHRASE_TEMPLATE = "I CONSENT TO SHARE SMARTSCRIPTS FROM {source_repo_name} TO {target_repo}"
@@ -321,6 +336,204 @@ def _require_non_negative_int(
 def compute_sha256_digest(payload: Any) -> str:
     """Return the hex SHA-256 digest of ``payload``'s canonical JSON representation."""
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def _normalize_line_endings_recursive(value: Any) -> Any:
+    """Recursively normalize CRLF/CR line endings to LF across JSON-like values."""
+    if isinstance(value, str):
+        return normalize_line_endings_text(value)
+    if isinstance(value, Mapping):
+        return {
+            normalize_line_endings_text(str(k)): _normalize_line_endings_recursive(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_normalize_line_endings_recursive(item) for item in value]
+    if isinstance(value, tuple):
+        return [_normalize_line_endings_recursive(item) for item in value]
+    return value
+
+
+def compute_normalized_sha256_digest(payload: Any) -> str:
+    """Return SHA-256 hex digest after cross-OS line-ending normalization."""
+    return compute_sha256_digest(_normalize_line_endings_recursive(payload))
+
+
+def verify_replay_verdict_receipt(
+    replay_receipt: ReplayVerdictReceipt | Mapping[str, Any] | None,
+    *,
+    expected_skill_id: str | None = None,
+    packs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed verifier requiring a passing cross-OS ``ReplayVerdictReceipt``."""
+    if replay_receipt is None:
+        raise SandboxReplayGateError(
+            "missing_replay_verdict_receipt: cross-project export requires a passed ReplayVerdictReceipt."
+        )
+
+    if isinstance(replay_receipt, ReplayVerdictReceipt):
+        if not replay_receipt.passed:
+            detail = ", ".join(replay_receipt.drift_details) or replay_receipt.reason_code
+            raise SandboxReplayGateError(
+                f"failed_replay_verdict_receipt:{replay_receipt.skill_id}:{detail}"
+            )
+        skill_id = normalize_line_endings_text(replay_receipt.skill_id).strip()
+        schema_version = normalize_line_endings_text(replay_receipt.schema_version).strip()
+        timestamp_utc = normalize_line_endings_text(replay_receipt.timestamp_utc).strip()
+        normalize_le = bool(replay_receipt.normalize_line_endings)
+        baseline_sha384 = replay_receipt.baseline_sha384.strip().lower()
+        replay_sha384 = replay_receipt.replay_sha384.strip().lower()
+        reason_code = replay_receipt.reason_code
+        drift_details: list[str] = list(replay_receipt.drift_details)
+        replay_sha256 = compute_normalized_replay_sha256(replay_receipt)
+    elif isinstance(replay_receipt, Mapping):
+        deterministic = replay_receipt.get("deterministic")
+        reason_code = str(replay_receipt.get("reason_code") or "")
+        raw_drift = replay_receipt.get("drift_details", ())
+        if not isinstance(raw_drift, (list, tuple)):
+            raise SandboxReplayGateError(
+                "invalid_replay_verdict_receipt:drift_details_not_sequence"
+            )
+        drift_details = [str(item) for item in raw_drift]
+        baseline_sha384 = str(replay_receipt.get("baseline_sha384") or "").strip().lower()
+        replay_sha384 = str(replay_receipt.get("replay_sha384") or "").strip().lower()
+        skill_id = normalize_line_endings_text(str(replay_receipt.get("skill_id") or "")).strip()
+        schema_version = normalize_line_endings_text(
+            str(replay_receipt.get("schema_version") or "")
+        ).strip()
+        timestamp_utc = normalize_line_endings_text(
+            str(replay_receipt.get("timestamp_utc") or "")
+        ).strip()
+        normalize_le = bool(replay_receipt.get("normalize_line_endings", False))
+        if (
+            deterministic is not True
+            or reason_code != REASON_DETERMINISTIC
+            or len(drift_details) > 0
+            or not baseline_sha384
+            or not hmac.compare_digest(baseline_sha384, replay_sha384)
+        ):
+            detail = ", ".join(drift_details) or reason_code or "non_deterministic"
+            raise SandboxReplayGateError(f"failed_replay_verdict_receipt:{skill_id}:{detail}")
+        replay_sha256 = compute_normalized_sha256_digest(
+            {
+                "schema_version": schema_version,
+                "skill_id": skill_id,
+                "deterministic": True,
+                "reason_code": REASON_DETERMINISTIC,
+                "normalize_line_endings": normalize_le,
+                "baseline_sha384": baseline_sha384,
+                "replay_sha384": replay_sha384,
+            }
+        )
+    else:
+        raise SandboxReplayGateError(
+            "invalid_replay_verdict_receipt:"
+            f"expected ReplayVerdictReceipt or mapping, got {type(replay_receipt).__name__}"
+        )
+
+    if not skill_id:
+        raise SandboxReplayGateError("invalid_replay_verdict_receipt:missing_skill_id")
+    if expected_skill_id is not None and skill_id != normalize_line_endings_text(expected_skill_id).strip():
+        raise SandboxReplayGateError(
+            f"replay_skill_id_mismatch:expected={expected_skill_id!r},got={skill_id!r}"
+        )
+    if not _SHA384_HEX_RE.fullmatch(baseline_sha384) or not _SHA384_HEX_RE.fullmatch(replay_sha384):
+        raise SandboxReplayGateError("invalid_replay_verdict_receipt:invalid_sha384_digest")
+    if not hmac.compare_digest(baseline_sha384, replay_sha384):
+        raise SandboxReplayGateError(
+            "failed_replay_verdict_receipt:baseline_replay_sha384_mismatch"
+        )
+
+    provenance: dict[str, Any] = {
+        "provenance_schema": REPLAY_PROVENANCE_SCHEMA,
+        "schema_version": schema_version,
+        "skill_id": skill_id,
+        "timestamp_utc": timestamp_utc,
+        "deterministic": True,
+        "passed": True,
+        "reason_code": reason_code,
+        "normalize_line_endings": normalize_le,
+        "baseline_sha384": baseline_sha384,
+        "replay_sha384": replay_sha384,
+        "replay_sha256": replay_sha256,
+        "drift_details": drift_details,
+    }
+    if packs is not None:
+        provenance["normalized_packs_sha256"] = compute_normalized_sha256_digest(list(packs))
+    return provenance
+
+
+def verify_bundle_replay_provenance(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify embedded ``replay_provenance`` on a transfer bundle (zero-trust import)."""
+    provenance = bundle.get("replay_provenance")
+    if not isinstance(provenance, Mapping):
+        raise SandboxReplayGateError("missing_replay_provenance")
+
+    if provenance.get("provenance_schema") != REPLAY_PROVENANCE_SCHEMA:
+        raise SandboxReplayGateError(
+            f"invalid_replay_provenance_schema:{provenance.get('provenance_schema')!r}"
+        )
+    if provenance.get("passed") is not True or provenance.get("deterministic") is not True:
+        raise SandboxReplayGateError("failed_replay_provenance:not_passed")
+    if provenance.get("reason_code") != REASON_DETERMINISTIC:
+        raise SandboxReplayGateError(
+            f"failed_replay_provenance:reason_code={provenance.get('reason_code')!r}"
+        )
+    raw_drift = provenance.get("drift_details", [])
+    if not isinstance(raw_drift, (list, tuple)) or len(raw_drift) > 0:
+        raise SandboxReplayGateError("failed_replay_provenance:non_empty_drift_details")
+
+    baseline_sha384 = str(provenance.get("baseline_sha384") or "").strip().lower()
+    replay_sha384 = str(provenance.get("replay_sha384") or "").strip().lower()
+    if not _SHA384_HEX_RE.fullmatch(baseline_sha384) or not _SHA384_HEX_RE.fullmatch(replay_sha384):
+        raise SandboxReplayGateError("invalid_replay_provenance:invalid_sha384_digest")
+    if not hmac.compare_digest(baseline_sha384, replay_sha384):
+        raise SandboxReplayGateError("failed_replay_provenance:baseline_replay_sha384_mismatch")
+
+    schema_version = normalize_line_endings_text(str(provenance.get("schema_version") or "")).strip()
+    skill_id = normalize_line_endings_text(str(provenance.get("skill_id") or "")).strip()
+    if not skill_id:
+        raise SandboxReplayGateError("invalid_replay_provenance:missing_skill_id")
+    normalize_le = bool(provenance.get("normalize_line_endings", False))
+
+    recorded_replay_sha256 = str(provenance.get("replay_sha256") or "").strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(recorded_replay_sha256):
+        raise SandboxReplayGateError("invalid_replay_provenance:invalid_replay_sha256")
+    expected_replay_sha256 = compute_normalized_sha256_digest(
+        {
+            "schema_version": schema_version,
+            "skill_id": skill_id,
+            "deterministic": True,
+            "reason_code": REASON_DETERMINISTIC,
+            "normalize_line_endings": normalize_le,
+            "baseline_sha384": baseline_sha384,
+            "replay_sha384": replay_sha384,
+        }
+    )
+    if not hmac.compare_digest(recorded_replay_sha256, expected_replay_sha256):
+        raise SandboxReplayGateError(
+            f"replay_provenance_sha256_mismatch:expected={expected_replay_sha256},got={recorded_replay_sha256}"
+        )
+
+    recorded_packs_sha256 = provenance.get("normalized_packs_sha256")
+    if recorded_packs_sha256 is not None:
+        recorded_packs_str = str(recorded_packs_sha256).strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(recorded_packs_str):
+            raise SandboxReplayGateError("invalid_replay_provenance:invalid_normalized_packs_sha256")
+        entries = bundle.get("packs")
+        pack_payloads = [
+            entry["pack"]
+            for entry in (entries if isinstance(entries, list) else [])
+            if isinstance(entry, Mapping) and isinstance(entry.get("pack"), Mapping)
+        ]
+        expected_packs_sha256 = compute_normalized_sha256_digest(pack_payloads)
+        if not hmac.compare_digest(recorded_packs_str, expected_packs_sha256):
+            raise SandboxReplayGateError(
+                "replay_provenance_packs_sha256_mismatch:"
+                f"expected={expected_packs_sha256},got={recorded_packs_str}"
+            )
+
+    return dict(provenance)
 
 
 def _utc_now_iso() -> str:
@@ -603,6 +816,9 @@ def export_compounding_bundle(
     source_label: str | None = None,
     target_repo: str | None = None,
     consent_receipt: Mapping[str, Any] | None = None,
+    replay_receipt: ReplayVerdictReceipt | Mapping[str, Any] | None = None,
+    require_replay_receipt: bool = True,
+    created_at: str | None = None,
     include_ungraduated: bool = False,
     dry_run: bool = False,
     yes: bool = False,
@@ -655,7 +871,7 @@ def export_compounding_bundle(
 
     bundle: dict[str, Any] = {
         "schema_version": TRANSFER_SCHEMA_VERSION,
-        "created_at": _utc_now_iso(),
+        "created_at": created_at if created_at is not None else _utc_now_iso(),
         "source_label": source_label or source_root.name or "source",
         "pack_count": len(exported_entries),
         "sanitization_summary": {
@@ -664,6 +880,14 @@ def export_compounding_bundle(
         },
         "packs": exported_entries,
     }
+
+    if replay_receipt is not None:
+        pack_payloads = [entry["pack"] for entry in exported_entries]
+        bundle["replay_provenance"] = verify_replay_verdict_receipt(
+            replay_receipt,
+            packs=pack_payloads,
+        )
+
     bundle["manifest_sha256"] = compute_sha256_digest(_bundle_without_manifest_sha(bundle))
 
     # Double airlock: verify final serialized bytes BEFORE any disk write.
@@ -688,6 +912,11 @@ def export_compounding_bundle(
         auto_approve=auto_approve,
     )
 
+    if require_replay_receipt and replay_receipt is None:
+        raise SandboxReplayGateError(
+            "missing_replay_verdict_receipt: cross-project export requires a passed ReplayVerdictReceipt."
+        )
+
     if output_path is not None and not dry_run:
         _atomic_write_json(Path(output_path), bundle)
 
@@ -711,6 +940,7 @@ def verify_bundle_integrity(
     bundle: Mapping[str, Any] | Path | str,
     *,
     check_sanitization: bool = True,
+    require_replay_provenance: bool = False,
     strict: bool = False,
 ) -> dict[str, Any]:
     """Verify transfer bundle schema, manifest SHA-256, per-pack SHA-256, and sanitization."""
@@ -801,13 +1031,23 @@ def verify_bundle_integrity(
         if leaks:
             leak_errors.extend(f"unsanitized_leak:{leak}" for leak in leaks)
 
-    all_errors = errors + leak_errors
+    replay_errors: list[str] = []
+    replay_verified = False
+    if "replay_provenance" in data or require_replay_provenance:
+        try:
+            verify_bundle_replay_provenance(data)
+            replay_verified = True
+        except SandboxReplayGateError as exc:
+            replay_errors.append(str(exc))
+
+    all_errors = errors + leak_errors + replay_errors
     result = {
         "ok": len(all_errors) == 0,
         "errors": all_errors,
         "pack_count": len(entries),
         "manifest_sha256": recorded_manifest_sha or expected_manifest_sha,
         "verified_pack_ids": verified_pack_ids,
+        "replay_verified": replay_verified,
     }
 
     if strict:
@@ -815,6 +1055,8 @@ def verify_bundle_integrity(
             raise BundleIntegrityError("; ".join(errors))
         if leak_errors:
             raise SanitizationLeakError("; ".join(leak_errors))
+        if replay_errors:
+            raise SandboxReplayGateError("; ".join(replay_errors))
 
     return result
 
@@ -824,10 +1066,16 @@ def import_compounding_bundle(
     target_repo: Path | str,
     *,
     store_dir: Path | str | None = None,
+    require_replay_provenance: bool = False,
 ) -> dict[str, Any]:
     """Verify and materialize a compounding transfer bundle into ``target_repo``."""
     data = _load_bundle_input(bundle)
-    verification = verify_bundle_integrity(data, check_sanitization=True, strict=True)
+    verification = verify_bundle_integrity(
+        data,
+        check_sanitization=True,
+        require_replay_provenance=require_replay_provenance,
+        strict=True,
+    )
 
     target_root = Path(target_repo)
     resolved_store = _resolve_store_dir(target_root, store_dir)
@@ -853,6 +1101,7 @@ def import_compounding_bundle(
         "imported_count": len(imported_pack_ids),
         "imported_pack_ids": imported_pack_ids,
         "manifest_sha256": verification["manifest_sha256"],
+        "replay_verified": verification["replay_verified"],
     }
 
 
@@ -1099,6 +1348,8 @@ def run_cross_project_compounding(
     report_path: Path | str | None = None,
     include_ungraduated: bool = False,
     consent_receipt: Mapping[str, Any] | None = None,
+    replay_receipt: ReplayVerdictReceipt | Mapping[str, Any] | None = None,
+    require_replay_receipt: bool = True,
     yes: bool = False,
     force: bool = False,
     auto_approve: bool = False,
@@ -1111,16 +1362,24 @@ def run_cross_project_compounding(
         store_dir=source_store_dir,
         target_repo=target_repo_name,
         consent_receipt=consent_receipt,
+        replay_receipt=replay_receipt,
+        require_replay_receipt=require_replay_receipt,
         include_ungraduated=include_ungraduated,
         yes=yes,
         force=force,
         auto_approve=auto_approve,
     )
-    verification = verify_bundle_integrity(bundle, check_sanitization=True, strict=True)
+    verification = verify_bundle_integrity(
+        bundle,
+        check_sanitization=True,
+        require_replay_provenance=require_replay_receipt,
+        strict=True,
+    )
     import_result = import_compounding_bundle(
         bundle,
         target_repo,
         store_dir=target_store_dir,
+        require_replay_provenance=require_replay_receipt,
     )
     execution_result = execute_transferred_packs(
         target_repo,

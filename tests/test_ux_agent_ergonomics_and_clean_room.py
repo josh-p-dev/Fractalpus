@@ -5,7 +5,6 @@ import argparse
 import pathlib
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
@@ -209,6 +208,9 @@ def _make_stub_ob(out_dir: pathlib.Path) -> Any:
         _enrich_brief_with_rsi=lambda **kwargs: kwargs["brief_text"],
         _enforce_gh_issue_binding=lambda **kwargs: None,
         _enforce_peer_swarm_fairness=lambda **kwargs: None,
+        _disk_guard=None,
+        route_model_for_role=lambda level, role, explicit=None, **kwargs: "test-model",
+        get_last_dispatch_policy=dict,
     )
 
 
@@ -253,14 +255,7 @@ def test_launch_sniper_issue_without_epic_sets_epic_and_raw_issue(
         ob,
     )
 
-    lf_real = single_prepare._lf()
-    with (
-        patch.object(lf_real, "_resolve_lane_worktree_pool", return_value=None),
-        patch.object(lf_real, "_enforce_prelaunch_disk_guard", return_value=(True, {})),
-        patch.object(lf_real, "_provision_sniper_worktree", return_value=None),
-        patch.object(lf_real, "_route_launch_model", return_value=("test-model", {})),
-    ):
-        ctx = single_prepare.prepare_launch_one_context(args, ob=ob)
+    ctx = single_prepare.prepare_launch_one_context(args, ob=ob)
 
     assert "exit_code" not in ctx
     assert ctx["epic_val"] == "5577"
@@ -298,12 +293,7 @@ def test_launch_one_crisp_actionable_errors(
         argv.extend(["--brief-file", str(brief_file)])
 
     args = _parse_launch_argv(argv, ob)
-    lf_real = single_prepare._lf()
-    with (
-        patch.object(lf_real, "_resolve_lane_worktree_pool", return_value=None),
-        patch.object(lf_real, "_enforce_prelaunch_disk_guard", return_value=(True, {})),
-        pytest.raises(ValueError) as exc_info,
-    ):
+    with pytest.raises(ValueError) as exc_info:
         single_prepare.prepare_launch_one_context(args, ob=ob)
 
     msg = str(exc_info.value)

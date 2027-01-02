@@ -24,6 +24,7 @@ import ast
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -465,6 +466,7 @@ def _collect_package_check_files(repo_root: Path, pkg_dir: Path) -> list[Path]:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "status", "--porcelain", "--", "fractalpus"],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -556,6 +558,7 @@ def _check_build_backend(repo_root: Path) -> tuple[list[str], dict[str, Any]]:
         probe = subprocess.run(
             [sys.executable, "-B", "-c", probe_code, str(repo_root), backend_spec, json.dumps(backend_paths)],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -892,21 +895,75 @@ def _compute_file_sha256(path: Path) -> str:
     return digest.hexdigest().lower()
 
 
+def _platform_native_candidate_names(
+    binary_name: str,
+    *,
+    system: str | None = None,
+    machine: str | None = None,
+) -> tuple[str, set[str], set[str]]:
+    """Return ``(exact_name, platform_qualified_names, unqualified_fallback_names)``."""
+    exact = binary_name.lower()
+    sys_norm = (system if system is not None else platform.system()).strip().lower()
+    mach_norm = (machine if machine is not None else platform.machine()).strip().lower()
+
+    if sys_norm in {"windows", "win32", "cygwin", "msys"}:
+        os_tags: tuple[str, ...] = ("windows",)
+        ext = ".exe"
+    elif sys_norm in {"darwin", "macos", "osx"}:
+        os_tags = ("darwin", "macos")
+        ext = ""
+    elif sys_norm == "linux":
+        os_tags = ("linux",)
+        ext = ""
+    else:
+        os_tags = ()
+        ext = ""
+
+    if mach_norm in {"amd64", "x86_64", "x64"}:
+        arch_tags: tuple[str, ...] = ("x86_64", "amd64")
+    elif mach_norm in {"arm64", "aarch64"}:
+        arch_tags = ("arm64", "aarch64")
+    else:
+        arch_tags = ()
+
+    qualified: set[str] = set()
+    for os_tag in os_tags:
+        for arch_tag in arch_tags:
+            qualified.add(f"fractalpus-native-{os_tag}-{arch_tag}{ext}")
+
+    unqualified: set[str] = {"fractalpus-native", "fractalpus-native.exe"}
+    if ext:
+        unqualified.add(f"fractalpus-native{ext}")
+    return exact, qualified, unqualified
+
+
 def _read_expected_native_sha256(
     sha256sums_path: Path,
     binary_name: str,
+    *,
+    system: str | None = None,
+    machine: str | None = None,
 ) -> tuple[str | None, str | None]:
-    """Parse SHA256SUMS.txt and return ``(hex_sha256_lower, entry_name)`` for the native binary."""
+    """Parse SHA256SUMS.txt and return ``(hex_sha256_lower, entry_name)`` for the native binary.
+
+    Match priority:
+      1. Exact basename match for ``binary_name`` (case-insensitive).
+      2. Active-platform qualified asset name (e.g. ``fractalpus-native-windows-x86_64.exe``,
+         ``fractalpus-native-linux-x86_64``, ``fractalpus-native-darwin-arm64``,
+         ``fractalpus-native-macos-arm64``).
+      3. Unqualified ``fractalpus-native`` / ``fractalpus-native.exe`` fallback.
+    """
     try:
         text = sha256sums_path.read_text(encoding="utf-8-sig")
     except OSError:
         return None, None
-    target_names = {
-        binary_name.lower(),
-        "fractalpus-native",
-        "fractalpus-native.exe",
-    }
+    exact_name, qualified_names, unqualified_names = _platform_native_candidate_names(
+        binary_name,
+        system=system,
+        machine=machine,
+    )
     exact_match: tuple[str, str] | None = None
+    qualified_match: tuple[str, str] | None = None
     fallback_match: tuple[str, str] | None = None
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -919,12 +976,14 @@ def _read_expected_native_sha256(
         if not re.fullmatch(r"[0-9a-f]{64}", hex_hash):
             continue
         entry_base = Path(entry.replace("\\", "/")).name.lower()
-        if entry_base == binary_name.lower():
+        if entry_base == exact_name:
             exact_match = (hex_hash, entry)
             break
-        if entry_base in target_names and fallback_match is None:
+        if entry_base in qualified_names and qualified_match is None:
+            qualified_match = (hex_hash, entry)
+        elif entry_base in unqualified_names and fallback_match is None:
             fallback_match = (hex_hash, entry)
-    return exact_match or fallback_match or (None, None)
+    return exact_match or qualified_match or fallback_match or (None, None)
 
 
 def _discover_python_interpreters(
@@ -944,7 +1003,36 @@ def _discover_python_interpreters(
                 out_exp.append(s)
         return out_exp
 
-    candidates: list[str] = [sys.executable]
+    candidates: list[str] = []
+    if sys.executable:
+        candidates.append(sys.executable)
+
+    # Reuse canonical multi-Python host discovery (PATH / where.exe / which -a /
+    # py -0p / conda / standard install roots) without artificial caps.
+    try:
+        from fractalpus.upgrade_cells.local_upgrade_plan import (
+            discover_local_python_interpreters,
+        )
+
+        candidates.extend(discover_local_python_interpreters())
+    except (ImportError, OSError, subprocess.SubprocessError):
+        pass
+
+    for env_var in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+        raw_root = os.environ.get(env_var, "").strip()
+        if not raw_root:
+            continue
+        env_root = Path(raw_root)
+        for parts in (
+            ("Scripts", "python.exe"),
+            ("python.exe",),
+            ("bin", "python3"),
+            ("bin", "python"),
+        ):
+            cand_path = env_root.joinpath(*parts)
+            if cand_path.is_file():
+                candidates.append(str(cand_path))
+
     for cmd in ("python3", "python"):
         found = shutil.which(cmd)
         if found:
@@ -957,6 +1045,11 @@ def _discover_python_interpreters(
             continue
         lower = cand.lower()
         if "windowsapps" in lower and lower.endswith(("python.exe", "python3.exe")):
+            continue
+        try:
+            if not Path(cand).is_file():
+                continue
+        except OSError:
             continue
         norm = os.path.normcase(os.path.realpath(cand))
         if norm in seen:
@@ -977,6 +1070,7 @@ def _probe_interpreter_version(python_exe: str, *, timeout_s: float = 10.0) -> d
                 "import fractalpus; print(getattr(fractalpus, '__version__', ''))",
             ],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",

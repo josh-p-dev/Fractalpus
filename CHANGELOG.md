@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.81] - 2027-01-02
+
+**Operation Singularity Wave 2 & 3 (`SING-4C/10B/11/12/15A/18B/19/20/24B/29`), Live Compounding Wiring (`WIRE-1..4 #9844`, `COMP-1`, `FB-3`), Consent-First Onboarding (`ONB-1..5 #9893`) & Podcast GPU Cure (`POD-GPU-1/2`)** (**37/37 consecutive published green micro-releases!**) shipping **34 merged commits** since `v5.21.80`!
+
+### Added & Improved — Consent-First Onboarding (`ONB-1..5`) & Live Compounding (`WIRE-1..4`, `COMP-1`, `FB-3`)
+- **Consent-First, Read-Only-First Onboarding (`ONB-1..5 #9840 #9841 #9843 #9846 #9868 #9893`):** Overhauled `README.md`, `llms.txt`, `AGENT-SETUP.md`, `FIRST-5-MINUTES.md`, `AGENT-ONBOARDING-INTERVIEW.md`, and `fractalpus start` / skills UX with 1-click consent-first, read-only-first agent onboarding and zero raw internal syntax leaks.
+- **Live Compounding & Telemetry Wiring (`WIRE-1..4 #9845 #9847 #9848 #9849`, `COMP-1 #9852`, `FB-3 #9864`):** Repo-stack squad guard & live retire outcome hooks, live S0/S1/S2 SmartScript telemetry & baseline reconciliation, native routing `--model` cutover & overdrive floor + post-wave crystallization, private-repo cloud CI billing shield & local runner setup, live `COMPOUNDING_VITALITY` gate, and unstuck Thompson bandit + unified `models show`.
+- **Podcast GPU & Grounded Context (`POD-GPU-1/2 #9784 #9785`):** Honest `None` `gpu_available` reporting with `deep_import=True`, automatic grounded repo context gathering, and `probe-tts --fast`.
+
+### Accelerated & Exorcised — Operation Singularity Wave 2/3 (`SING-4C..29`)
+- **Sub-5s Launch, 40ms Native Status & Fast Cold Imports (`SING-15A #9763`, `SING-19B/C #9810 #9811`, `SING-29A/B #9823 #9827`, `SING-12A/B/C #9778 #9781 #9782`):** Pure-Blood `shift_card_scan_s0` wired into `fractalpus-native status --json`, parallel cached `gh_binding` & concurrent finalize in `launch-one`, graveyard stat+TTL guard caching, zero eager I/O in `fractalpus/__init__.py`, and broken circular import chains via PEP 562 lazy facades.
+- **Monolith Strangler-Fig & Dead-Code Exorcism (`SING-4C #9736`, `SING-11A/B #9768 #9771`, `SING-18B #9804`, `SING-20B/C #9806 #9809`, `scar_cells #9773`):** Strangled `ssdepot_client.py`, `fleet_ops.py`, `causal_replay.py`, and `scar_compiler.py` into clean cell packages; removed unreachable sovereign bridges, `incident_postmortem_synthesizer`, and 6 zero-caller `board_cells`/`bus_cells` orphans (`-5,554+` LOC).
+- **Native Reliability & Hygiene (`SING-10B #9762 #9842`, `SING-24A/B #9796 #9797`, `doctor #9808`):** Preserved redacted stderr tail & `binary_sha256` on native fallback, wired `native-hygiene` into `pre-pr-verify`, fixed `depot verify` version resolution, and bounded `doctor` pip debris scanning with parallel dual-CLI probes.
+
 ## [5.21.80] - 2027-01-02
 
 **P0 `AUTO-HANDOFF-CURE #9742` (4/4), Operation Singularity Wave 1 (`SING-2/3/4/5/6/7/10A/15B`), Real-RSI `5/6/7/8`, P0 Security `RSI-8A` & Pure-Blood `cards_index_s0` (`HYP-2`)** (**36/36 consecutive published green micro-releases!**) shipping **43 merged commits** since `v5.21.79` (removing **22,500+ dead LOC**)!

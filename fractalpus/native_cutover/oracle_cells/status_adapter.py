@@ -155,7 +155,7 @@ class BloodBusCommsParetoAdapter:
                 "shift_id": lane_id,
                 "lane": lane_id,
                 "status": status,
-                "model": "gemini-helium-medium",
+                "model": "synthetic-fixture-model",
                 "cost_usd": round(0.01 * (idx + 1), 4),
                 "ts_utc": f"2026-12-26T00:{idx:02d}:00Z",
                 "summary": f"Synthetic {lane_id} in state {status}",

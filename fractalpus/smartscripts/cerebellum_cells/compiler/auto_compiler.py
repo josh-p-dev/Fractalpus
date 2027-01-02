@@ -487,7 +487,7 @@ def _check_sequence_cycle_free(
     best_seq: tuple[tuple[str, ...], ...],
     store_dir: Path,
 ) -> tuple[bool, str]:
-    """Verify the candidate SmartScript has no direct self-loop or mutual composition cycle."""
+    """Verify the candidate SmartScript has no direct self-loop or mutual/N-node composition cycle."""
     for argv in best_seq:
         for tok in argv:
             if tok == skill_id:
@@ -495,30 +495,27 @@ def _check_sequence_cycle_free(
 
     compositions_dir = store_dir / "compositions"
     if compositions_dir.is_dir():
-        edges: dict[str, set[str]] = {}
-        for comp_file in compositions_dir.glob("*.json"):
-            try:
-                data = json.loads(comp_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, Mapping):
-                continue
-            src = str(data.get("source") or data.get("from") or "").strip()
-            dst = str(data.get("target") or data.get("to") or "").strip()
-            if src and dst:
-                edges.setdefault(src, set()).add(dst)
-        # Reject if skill_id already participates in a directed cycle in compositions/.
-        if skill_id in edges:
-            visited: set[str] = set()
-            stack = list(edges[skill_id])
-            while stack:
-                node = stack.pop()
-                if node == skill_id:
-                    return False, f"composition_cycle:{skill_id}"
-                if node in visited:
-                    continue
-                visited.add(node)
-                stack.extend(edges.get(node, ()))
+        from fractalpus.smartscripts.composition_dag_hygiene import (
+            detect_cycles_involving_node,
+            extract_sequence_edges,
+            would_introduce_cycle,
+        )
+
+        # Reject if skill_id already participates in any directed cycle in compositions/.
+        existing_cycles = detect_cycles_involving_node(compositions_dir, skill_id)
+        if existing_cycles:
+            return False, f"composition_cycle:{existing_cycles[0]}"
+
+        # Reject if any candidate edge would introduce a 2-node or N-node cycle.
+        candidate_edges = extract_sequence_edges(skill_id, best_seq)
+        if candidate_edges:
+            candidate_manifest = {
+                "id": skill_id,
+                "edges": [{"source": s, "target": d} for s, d in candidate_edges],
+            }
+            has_cycle, new_cycles = would_introduce_cycle(compositions_dir, candidate_manifest)
+            if has_cycle:
+                return False, f"composition_cycle:{new_cycles[0]}"
     return True, "ok"
 
 

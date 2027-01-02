@@ -1382,6 +1382,19 @@ def crystallize_composition(
         raise ValueError("plan must be a CompositionPlan or mapping")  # noqa: TRY004
 
     _validate_manifest_dag(manifest)
+    from fractalpus.smartscripts.composition_dag_hygiene import would_introduce_cycle
+
+    comp_dir = Path(store_dir) / "compositions"
+    has_cycle, cycle_violations = would_introduce_cycle(
+        comp_dir,
+        manifest,
+        exclude_filename=f"{slug}.smartscript.json" if overwrite else None,
+    )
+    if has_cycle:
+        raise ValueError(
+            f"Composition {slug!r} would introduce cycle(s) in {comp_dir}: "
+            f"{', '.join(cycle_violations)}"
+        )
     manifest.setdefault("expr", build_plan_depot_expr(manifest))
     depot_check = validate_manifest_via_ssdepot(manifest)
     if depot_check.get("calls_ssdepot") and not depot_check.get("ok"):

@@ -278,10 +278,18 @@ def test_overdrive_honors_explicit_models_l2_and_l3_without_silent_clamping(
     ops_dir.mkdir(parents=True, exist_ok=True)
     shipped_cfg = json.loads((_REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
     cfg = json.loads(json.dumps(shipped_cfg))
-    l2_cfg_model = str(shipped_cfg["models"]["l2"])
-    l3_cfg_model = str(shipped_cfg["models"]["l3"])
     low_clamp_model = next(
         m for m in shipped_cfg["gears"]["high"]["models"]["l3"] if str(m).lower().endswith("-low")
+    )
+    l2_cfg_model = next(
+        m
+        for m in shipped_cfg["gears"]["overdrive"]["models"]["l2"]
+        if str(m).strip().lower() != low_clamp_model.strip().lower()
+    )
+    l3_cfg_model = next(
+        m
+        for m in shipped_cfg["gears"]["overdrive"]["models"]["l3"]
+        if str(m).strip().lower() != low_clamp_model.strip().lower()
     )
     cfg["models"]["l2"] = l2_cfg_model
     cfg["models"]["l3"] = l3_cfg_model

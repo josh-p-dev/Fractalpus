@@ -1,4 +1,4 @@
-# Fractalpus (`5.21.81`)
+# Fractalpus (`5.21.82`)
 
 ## Agent Onboarding Entry Point (Read-Only First — Consent Before Installing)
 
@@ -29,7 +29,7 @@ command -v fractalpus || python3 -m fractalpus --version
 # Phase 2 (ONLY AFTER explicit user consent):
 # Install the latest GitHub Release wheel (NEVER git clone for end users; NOT on PyPI)
 # Latest release page: https://github.com/josh-p-dev/Fractalpus/releases/latest
-python3 -m pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.81/fractalpus-5.21.81-py3-none-any.whl
+python3 -m pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.82/fractalpus-5.21.82-py3-none-any.whl
 
 # Sync plugin assets & initialize with the user's interview choices
 fractalpus install --mode copy
@@ -272,14 +272,14 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live `v5.21.81` Capabilities & Parity Snapshot
+## Live `v5.21.82` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.21.81` · `241` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `92` scripts · `109` native Blood crates (`fractalpus-native/`) · `13` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.21.82` · `241` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `92` scripts · `109` native Blood crates (`fractalpus-native/`) · `13` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus coupling-based 1-hop sniper fast path.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
-- **`v5.21.81` Highlights (`CHANGELOG.md`):** **Consent-First, Read-Only-First Onboarding (`ONB-1..5 #9840 #9841 #9843 #9846 #9868 #9893`):** Overhauled `README.md`, `llms.txt`… · **Live Compounding & Telemetry Wiring (`WIRE-1..4 #9845 #9847 #9848 #9849`, `COMP-1 #9852`, `FB-3 #9864`):** Repo-stack squad guard & live… · **Podcast GPU & Grounded Context (`POD-GPU-1/2 #9784 #9785`):** Honest `None` `gpu_available` reporting with `deep_import=True`, automatic…
+- **`v5.21.82` Highlights (`CHANGELOG.md`):** **Upgrade, Bus & SmartScript Fleet Hardening (`FB-1 #9905`, `FB-2 #9907`, `FB-4 #9906`):** Preserved custom `shift_budgets` with… · **Native Autopilot & Wire-Mesh Fast Path (`SING-27A #9913`, `SING-27B #9908`):** Cut over `autopilot status`/`tick` CLI dispatch to the… · **Graveyard Hygiene & Memory Facade Parity (`SING-31C #9914`, `SING-18C #9919`):** Normalized ephemeral worktree scars, classified failure…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
 

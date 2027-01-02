@@ -32,38 +32,38 @@ test "eval_cutover covers every branch" {
 }
 
 test "eval_rollback covers every branch" {
-    let healthy = eval_rollback("green", 2u64, "blue", 1u64, true, true)
+    let healthy = eval_rollback("green", 2u64, "blue", 1u64, RollbackFlags { previous_verified: true, health_ok: true })
     assert(healthy.ok)
     assert(!healthy.rollback_needed)
     assert(healthy.selected_slot == "green")
     assert(healthy.selected_epoch == 2u64)
     assert(healthy.reason == "healthy_no_rollback")
 
-    let blank_prev = eval_rollback("green", 2u64, "  ", 1u64, true, false)
+    let blank_prev = eval_rollback("green", 2u64, "  ", 1u64, RollbackFlags { previous_verified: true, health_ok: false })
     assert(!blank_prev.rollback_needed)
     assert(blank_prev.selected_slot == "")
     assert(blank_prev.selected_epoch == 0u64)
     assert(blank_prev.reason == "no_rollback_target")
 
-    let same_prev = eval_rollback("green", 2u64, "green", 1u64, true, false)
+    let same_prev = eval_rollback("green", 2u64, "green", 1u64, RollbackFlags { previous_verified: true, health_ok: false })
     assert(!same_prev.rollback_needed)
     assert(same_prev.selected_slot == "")
     assert(same_prev.selected_epoch == 0u64)
     assert(same_prev.reason == "no_rollback_target")
 
-    let unverified = eval_rollback("green", 2u64, "blue", 1u64, false, false)
+    let unverified = eval_rollback("green", 2u64, "blue", 1u64, RollbackFlags { previous_verified: false, health_ok: false })
     assert(!unverified.rollback_needed)
     assert(unverified.selected_slot == "")
     assert(unverified.selected_epoch == 0u64)
     assert(unverified.reason == "rollback_target_unverified")
 
-    let bad_epoch = eval_rollback("green", 2u64, "blue", 5u64, true, false)
+    let bad_epoch = eval_rollback("green", 2u64, "blue", 5u64, RollbackFlags { previous_verified: true, health_ok: false })
     assert(!bad_epoch.rollback_needed)
     assert(bad_epoch.selected_slot == "")
     assert(bad_epoch.selected_epoch == 0u64)
     assert(bad_epoch.reason == "rollback_epoch_invalid")
 
-    let selected = eval_rollback("green", 2u64, "blue", 1u64, true, false)
+    let selected = eval_rollback("green", 2u64, "blue", 1u64, RollbackFlags { previous_verified: true, health_ok: false })
     assert(selected.rollback_needed)
     assert(selected.selected_slot == "blue")
     assert(selected.selected_epoch == 1u64)

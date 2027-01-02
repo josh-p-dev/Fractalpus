@@ -1,0 +1,106 @@
+namespace theater_guard_s0
+
+test "smoke_check passes cleanly" {
+    assert smoke_check()
+}
+
+test "sys_modules_clobber detects unguarded clobber and ignores guarded" {
+    let bad = "def load():\n    spec = importlib.util.spec_from_file_location('m', 'p.py')\n    sys.modules['m'] = mod\n"
+    let bf = scan_source_bytes("scripts/loader.py", std.bytes.of_str(bad).view_of(), ScanOptions { is_test: false, include_tests: false })
+    assert bf.len() == 1u64
+    assert bf[0u64].rule == "sys_modules_clobber"
+    assert bf[0u64].line == 3u64
+
+    let good = "def load():\n    if 'm' in sys.modules:\n        return sys.modules['m']\n    spec = importlib.util.spec_from_file_location('m', 'p.py')\n    sys.modules['m'] = mod\n"
+    let gf = scan_source_bytes("scripts/loader.py", std.bytes.of_str(good).view_of(), ScanOptions { is_test: false, include_tests: false })
+    assert gf.is_empty()
+}
+
+test "hardcoded_ablation_stub flags stub without calls and allows real ablation" {
+    let bad = "def run_ablation():\n    return {\"passed\": False, \"score\": 0.0}\n"
+    let bf = scan_source_bytes("scripts/bench.py", std.bytes.of_str(bad).view_of(), ScanOptions { is_test: false, include_tests: false })
+    assert bf.len() == 1u64
+    assert bf[0u64].rule == "hardcoded_ablation_stub"
+
+    let good = "def run_ablation():\n    res = execute_real()\n    return {\"passed\": False, \"score\": 0.0}\n"
+    let gf = scan_source_bytes("scripts/bench.py", std.bytes.of_str(good).view_of(), ScanOptions { is_test: false, include_tests: false })
+    assert gf.is_empty()
+}
+
+test "hardcoded_zero_safety_metric flags literals and respects unverified initializer" {
+    let bad = "data = {\"focus_theft_events\": 0, \"token_savings_pct\": 100.0}\n"
+    let bf = scan_source_bytes("scripts/report.py", std.bytes.of_str(bad).view_of(), ScanOptions { is_test: false, include_tests: false })
+    assert bf.len() == 2u64
+    assert bf[0u64].rule == "hardcoded_zero_safety_metric"
+    assert bf[1u64].rule == "hardcoded_zero_safety_metric"
+
+    let init_ok = "data = {\"ok\": False, \"focus_theft_events\": 0, \"focus_theft_verified\": False}\n"
+    let gf = scan_source_bytes("scripts/report.py", std.bytes.of_str(init_ok).view_of(), ScanOptions { is_test: false, include_tests: false })
+    assert gf.is_empty()
+}
+
+test "cement test rules detect wave snapshot, workflow grep, registry eq, and pyyaml" {
+    let src = "import yaml\ndef test_ci():\n    p = '.github/workflows/ci.yml'\n    assert 'pytest' in text\n    assert mod.__all__ == ['a']\n    assert len(skills) == 12\n"
+    let f = scan_source_bytes("tests/test_w9_cement.py", std.bytes.of_str(src).view_of(), ScanOptions { is_test: true, include_tests: false })
+    assert f.len() >= 4u64
+    let saw_wave = false
+    let saw_wf = false
+    let saw_reg = false
+    let saw_yaml = false
+    let saw_count = false
+    for i in 0u64..f.len() {
+        if f[i].rule == "cement_wave_snapshot_name" { saw_wave = true }
+        if f[i].rule == "cement_workflow_yaml_grep" { saw_wf = true }
+        if f[i].rule == "cement_exact_registry_eq" { saw_reg = true }
+        if f[i].rule == "test_pyyaml_import" { saw_yaml = true }
+        if f[i].rule == "cement_exact_count_snapshot" { saw_count = true }
+    }
+    assert saw_wave
+    assert saw_wf
+    assert saw_reg
+    assert saw_yaml
+    assert saw_count
+}
+
+test "include_tests detects trivial assert True and mock tautology" {
+    let src = "def test_slop():\n    mock.return_value = 42\n    assert res == 42\n    assert True\n"
+    let f_off = scan_source_bytes("tests/test_slop.py", std.bytes.of_str(src).view_of(), ScanOptions { is_test: true, include_tests: false })
+    assert f_off.is_empty()
+
+    let f_on = scan_source_bytes("tests/test_slop.py", std.bytes.of_str(src).view_of(), ScanOptions { is_test: true, include_tests: true })
+    assert f_on.len() == 2u64
+}
+
+test "scan_repo and run_cli_args strict exit codes and JSON output" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("theater-guard-s0-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let scripts_dir = std.path.join(root, "scripts")
+        let tests_dir = std.path.join(root, "tests")
+        std.sys.Fs.make_dir_all(scripts_dir)?
+        std.sys.Fs.make_dir_all(tests_dir)?
+
+        let clean_py = std.path.join(scripts_dir, "clean.py")
+        std.sys.Fs.write_atomic(clean_py, std.bytes.of_str("def ok():\n    return 1\n").view_of())?
+
+        let bad_py = std.path.join(scripts_dir, "bad.py")
+        std.sys.Fs.write_atomic(bad_py, std.bytes.of_str("m = {\"token_savings_pct\": 100}\n").view_of())?
+
+        provide { std.sys.Stdio.Capture } {
+            let c_nonstrict = run_cli_args(["--json", "--repo-root", root.clone(), "--paths", bad_py.clone()])
+            assert c_nonstrict == 0u8
+
+            let c_strict = run_cli_args(["--json", "--strict", "--repo-root", root.clone(), "--paths", bad_py.clone()])
+            assert c_strict == 1u8
+
+            let c_clean = run_cli_args(["--json", "--strict", "--repo-root", root.clone(), "--paths", clean_py.clone()])
+            assert c_clean == 0u8
+
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"engine\":\"theater_guard_s0\"")
+            assert out.contains("\"violations_count\":1")
+            assert out.contains("\"ok\":true")
+        }
+    }
+}

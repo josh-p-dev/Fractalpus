@@ -99,16 +99,21 @@ def _extract_outcome_label_from_dict(data: Mapping[str, Any], *, source: str = "
     )
 
 
-def _extract_step_from_ghost_dict(raw_step: Mapping[str, Any], idx: int) -> tuple[TrajectoryStep, bool]:
+def _extract_step_from_ghost_dict(raw_step: Mapping[str, Any], idx: int) -> tuple[TrajectoryStep, bool | None]:
     """Convert a raw GhostTraceV2 step mapping into ``(TrajectoryStep, succeeded)``."""
     raw_status = str(raw_step.get("status", "SUCCEEDED")).strip().lower()
     if raw_status in _POSITIVE_STEP_STATUSES:
-        step_ok = True
+        step_ok: bool | None = True
     elif raw_status in _NEGATIVE_STEP_STATUSES:
         step_ok = False
     else:
         exit_code = raw_step.get("exit_code")
-        step_ok = (exit_code == 0) if type(exit_code) is int else bool(raw_step.get("succeeded", True))
+        if type(exit_code) is int:
+            step_ok = exit_code == 0
+        elif "succeeded" in raw_step and isinstance(raw_step.get("succeeded"), bool):
+            step_ok = raw_step["succeeded"]
+        else:
+            step_ok = None
 
     modality = str(raw_step.get("modality") or "").strip().lower()
     action = str(raw_step.get("action") or "").strip().lower()

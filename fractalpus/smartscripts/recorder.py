@@ -1350,6 +1350,33 @@ class TrajectoryRecorder:
             result = fn(*args, **kwargs)
             if isinstance(result, dict):
                 outputs = copy.deepcopy(result)
+                failed_key = next(
+                    (k for k in ("ok", "success", "succeeded", "passed") if result.get(k) is False),
+                    None,
+                )
+                verdict_norm = (
+                    str(result["product_verdict"]).strip().lower()
+                    if result.get("product_verdict") is not None
+                    else ""
+                )
+                verdict_failed = verdict_norm in {"fail", "failed", "error"}
+                raw_ec = result.get("exit_code")
+                has_explicit_ec = raw_ec is not None and not isinstance(raw_ec, bool)
+                if has_explicit_ec:
+                    exit_code = int(raw_ec)
+                if failed_key is not None or verdict_failed:
+                    succeeded = False
+                    if exit_code == 0:
+                        exit_code = 1
+                    detail = str(result.get("error_message") or result.get("reason") or "").strip()
+                    stderr = detail or (
+                        f"payload field {failed_key!r} is False"
+                        if failed_key is not None
+                        else f"product_verdict={result.get('product_verdict')!r}"
+                    )
+                elif has_explicit_ec and exit_code != 0:
+                    succeeded = False
+                    stderr = str(result.get("error_message") or f"exit_code {exit_code} != 0")
             elif result is not None:
                 outputs = {"result": result}
             stdout = json.dumps(outputs, sort_keys=True, default=str)

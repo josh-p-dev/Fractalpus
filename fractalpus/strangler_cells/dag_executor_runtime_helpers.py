@@ -196,11 +196,70 @@ def execute_step(runtime: Any, step: Any, resolved_params: dict[str, Any], conte
     return last_result
 
 
+_FAILURE_BOOL_KEYS: tuple[str, ...] = ("ok", "success", "succeeded", "passed")
+_FAILED_VERDICT_VALUES: frozenset[str] = frozenset({"fail", "failed", "error"})
+
+
+def _evaluate_structured_payload_semantics(
+    ret: dict[str, Any],
+    *,
+    expected_exit_code: int = 0,
+) -> tuple[bool, int, bool, str, bool | None, str]:
+    """Return ``(succeeded, exit_code, operational_ok, product_verdict, outcome_verified, failure_reason)``."""
+    failed_flag_key = next((k for k in _FAILURE_BOOL_KEYS if ret.get(k) is False), None)
+    explicit_exit_present = "exit_code" in ret and ret["exit_code"] is not None and not isinstance(ret["exit_code"], bool)
+    raw_verdict = ret.get("product_verdict")
+    verdict_norm = str(raw_verdict).strip().lower() if raw_verdict is not None else ""
+    verdict_failed = verdict_norm in _FAILED_VERDICT_VALUES
+
+    exit_code = int(ret["exit_code"]) if explicit_exit_present else (1 if (failed_flag_key is not None or verdict_failed) else 0)
+    operational_ok = ret["operational_ok"] if isinstance(ret.get("operational_ok"), bool) else True
+
+    failure_reason = ""
+    if failed_flag_key is not None:
+        succeeded = False
+        detail = str(ret.get("error_message") or ret.get("reason") or "").strip()
+        failure_reason = detail or f"payload field {failed_flag_key!r} is False"
+    elif verdict_failed:
+        succeeded = False
+        detail = str(ret.get("error_message") or ret.get("reason") or "").strip()
+        failure_reason = detail or f"product_verdict={raw_verdict!r}"
+    elif explicit_exit_present:
+        succeeded = exit_code == int(expected_exit_code)
+        if not succeeded:
+            failure_reason = str(ret.get("error_message") or f"exit_code {exit_code} != expected {expected_exit_code}")
+    else:
+        succeeded = True
+
+    if raw_verdict is not None:
+        product_verdict = str(raw_verdict)
+    elif failed_flag_key is not None or (explicit_exit_present and not succeeded):
+        product_verdict = "failed"
+    elif any(ret.get(k) is True for k in _FAILURE_BOOL_KEYS) or (explicit_exit_present and succeeded):
+        product_verdict = "passed"
+    else:
+        product_verdict = "unknown"
+
+    if isinstance(ret.get("outcome_verified"), bool):
+        outcome_verified: bool | None = ret["outcome_verified"]
+    elif not succeeded or verdict_failed:
+        outcome_verified = False
+    elif product_verdict == "passed" and succeeded:
+        outcome_verified = True
+    else:
+        outcome_verified = None
+
+    return succeeded, exit_code, operational_ok, product_verdict, outcome_verified, failure_reason
+
+
 def execute_step_once(runtime: Any, step: Any, resolved_params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     kind = step.step_kind
     stdout = stderr = error_message = ""
     exit_code = tokens_used = 0
     succeeded = False
+    operational_ok = False
+    product_verdict = "unknown"
+    outcome_verified: bool | None = None
     outputs: dict[str, Any] = {}
 
     if kind == "shell":
@@ -209,7 +268,10 @@ def execute_step_once(runtime: Any, step: Any, resolved_params: dict[str, Any], 
             proc = subprocess.run(resolved_params["argv"], check=False, shell=False, capture_output=True, text=True, timeout=step.timeout_s, cwd=resolved_params.get("cwd"), env=env, **windows_silent_subprocess_kwargs())
             context["shell_started"] = True
             stdout, stderr, exit_code = proc.stdout or "", proc.stderr or "", int(proc.returncode)
+            operational_ok = True
             outputs, succeeded = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code}, exit_code == int(step.expected_exit_code)
+            product_verdict = "passed" if succeeded else "failed"
+            outcome_verified = succeeded
             if not succeeded:
                 error_message = f"exit_code {exit_code} != expected {step.expected_exit_code}"
         except subprocess.TimeoutExpired as exc:
@@ -217,65 +279,75 @@ def execute_step_once(runtime: Any, step: Any, resolved_params: dict[str, Any], 
             stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
             exit_code, outputs, error_message = 124, {"stdout": stdout, "stderr": stderr, "exit_code": 124}, f"TimeoutExpired after {step.timeout_s}s"
+            product_verdict, outcome_verified = "failed", False
         except OSError as exc:
             exit_code, stderr, error_message, outputs = 1, str(exc), f"OSError: {exc}", {"stdout": "", "stderr": str(exc), "exit_code": 1}
+            product_verdict, outcome_verified = "failed", False
     elif kind == "python_callable":
         cname = step.action or str(resolved_params.get("callable_name", ""))
         fn = runtime.callable_registry.get(cname)
         if fn is None:
             exit_code, error_message = 1, f"callable {cname!r} not found in registry"
             stderr = error_message
+            product_verdict, outcome_verified = "failed", False
         else:
             try:
                 ret = fn(*resolved_params.get("args", ()), **resolved_params.get("kwargs", {})) if ("args" in resolved_params or "kwargs" in resolved_params) else fn(**{k: v for k, v in resolved_params.items() if k != "callable_name"})
                 if isinstance(ret, dict):
                     outputs = deepcopy(ret)
-                    if "exit_code" in ret:
-                        exit_code = int(ret["exit_code"])
-                        succeeded = exit_code == int(step.expected_exit_code)
-                        if not succeeded:
-                            error_message = f"exit_code {exit_code} != expected {step.expected_exit_code}"
-                    else:
-                        succeeded = True
+                    succeeded, exit_code, operational_ok, product_verdict, outcome_verified, failure_reason = _evaluate_structured_payload_semantics(ret, expected_exit_code=int(step.expected_exit_code))
+                    if not succeeded:
+                        error_message = failure_reason or f"exit_code {exit_code} != expected {step.expected_exit_code}"
+                        if not stderr:
+                            stderr = error_message
                 else:
-                    outputs, succeeded = {"result": deepcopy(ret)}, True
+                    outputs, succeeded, operational_ok, product_verdict = {"result": deepcopy(ret)}, True, True, "unknown"
             except Exception as exc:  # noqa: BLE001
                 exit_code, stderr = 1, f"{type(exc).__name__}: {exc}"
                 error_message = stderr
+                product_verdict, outcome_verified = "failed", False
     elif kind == "gh_action":
         if runtime.gh_adapter is None:
             exit_code, error_message, stderr = 1, "no gh_adapter configured", "no gh_adapter configured"
+            product_verdict, outcome_verified = "failed", False
         else:
             try:
                 ret = runtime.gh_adapter(step, resolved_params)
                 if isinstance(ret, dict):
-                    outputs, exit_code = deepcopy(ret.get("outputs", ret)), int(ret.get("exit_code", 0))
+                    outputs = deepcopy(ret.get("outputs", ret))
                     stdout, stderr, tokens_used = str(ret.get("stdout", "")), str(ret.get("stderr", "")), int(ret.get("tokens_used", 0))
-                    succeeded = bool(ret["succeeded"]) if "succeeded" in ret else (exit_code == int(step.expected_exit_code))
+                    succeeded, exit_code, operational_ok, product_verdict, outcome_verified, failure_reason = _evaluate_structured_payload_semantics(ret, expected_exit_code=int(step.expected_exit_code))
                     if not succeeded:
-                        error_message = str(ret.get("error_message") or f"gh_action failed with exit_code {exit_code}")
+                        error_message = str(ret.get("error_message") or failure_reason or f"gh_action failed with exit_code {exit_code}")
+                        if not stderr:
+                            stderr = error_message
                 else:
-                    outputs, succeeded = {"result": deepcopy(ret)}, True
+                    outputs, succeeded, operational_ok, product_verdict = {"result": deepcopy(ret)}, True, True, "unknown"
             except Exception as exc:  # noqa: BLE001
                 exit_code, stderr = 1, f"{type(exc).__name__}: {exc}"
                 error_message = stderr
+                product_verdict, outcome_verified = "failed", False
     elif kind == "assertion":
+        operational_ok = True
         if (raw_cond := resolved_params.get("condition")) is not None:
             cond = raw_cond if isinstance(raw_cond, SkillCondition) else SkillCondition.from_dict(raw_cond)
             ok_c, cond_reason = _evaluate_skill_condition(cond, context)
             succeeded, exit_code, outputs = ok_c, (0 if ok_c else 1), {"passed": ok_c, "reason": cond_reason}
+            product_verdict, outcome_verified = ("passed" if ok_c else "failed"), ok_c
             if not ok_c:
                 error_message = stderr = cond_reason
         else:
             passed = bool(resolved_params.get("passed", False))
             succeeded, exit_code, outputs = passed, (0 if passed else 1), {"passed": passed}
+            product_verdict, outcome_verified = ("passed" if passed else "failed"), passed
             if not passed:
                 error_message = stderr = str(resolved_params.get("message") or "assertion failed")
     else:
         exit_code, error_message = 1, f"unsupported step_kind {kind!r}"
         stderr = error_message
+        product_verdict, outcome_verified = "failed", False
 
-    return {"step_index": step.step_index, "step_kind": kind, "action": step.action, "exit_code": exit_code, "stdout": stdout, "stderr": stderr, "outputs": outputs, "latency_ms": 0.0, "tokens_used": tokens_used, "succeeded": succeeded, "attempts": 1, "error_message": error_message}
+    return {"step_index": step.step_index, "step_kind": kind, "action": step.action, "exit_code": exit_code, "stdout": stdout, "stderr": stderr, "outputs": outputs, "latency_ms": 0.0, "tokens_used": tokens_used, "succeeded": succeeded, "operational_ok": operational_ok, "product_verdict": product_verdict, "outcome_verified": outcome_verified, "attempts": 1, "error_message": error_message}
 
 
 def validate_inputs(manifest: Any, inputs: dict[str, Any]) -> tuple[bool, dict[str, Any], str]:

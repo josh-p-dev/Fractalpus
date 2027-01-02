@@ -309,6 +309,12 @@ def _record_dag_cerebellum_trajectory(
         pass
 
 
+def resolve_step_succeeded(res: Mapping[str, Any]) -> bool | None:
+    """Return explicit bool ``succeeded`` when present, else ``None`` (never default to ``True``)."""
+    raw = res.get("succeeded")
+    return raw if isinstance(raw, bool) else None
+
+
 def _record_live_cerebellum_trajectory(
     *, runtime: Any, manifest: Any, effective_inputs: Mapping[str, Any],
     step_outputs: list[dict[str, Any]], aggregate_outputs: Mapping[str, Any],
@@ -354,7 +360,7 @@ def _record_live_cerebellum_trajectory(
                 step_index=idx, modality=modality, action=step_act, params=params, cli_anchor=cli_anchor,
                 outputs=dict(res.get("outputs") or {}) if isinstance(res.get("outputs"), Mapping) else {},
                 latency_ms=float(res.get("latency_ms", 0.0) or 0.0), tokens_used=int(res.get("tokens_used", 0) or 0),
-                succeeded=bool(res.get("succeeded", True)), metadata=meta,
+                succeeded=resolve_step_succeeded(res), metadata=meta,
             ))
         _emit_cerebellum_trajectory(
             trajectory_id=f"ss-{receipt.receipt_id[:12]}", workflow_name=str(manifest.skill_id),

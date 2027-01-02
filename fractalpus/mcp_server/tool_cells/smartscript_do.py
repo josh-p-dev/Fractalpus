@@ -51,11 +51,28 @@ def tool_fractalpus_smartscript_run(args: dict[str, Any], repo_root: Path) -> di
             tool_name="fractalpus_smartscript_run",
         )
     receipt = runtime.run(str(skill_id), inputs=params)
-    return {
+    safe_receipt = json_safe(receipt)
+    outcome_verified = (
+        isinstance(safe_receipt, dict) and safe_receipt.get("outcome_verified") is True
+    )
+    operational_ok = (
+        bool(safe_receipt.get("ok", safe_receipt.get("exit_code") == 0))
+        if isinstance(safe_receipt, dict)
+        else bool(receipt)
+    )
+    result: dict[str, Any] = {
         "mode": "execute",
         "skill_id": str(skill_id),
-        "receipt": json_safe(receipt),
+        "operational_ok": operational_ok,
+        "outcome_verified": outcome_verified,
+        "receipt": safe_receipt,
     }
+    if not outcome_verified:
+        result["scope_note"] = (
+            "SmartScript exit code 0 confirms only that its declared steps ran "
+            "(operational_ok), not that the user's end-to-end objective is verified."
+        )
+    return result
 
 
 def tool_fractalpus_do(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:

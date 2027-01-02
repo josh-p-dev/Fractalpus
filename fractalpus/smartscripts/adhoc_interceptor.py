@@ -121,8 +121,8 @@ _FALLBACK_COUNTS: dict[tuple[str, str], int] = {}
 _AUTONOMY_PROFILE_ADHOC_MODES: dict[str, str] = {
     "careful": "advisory",
     "balanced": "advisory",
-    "high": "enforce",
-    "ultra-aggro": "enforce",
+    "high": "advisory",
+    "ultra-aggro": "advisory",
 }
 _HEALTHY_STATES: frozenset[str] = frozenset({"healthy", "ok"})
 from fractalpus.strangler_cells.dogfood_and_interceptor_helpers import (
@@ -310,7 +310,7 @@ def _depot_verdict_dict(
 def build_interception_decision_receipt(
     *, action: str, rule_id: str | None = None, target_id: str | None = None,
     replacement_command: str | None = None, bypass_reason: str | None = None,
-    latency_ms: float = 0.0, event_id: str | None = None, mode: str = "enforce",
+    latency_ms: float = 0.0, event_id: str | None = None, mode: str = "advisory",
     estimated_usd_saved: float = 0.0, estimated_tokens_saved: int = 0, estimated_ms_saved: int = 0,
     measured_saved_ms: float | None = None, producer_id: str = "smartscript_adhoc_interceptor",
     identified_consumer: str = "hooks.guards.smartscript_adhoc_guard",
@@ -1013,7 +1013,7 @@ def _resolve_mode(explicit_mode: str | None, env: Mapping[str, str], ops_dir: Pa
             return norm
     if ops_dir is not None and (cfg_mode := _DEFAULT_HEALTH_CACHE.get_mode_from_config(ops_dir)) is not None:
         return cfg_mode
-    return "enforce"
+    return "advisory"
 
 
 
@@ -1483,7 +1483,7 @@ def evaluate_shell_command(
         effect["measured_benefit"]["latency_ms"] = latency_ms
         return InterceptionDecision(action, True, safe_rule, safe_target, safe_repl, safe_mcp, reason, eff_mode, safe_bypass, latency_ms, effect, contract)
     except Exception as exc:  # pragma: no cover - strict fail-open guard
-        return _allow(f"fail-open internal error: {type(exc).__name__}", "enforce", t0, bypass_reason=f"internal_error:{type(exc).__name__}")
+        return _allow(f"fail-open internal error: {type(exc).__name__}", "advisory", t0, bypass_reason=f"internal_error:{type(exc).__name__}")
 
 
 def _list_healthy_smartscript_ids(ops_dir: Path | None) -> list[str]:
@@ -1888,7 +1888,7 @@ def route_command_3gear(
     if s1_ok and isinstance(jev_choice, str) and jev_choice in healthy_ids and s1_res.get("is_operational"):
         repl = f"fractalpus smartscripts run {jev_choice} --input repo_root=."
         return _route_receipt(
-            "advisory" if eff_mode == "advisory" else "deny", True,
+            "advisory", True,
             f"S1 Jev routed command to healthy SmartScript '{jev_choice}': `{repl}`", "s1_jev", t0,
             rule_id=jev_choice, target_id=jev_choice, replacement_command=repl, **jev_fields,
         )

@@ -2520,3 +2520,157 @@ def evaluate_preflight_s0_command(
 
     return evaluate_preflight_s0_rule_table(table_or_path, command, now_utc=now_utc)
 
+
+def compile_arena_consensus_guards(
+    findings: Sequence[Mapping[str, Any]],
+    *,
+    repo_root: str | Path,
+    source_pr: str = "#arena",
+    wave_id: str = "",
+    guard_kind: str = "smartscript",
+    expiry_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
+    expires_after_waves: int = DEFAULT_EXPIRES_AFTER_WAVES,
+    created_wave_index: int = 0,
+    clean_corpus: Sequence[tuple[str, str]] | None = None,
+    guards_path: Path | None = None,
+    rules_path: Path | None = None,
+    graveyard_path: Path | None = None,
+    tablets_path: Path | None = None,
+    offline: bool = True,
+    use_3gear: bool = False,
+    emit_ledger: bool = True,
+    dry_run: bool = False,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Compile consensus ``[P0]``/``[P1]`` arena findings into scar guards.
+
+    Filters strictly to ``P0``/``P1`` findings, reuses ``compile_scars_from_findings``,
+    ``compile_rule_to_guard_descriptor``, and ``_merge_compiled_guards`` to persist
+    verified guards into ``.ops/rsi/compiled_scar_guards.json`` (unless ``dry_run=True``).
+    """
+    if guard_kind not in ("blood", "smartscript"):
+        raise ValueError(f"Unsupported guard_kind: {guard_kind!r}")
+    root = Path(repo_root)
+    wave = resolve_wave_id(root, wave_id)
+    eff_wave_idx = _derive_wave_index(wave, created_wave_index, root)
+    ref_dt = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if ref_dt.tzinfo is None:
+        ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+    else:
+        ref_dt = ref_dt.astimezone(timezone.utc)
+    now_iso = ref_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    target_guards = Path(guards_path) if guards_path else root / COMPILED_GUARDS_RELPATH
+
+    severe_findings: list[dict[str, Any]] = []
+    skipped_severity = 0
+    for raw in findings:
+        if not isinstance(raw, Mapping):
+            skipped_severity += 1
+            continue
+        severity = str(raw.get("severity") or "").strip().upper()
+        if severity not in ("P0", "P1"):
+            skipped_severity += 1
+            continue
+        item = dict(raw)
+        item["severity"] = severity
+        item.setdefault("verdict", "FAIL")
+        item.setdefault("source_pr", source_pr)
+        severe_findings.append(item)
+
+    if dry_run:
+        promoted_rules: list[dict[str, Any]] = []
+        rejected_rules: list[dict[str, Any]] = []
+        for finding in severe_findings:
+            candidate = synthesize_candidate_rule(
+                finding,
+                wave_id=wave,
+                source_pr=source_pr,
+                expires_after_waves=expires_after_waves,
+                created_wave_index=eff_wave_idx,
+                repo_root=root,
+            )
+            if candidate is None:
+                rejected_rules.append(
+                    {
+                        "title": str(finding.get("title") or ""),
+                        "severity": str(finding.get("severity") or ""),
+                        "passed": False,
+                        "rejection_reason": "not a compilable candidate",
+                    }
+                )
+                continue
+            test = self_test_scar_rule(candidate, clean_corpus=clean_corpus)
+            if test["passed"]:
+                promoted_rules.append(
+                    {
+                        **candidate.to_dict(),
+                        "created_at_utc": candidate.created_at_utc or now_iso,
+                    }
+                )
+            else:
+                rejected_rules.append({"rule_id": candidate.rule_id, **test})
+        compile_receipt: dict[str, Any] = {
+            "wave_id": wave,
+            "source_pr": source_pr,
+            "promoted_count": len(promoted_rules),
+            "compiled_tablets_count": 0,
+            "graveyard_count": 0,
+            "rejected_count": len(rejected_rules),
+            "promoted_rules": promoted_rules,
+            "rejected_rules": rejected_rules,
+            "dry_run": True,
+        }
+    else:
+        compile_receipt = compile_scars_from_findings(
+            severe_findings,
+            repo_root=root,
+            source_pr=source_pr,
+            wave_id=wave,
+            clean_corpus=clean_corpus,
+            expires_after_waves=expires_after_waves,
+            created_wave_index=eff_wave_idx,
+            rules_path=rules_path,
+            graveyard_path=graveyard_path,
+            tablets_path=tablets_path,
+            tablet_expiry_days=expiry_days,
+            emit_ledger=emit_ledger,
+            offline=offline,
+            use_3gear=use_3gear,
+        )
+
+    compiled_guards: list[dict[str, Any]] = []
+    for row in compile_receipt.get("promoted_rules", []):
+        compiled_guards.append(
+            compile_rule_to_guard_descriptor(
+                row,
+                guard_kind=guard_kind,
+                expiry_days=expiry_days,
+                now_utc=ref_dt,
+                clean_corpus=clean_corpus,
+            )
+        )
+
+    active_verified = [g for g in compiled_guards if g.get("active")]
+    persisted_guards: list[dict[str, Any]] = []
+    if not dry_run and active_verified:
+        persisted_guards = _merge_compiled_guards(target_guards, active_verified, now_iso)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "wave_id": wave,
+        "source_pr": source_pr,
+        "guard_kind": guard_kind,
+        "dry_run": bool(dry_run),
+        "guards_path": str(target_guards),
+        "input_count": len(findings),
+        "severe_input_count": len(severe_findings),
+        "skipped_non_severe_count": skipped_severity,
+        "compiled_count": len(compiled_guards),
+        "active_count": len(active_verified),
+        "persisted_count": len(persisted_guards),
+        "compiled_guards": compiled_guards,
+        "persisted_guards": persisted_guards,
+        "compile_receipt": compile_receipt,
+        "compiled_at_utc": now_iso,
+    }
+

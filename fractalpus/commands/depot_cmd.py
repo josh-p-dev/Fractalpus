@@ -22,6 +22,11 @@ from fractalpus.bridges.ssdepot_client import (
     verify_depot_pack,
 )
 from fractalpus.commands import CommandSpec
+from fractalpus.commands.cli_cells.depot_passthrough_cell import (
+    PASSTHROUGH_ACTIONS,
+    dispatch_depot_passthrough,
+    register_passthrough_parsers,
+)
 from fractalpus.depot.contribution_packager import (
     ContributionPackagerError,
     QualityGateError,
@@ -622,6 +627,10 @@ def cmd_depot(args: argparse.Namespace) -> int:
     if action == "package-contribution":
         return _handle_package_contribution(args, as_json=as_json)
 
+    if action in PASSTHROUGH_ACTIONS:
+        raw_passthrough = list(getattr(args, "passthrough_args", None) or ())
+        return dispatch_depot_passthrough(action, raw_passthrough, as_json=as_json)
+
     if action == "doctor":
         result = probe_depot_doctor(cache_dir=getattr(args, "cache_dir", None))
         if as_json:
@@ -806,6 +815,8 @@ def register_parser(
     )
     p_pkg.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
     p_pkg.set_defaults(func=cmd_depot, depot_command="package-contribution")
+
+    register_passthrough_parsers(depot_sub, cmd_depot)
 
     return p_depot
 

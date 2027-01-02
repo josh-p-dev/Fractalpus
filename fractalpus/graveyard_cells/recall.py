@@ -18,7 +18,89 @@ from .file_lock import DEFAULT_MAX_CHARS, DEFAULT_MAX_ITEMS, GRAVEYARD_JSONL_REL
 from .github_search import consult_prior_art, normalize_keywords
 from .index_compiler import format_scars_for_launch, query_active_scars
 from .promotion import compact_graveyard, harden_scar, migrate_graveyard, promote_candidates, quarantine_graveyard_scar, supersede_graveyard_scar
-from .scar_store import _is_active_verified_scar, _materialize_graveyard_scars, record_graveyard_scar, resolve_graveyard_path
+from .scar_store import (
+    _is_active_verified_scar, _materialize_graveyard_scars, _normalize_symptom_for_fp,
+    classify_scar_category, normalize_scar_text, record_graveyard_scar, resolve_graveyard_path,
+)
+
+_SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+_TIMESTAMP_KEYS = ("last_seen_utc", "timestamp_utc", "updated_utc", "recorded_at", "created_utc", "valid_from")
+
+
+def _entry_primary_text(entry: dict[str, Any]) -> str:
+    for key in ("symptom_pattern", "summary", "title", "claim", "failure_mode", "reason", "hypothesis"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _entry_latest_timestamp(entry: dict[str, Any]) -> tuple[datetime | None, str]:
+    best_dt, best_raw = None, ""
+    for key in _TIMESTAMP_KEYS:
+        raw = entry.get(key)
+        if _non_empty(raw) and (dt := _parse_iso_utc(raw)) is not None and (best_dt is None or dt > best_dt):
+            best_dt, best_raw = dt, str(raw).strip()
+    return best_dt, best_raw
+
+
+def scar_normalized_signature(entry: dict[str, Any]) -> str:
+    """Compute a normalized deduplication signature for a scar record (including legacy raw records)."""
+    raw = _entry_primary_text(entry)
+    return _normalize_symptom_for_fp(raw) if raw else ""
+
+
+def deduplicate_scars(entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse scars sharing an identical normalized signature while preserving count, severity, and newest timestamp."""
+    groups: list[list[dict[str, Any]]] = []
+    sig_to_idx: dict[str, int] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        sig = scar_normalized_signature(entry)
+        if not sig or sig not in sig_to_idx:
+            if sig:
+                sig_to_idx[sig] = len(groups)
+            groups.append([entry])
+        else:
+            groups[sig_to_idx[sig]].append(entry)
+
+    deduped: list[dict[str, Any]] = []
+    for group in groups:
+        best_base = group[0]
+        best_dt, best_raw_ts = _entry_latest_timestamp(best_base)
+        best_sev_rank = _SEVERITY_RANK.get(str(best_base.get("severity") or "").strip().upper(), 99)
+        best_sev = str(best_base.get("severity") or "").strip().upper() or "P1"
+        best_cat = classify_scar_category(_entry_primary_text(best_base), existing_category=str(best_base.get("category") or ""))
+        total_occ, all_ids = 0, []
+        for item in group:
+            total_occ += max(1, int(item.get("occurrence_count") or item.get("hit_count") or 1))
+            if (item_id := _entry_id(item)) != "unknown" and item_id not in all_ids:
+                all_ids.append(item_id)
+            item_dt, item_raw_ts = _entry_latest_timestamp(item)
+            if item_dt is not None and (best_dt is None or item_dt > best_dt):
+                best_dt, best_raw_ts, best_base = item_dt, item_raw_ts, item
+            item_sev = str(item.get("severity") or "").strip().upper()
+            if (item_rank := _SEVERITY_RANK.get(item_sev, 99)) < best_sev_rank:
+                best_sev_rank, best_sev = item_rank, item_sev
+            if best_cat == "unknown":
+                best_cat = classify_scar_category(_entry_primary_text(item), existing_category=str(item.get("category") or ""))
+        merged = dict(best_base)
+        if raw_text := _entry_primary_text(merged):
+            norm_text = normalize_scar_text(raw_text)
+            if len(group) > 1 or "summary" in merged or "symptom_pattern" in merged:
+                merged["summary"], merged["symptom_pattern"] = norm_text, norm_text
+        merged["category"] = best_cat
+        merged["occurrence_count"] = total_occ
+        if len(group) > 1:
+            merged["severity"] = best_sev
+            merged["hit_count"] = max(int(merged.get("hit_count") or 0), total_occ)
+            if best_raw_ts:
+                merged["last_seen_utc"] = best_raw_ts
+            if dup_ids := sorted(i for i in all_ids if i != _entry_id(merged)):
+                merged["duplicate_ids"] = dup_ids
+        deduped.append(merged)
+    return deduped
 
 
 # ---------------------------------------------------------------------------
@@ -155,64 +237,39 @@ def load_graveyard_entries(
 
                 event_type = str(obj.get("event") or obj.get("type") or "").strip().lower()
                 if event_type in ("supersede", "superseded"):
-                    target_id = str(obj.get("target_id") or "").strip()
-                    if target_id and target_id in by_id:
-                        target = by_id[target_id]
-                        target["status"] = "superseded"
-                        target["antibody_state"] = "superseded"
-                        if _non_empty(obj.get("superseded_by")):
-                            target["superseded_by"] = obj.get("superseded_by")
-                        elif _non_empty(obj.get("by")):
-                            target["superseded_by"] = obj.get("by")
-                        else:
-                            target["superseded_by"] = f"event@{line_no}"
+                    target = by_id.get(str(obj.get("target_id") or "").strip())
+                    if target is not None:
+                        target["status"] = target["antibody_state"] = "superseded"
+                        target["superseded_by"] = obj.get("superseded_by") if _non_empty(obj.get("superseded_by")) else (obj.get("by") if _non_empty(obj.get("by")) else f"event@{line_no}")
                     continue
-
                 if event_type in ("quarantine", "quarantined"):
-                    target_id = str(obj.get("target_id") or "").strip()
-                    if target_id and target_id in by_id:
-                        target = by_id[target_id]
-                        target["quarantined"] = True
-                        target["status"] = "quarantined"
-                        target["antibody_state"] = "expired"
+                    target = by_id.get(str(obj.get("target_id") or "").strip())
+                    if target is not None:
+                        target["quarantined"], target["status"], target["antibody_state"] = True, "quarantined", "expired"
                         if _non_empty(obj.get("reason")):
                             target["quarantine_reason"] = obj.get("reason")
                     continue
-
                 if event_type == "harden":
-                    target_id = str(obj.get("target_id") or "").strip()
-                    if target_id and target_id in by_id:
-                        target = by_id[target_id]
-                        target["status"] = "hardened_by_test"
-                        target["antibody_state"] = "hardened_by_test"
+                    target = by_id.get(str(obj.get("target_id") or "").strip())
+                    if target is not None:
+                        target["status"] = target["antibody_state"] = "hardened_by_test"
                         if _non_empty(obj.get("repro_test_path")):
                             target["repro_test_path"] = obj.get("repro_test_path")
                     continue
-
                 if event_type == "expire":
-                    target_id = str(obj.get("target_id") or "").strip()
-                    if target_id and target_id in by_id:
-                        target = by_id[target_id]
-                        target["status"] = "expired"
-                        target["antibody_state"] = "expired"
+                    target = by_id.get(str(obj.get("target_id") or "").strip())
+                    if target is not None:
+                        target["status"] = target["antibody_state"] = "expired"
                         if _non_empty(obj.get("expiry_condition")):
                             target["expiry_condition"] = obj.get("expiry_condition")
                         if _non_empty(obj.get("valid_to")):
                             target["valid_to"] = obj.get("valid_to")
                     continue
-
-                if event_type == "hit":
-                    target_id = str(obj.get("target_id") or "").strip()
-                    if target_id and target_id in by_id:
-                        target = by_id[target_id]
-                        target["hit_count"] = int(target.get("hit_count") or 0) + 1
-                    continue
-
-                if event_type == "prevented":
-                    target_id = str(obj.get("target_id") or "").strip()
-                    if target_id and target_id in by_id:
-                        target = by_id[target_id]
-                        target["prevented_count"] = int(target.get("prevented_count") or 0) + 1
+                if event_type in ("hit", "prevented"):
+                    target = by_id.get(str(obj.get("target_id") or "").strip())
+                    if target is not None:
+                        cnt_key = "hit_count" if event_type == "hit" else "prevented_count"
+                        target[cnt_key] = int(target.get(cnt_key) or 0) + 1
                     continue
 
                 entry = dict(obj)
@@ -370,57 +427,41 @@ def classify_graveyard_entry(
     return ("verified", "active")
 
 
-def _resolve_ops_runtime_dir(
-    repo_root: pathlib.Path,
-    ops_runtime_dir: pathlib.Path | str | None,
-) -> pathlib.Path | None:
+def _resolve_ops_runtime_dir(repo_root: pathlib.Path, ops_runtime_dir: pathlib.Path | str | None) -> pathlib.Path | None:
     if ops_runtime_dir is not None:
         raw = str(ops_runtime_dir).strip()
         return pathlib.Path(raw) if raw else None
-
     env_val = os.environ.get("FRACTALPUS_OPS_RUNTIME_DIR", "").strip()
     if env_val:
         return pathlib.Path(env_val)
-
     try:
         cfg = config_loader.resolve_paths(repo_root)
-        if isinstance(cfg, dict):
-            raw_dir = cfg.get("ops_runtime_dir")
-            if isinstance(raw_dir, str) and raw_dir.strip():
-                return pathlib.Path(raw_dir.strip())
+        raw_dir = cfg.get("ops_runtime_dir") if isinstance(cfg, dict) else None
+        if isinstance(raw_dir, str) and raw_dir.strip():
+            return pathlib.Path(raw_dir.strip())
     except Exception:
         return None
     return None
 
 
 def discover_graveyard_paths(
-    repo_root: pathlib.Path | str,
-    *,
-    ops_runtime_dir: pathlib.Path | str | None = None,
+    repo_root: pathlib.Path | str, *, ops_runtime_dir: pathlib.Path | str | None = None,
     home_dir: pathlib.Path | str | None = None,
 ) -> list[pathlib.Path]:
     """Return canonical ordered, deduplicated candidate graveyard JSONL paths."""
     root = pathlib.Path(repo_root)
     runtime_dir = _resolve_ops_runtime_dir(root, ops_runtime_dir)
     home = pathlib.Path(home_dir) if home_dir is not None else pathlib.Path.home()
-
-    raw_candidates: list[pathlib.Path] = [
-        config_loader.resolve_ops_root(root) / "graveyard.jsonl",
-        root / GRAVEYARD_JSONL_RELPATH,
-    ]
+    raw_candidates = [config_loader.resolve_ops_root(root) / "graveyard.jsonl", root / GRAVEYARD_JSONL_RELPATH]
     if runtime_dir is not None and str(runtime_dir).strip():
-        raw_candidates.append(runtime_dir / GRAVEYARD_JSONL_RELPATH)
-        raw_candidates.append(runtime_dir / "graveyard.jsonl")
+        raw_candidates.extend((runtime_dir / GRAVEYARD_JSONL_RELPATH, runtime_dir / "graveyard.jsonl"))
     raw_candidates.append(home / ".config" / "fractalpus" / "graveyard.jsonl")
-
     seen: set[str] = set()
     ordered: list[pathlib.Path] = []
     for candidate in raw_candidates:
-        key = str(candidate.resolve())
-        if key in seen:
-            continue
-        seen.add(key)
-        ordered.append(candidate)
+        if (key := str(candidate.resolve())) not in seen:
+            seen.add(key)
+            ordered.append(candidate)
     return ordered
 
 
@@ -518,6 +559,9 @@ def query_graveyard_recall(
 
     astra_scars = [s for s in raw_scars if _matches_filters(s, paths, keywords)]
 
+    verified_dead_ends = deduplicate_scars(verified_dead_ends)
+    stale_entries = deduplicate_scars(stale_entries)
+
     return {
         "verified_dead_ends": verified_dead_ends,
         "stale_entries": stale_entries,
@@ -580,17 +624,19 @@ def bi_temporal_scar_recall(
             stale_copy = dict(entry)
             stale_copy["_stale_reason"] = reason
             stale_entries.append(stale_copy)
+    verified_dead_ends = deduplicate_scars(verified_dead_ends)
+    stale_entries = deduplicate_scars(stale_entries)
     if limit >= 0:
         verified_dead_ends = verified_dead_ends[:eff_limit]
 
     active_index_scars: list[dict[str, Any]] = []
     if gy_path.is_file() and eff_limit > 0:
         if recorded_before_dt is not None:
-            active_index_scars = [
+            active_index_scars = deduplicate_scars([
                 dict(e)
                 for e in verified_dead_ends
                 if _is_active_verified_scar(e, now_dt=as_of_dt)
-            ][:eff_limit]
+            ])[:eff_limit]
         else:
             mat_scars = _materialize_graveyard_scars(gy_path, now_dt=as_of_dt)
             fetch_limit = max(eff_limit, len(mat_scars)) if mat_scars else eff_limit
@@ -599,10 +645,10 @@ def bi_temporal_scar_recall(
                     root, owned_globs=paths or None, tags=norm_keywords or None,
                     limit=fetch_limit, now_utc=as_of_iso, graveyard_path=gy_path,
                 )
-                active_index_scars = [
+                active_index_scars = deduplicate_scars([
                     s for s in raw_active
                     if _valid_from_ok(s, as_of_dt) and _is_active_verified_scar(s, now_dt=as_of_dt)
-                ][:eff_limit]
+                ])[:eff_limit]
             except ValueError as exc:
                 warnings.append(f"active index query skipped: {exc}")
 
@@ -755,22 +801,10 @@ def _format_citation(entry: dict[str, Any]) -> str:
 
 
 def _format_item_text(entry: dict[str, Any], *, stale_reason: str | None = None) -> str:
-    summary = (
-        entry.get("summary")
-        or entry.get("symptom_pattern")
-        or entry.get("title")
-        or entry.get("claim")
-        or entry.get("failure_mode")
-        or entry.get("reason")
-        or entry.get("hypothesis")
-        or ""
-    )
-    summary_text = " ".join(str(summary).split())
+    summary_text = " ".join(_entry_primary_text(entry).split())
     prefix = f"[{stale_reason}] " if stale_reason else ""
     cite = _format_citation(entry)
-    if summary_text:
-        return f"- {prefix}{summary_text} {cite}"
-    return f"- {prefix}{cite}"
+    return f"- {prefix}{summary_text} {cite}" if summary_text else f"- {prefix}{cite}"
 
 
 def render_graveyard_recall(
@@ -798,59 +832,37 @@ def render_graveyard_recall(
     for entry in scars:
         ordered_items.append(("astra_scars", _format_item_text(entry)))
 
-    def _assemble(
-        grouped: dict[str, list[str]],
-        omitted_count: int,
-        is_truncated: bool,
-    ) -> str:
-        trunc_str = "true" if is_truncated else "false"
-        lines: list[str] = [
-            f'<graveyard_recall total_matched="{total_matched}" omitted="{omitted_count}" truncated="{trunc_str}">'
-        ]
+    def _assemble(grouped: dict[str, list[str]], omitted_count: int, is_truncated: bool) -> str:
+        lines = [f'<graveyard_recall total_matched="{total_matched}" omitted="{omitted_count}" truncated="{"true" if is_truncated else "false"}">']
         for section in ("verified_dead_ends", "stale_entries", "astra_scars"):
-            items = grouped[section]
             lines.append(f"  <{section}>")
-            for item in items:
-                lines.append(f"    {xml_escape(item)}")
+            lines.extend(f"    {xml_escape(item)}" for item in grouped[section])
             lines.append(f"  </{section}>")
         if warnings:
             lines.append("  <warnings>")
-            for w in warnings:
-                lines.append(f"    - {xml_escape(str(w))}")
+            lines.extend(f"    - {xml_escape(str(w))}" for w in warnings)
             lines.append("  </warnings>")
         lines.append("</graveyard_recall>")
         return "\n".join(lines)
 
-    grouped: dict[str, list[str]] = {
-        "verified_dead_ends": [],
-        "stale_entries": [],
-        "astra_scars": [],
-    }
+    grouped: dict[str, list[str]] = {"verified_dead_ends": [], "stale_entries": [], "astra_scars": []}
     included = 0
     for section, line_text in ordered_items:
         if included >= limit_items:
             break
         grouped[section].append(line_text)
         included += 1
-        candidate = _assemble(grouped, total_matched - included, (total_matched - included) > 0)
-        if limit_chars and len(candidate) > limit_chars:
+        if limit_chars and len(_assemble(grouped, total_matched - included, (total_matched - included) > 0)) > limit_chars:
             grouped[section].pop()
             included -= 1
             break
-
     omitted = max(0, total_matched - included)
-    truncated = omitted > 0
-    rendered = _assemble(grouped, omitted, truncated)
-    if limit_chars and len(rendered) > limit_chars:
-        rendered = _assemble(grouped, omitted, True)
-    return rendered
+    rendered = _assemble(grouped, omitted, omitted > 0)
+    return _assemble(grouped, omitted, True) if (limit_chars and len(rendered) > limit_chars) else rendered
 
 
 def build_recall_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="graveyard_recall",
-        description="Read-only graveyard and Astra scar recall helper.",
-    )
+    parser = argparse.ArgumentParser(prog="graveyard_recall", description="Read-only graveyard and Astra scar recall helper.")
     parser.add_argument("--repo-root", default=".", help="Repository root directory (default: .)")
     parser.add_argument("--graveyard-path", default=None, help="Explicit path to graveyard.jsonl.")
     parser.add_argument("--ops-runtime-dir", default=None, help="Optional runtime directory.")
@@ -865,29 +877,14 @@ def build_recall_parser() -> argparse.ArgumentParser:
 
 
 def recall_main(argv: list[str] | None = None) -> int:
-    parser = build_recall_parser()
-    args = parser.parse_args(argv)
-
+    args = build_recall_parser().parse_args(argv)
     result = query_graveyard_recall(
-        args.repo_root,
-        paths=args.path,
-        keywords=args.keyword,
-        graveyard_path=args.graveyard_path,
-        ops_runtime_dir=args.ops_runtime_dir,
-        scar_paths=args.scar_pack,
-        now_utc=args.now_utc,
+        args.repo_root, paths=args.path, keywords=args.keyword, graveyard_path=args.graveyard_path,
+        ops_runtime_dir=args.ops_runtime_dir, scar_paths=args.scar_pack, now_utc=args.now_utc,
     )
-
     if args.json:
         json.dump(result, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
     else:
-        sys.stdout.write(
-            render_graveyard_recall(
-                result,
-                max_items=args.max_items,
-                max_chars=args.max_chars,
-            )
-            + "\n"
-        )
+        sys.stdout.write(render_graveyard_recall(result, max_items=args.max_items, max_chars=args.max_chars) + "\n")
     return 0

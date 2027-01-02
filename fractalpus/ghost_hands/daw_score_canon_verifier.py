@@ -7,9 +7,9 @@ Fail-closed verifier over DAW orchestral score action traces:
 2. Rejects hard-banned DAW/DCC CLI & protocol bypasses with exact action index and
    explicit violation codes:
    - ``FLUIDSYNTH_CLI_BYPASS`` (``fluidsynth`` CLI / soundfont CLI synthesis)
-   - ``REAPER_RENDERPROJECT_BYPASS`` (``reaper -renderproject``, ``-renderproject``)
-   - ``HEADLESS_BLENDER_BYPASS`` (``blender --background``, ``--background``,
-     ``--python`` with blender/bpy, ``bpy`` headless bypass)
+   - ``DAW_RENDERPROJECT_BYPASS`` (headless ``-renderproject`` CLI export)
+   - ``HEADLESS_DCC_BYPASS`` (``--background``, ``--python`` headless scripting,
+     ``bpy`` headless bypass)
    - ``PRIVATE_OSC_RPC_BYPASS`` (``osc_bypass``, ``rpc_bypass``, private OSC/RPC
      bypasses replacing real DAW UI interaction, headless ``reascript``,
      ``headless_render``)
@@ -40,10 +40,11 @@ __all__ = [
     "ALLOWED_READ_ONLY_TRANSPORTS",
     "SCHEMA_VERSION",
     "SHA384_HEX_LEN",
+    "VIOLATION_DAW_RENDERPROJECT_BYPASS",
     "VIOLATION_DIGEST_MISMATCH",
     "VIOLATION_EMPTY_TRACE",
     "VIOLATION_FLUIDSYNTH_CLI_BYPASS",
-    "VIOLATION_HEADLESS_BLENDER_BYPASS",
+    "VIOLATION_HEADLESS_DCC_BYPASS",
     "VIOLATION_INVALID_ACTION_INDEX",
     "VIOLATION_INVALID_ACTION_KIND",
     "VIOLATION_INVALID_ACTION_TYPE",
@@ -51,7 +52,6 @@ __all__ = [
     "VIOLATION_INVALID_TRANSPORT",
     "VIOLATION_PRIVATE_OSC_RPC_BYPASS",
     "VIOLATION_READ_ONLY_MUTATION_MISMATCH",
-    "VIOLATION_REAPER_RENDERPROJECT_BYPASS",
     "DawScoreAction",
     "DawScoreCanonReceipt",
     "DawScoreCanonViolation",
@@ -64,8 +64,8 @@ SHA384_HEX_LEN = 96
 _HEX_CHARS: frozenset[str] = frozenset(string.hexdigits)
 
 VIOLATION_FLUIDSYNTH_CLI_BYPASS = "FLUIDSYNTH_CLI_BYPASS"
-VIOLATION_REAPER_RENDERPROJECT_BYPASS = "REAPER_RENDERPROJECT_BYPASS"
-VIOLATION_HEADLESS_BLENDER_BYPASS = "HEADLESS_BLENDER_BYPASS"
+VIOLATION_DAW_RENDERPROJECT_BYPASS = "DAW_RENDERPROJECT_BYPASS"
+VIOLATION_HEADLESS_DCC_BYPASS = "HEADLESS_DCC_BYPASS"
 VIOLATION_PRIVATE_OSC_RPC_BYPASS = "PRIVATE_OSC_RPC_BYPASS"
 VIOLATION_INVALID_ACTION_INDEX = "INVALID_ACTION_INDEX"
 VIOLATION_INVALID_ACTION_KIND = "INVALID_ACTION_KIND"
@@ -142,20 +142,16 @@ _FLUIDSYNTH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsoundfont_cli\b", re.IGNORECASE), "soundfont_cli_synthesis"),
 )
 
-_REAPER_RENDERPROJECT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"reaper\s+-renderproject\b", re.IGNORECASE), "reaper_renderproject"),
+_DAW_RENDERPROJECT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\S+\s+-renderproject\b", re.IGNORECASE), "daw_renderproject"),
     (re.compile(r"(?:^|[\s\"'=/\\])-renderproject\b", re.IGNORECASE), "renderproject_flag"),
 )
 
-_HEADLESS_BLENDER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"blender\s+(?:--background|-b)\b", re.IGNORECASE),
-        "blender_background_flag",
-    ),
+_HEADLESS_DCC_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|[\s\"'=/\\])--background\b", re.IGNORECASE), "headless_background_flag"),
     (
-        re.compile(r"blender\b.*--python\b|--python\b.*\b(?:blender|bpy)\b", re.IGNORECASE),
-        "blender_python_bypass",
+        re.compile(r"(?:^|[\s\"'=/\\])--python\b", re.IGNORECASE),
+        "headless_python_bypass",
     ),
     (re.compile(r"\bbpy(?:\.ops|\.context|\.data|_exec)?\b", re.IGNORECASE), "bpy_headless_bypass"),
 )
@@ -170,8 +166,8 @@ _PRIVATE_OSC_RPC_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _BYPASS_RULE_GROUPS: tuple[tuple[str, tuple[tuple[re.Pattern[str], str], ...]], ...] = (
     (VIOLATION_FLUIDSYNTH_CLI_BYPASS, _FLUIDSYNTH_PATTERNS),
-    (VIOLATION_REAPER_RENDERPROJECT_BYPASS, _REAPER_RENDERPROJECT_PATTERNS),
-    (VIOLATION_HEADLESS_BLENDER_BYPASS, _HEADLESS_BLENDER_PATTERNS),
+    (VIOLATION_DAW_RENDERPROJECT_BYPASS, _DAW_RENDERPROJECT_PATTERNS),
+    (VIOLATION_HEADLESS_DCC_BYPASS, _HEADLESS_DCC_PATTERNS),
     (VIOLATION_PRIVATE_OSC_RPC_BYPASS, _PRIVATE_OSC_RPC_PATTERNS),
 )
 

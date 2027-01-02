@@ -13,10 +13,11 @@ from fractalpus.ghost_hands.daw_orchestral_score_workflow import (
 )
 from fractalpus.ghost_hands.daw_score_canon_verifier import (
     SHA384_HEX_LEN,
+    VIOLATION_DAW_RENDERPROJECT_BYPASS,
     VIOLATION_DIGEST_MISMATCH,
     VIOLATION_EMPTY_TRACE,
     VIOLATION_FLUIDSYNTH_CLI_BYPASS,
-    VIOLATION_HEADLESS_BLENDER_BYPASS,
+    VIOLATION_HEADLESS_DCC_BYPASS,
     VIOLATION_INVALID_ACTION_INDEX,
     VIOLATION_INVALID_ACTION_KIND,
     VIOLATION_INVALID_ACTION_TYPE,
@@ -24,7 +25,6 @@ from fractalpus.ghost_hands.daw_score_canon_verifier import (
     VIOLATION_INVALID_TRANSPORT,
     VIOLATION_PRIVATE_OSC_RPC_BYPASS,
     VIOLATION_READ_ONLY_MUTATION_MISMATCH,
-    VIOLATION_REAPER_RENDERPROJECT_BYPASS,
     DawScoreAction,
     compute_daw_score_trace_sha384,
     verify_daw_score_canon_compliance,
@@ -127,7 +127,7 @@ def test_reaper_renderproject_bypass_rejected_with_exact_index() -> None:
     )
     receipt = verify_daw_score_canon_compliance(trace)
     assert receipt.compliant is False
-    hits = [v for v in receipt.violations if v.code == VIOLATION_REAPER_RENDERPROJECT_BYPASS]
+    hits = [v for v in receipt.violations if v.code == VIOLATION_DAW_RENDERPROJECT_BYPASS]
     assert hits
     assert all(v.action_index == 5 for v in hits)
 
@@ -155,7 +155,7 @@ def test_headless_blender_bypass_rejected_with_exact_index(payload: dict[str, st
     )
     receipt = verify_daw_score_canon_compliance(trace)
     assert receipt.compliant is False
-    hits = [v for v in receipt.violations if v.code == VIOLATION_HEADLESS_BLENDER_BYPASS]
+    hits = [v for v in receipt.violations if v.code == VIOLATION_HEADLESS_DCC_BYPASS]
     assert hits
     assert all(v.action_index == 5 for v in hits)
 
@@ -305,7 +305,7 @@ def test_workflow_integration_plan_and_receipt() -> None:
     )
     unsafe_receipt = verify_orchestral_score_plan_canon([unsafe_step])
     assert unsafe_receipt.compliant is False
-    assert any(v.code == VIOLATION_REAPER_RENDERPROJECT_BYPASS for v in unsafe_receipt.violations)
+    assert any(v.code == VIOLATION_DAW_RENDERPROJECT_BYPASS for v in unsafe_receipt.violations)
 
     # Banned overrides in build_orchestral_score_plan still fail closed
     with pytest.raises(BypassViolationError):

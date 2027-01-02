@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,12 +80,177 @@ _FAILING_STATUSES: frozenset[str] = frozenset(
 
 _MIN_CLAIM_SUBSTR_LEN = 8
 
+_PS_ENV_ASSIGN_RE = re.compile(
+    r"^(?:\$env:[A-Za-z_][A-Za-z0-9_]*|env_[A-Za-z_][A-Za-z0-9_]*)\s*=",
+    re.IGNORECASE,
+)
+_PS_SET_LOC_HEAD_RE = re.compile(r"^(?:set-location|cd)\b", re.IGNORECASE)
+_PS_WRITE_HOST_RE = re.compile(r"^write-host\b", re.IGNORECASE)
+_PS_INLINE_SET_LOC_RE = re.compile(
+    r"^(?:set-location|cd)"
+    r"(?:\s+-(?:literalpath|path)\s+(?:'[^']*'|\"[^\"]*\"|\S+)|\s+(?:'[^']*'|\"[^\"]*\"|\S+))?"
+    r"(?:\s+-erroraction\s+\S+)*"
+    r"(?:\s+-passthru)?",
+    re.IGNORECASE,
+)
+_PS_INLINE_ENV_ASSIGN_RE = re.compile(
+    r"^(?:\$env:[A-Za-z_][A-Za-z0-9_]*|env_[A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+    r"(?:\([^)]*\)(?:\.[A-Za-z_][A-Za-z0-9_]*)?|'[^']*'|\"[^\"]*\"|\S+)",
+    re.IGNORECASE,
+)
+_PS_INLINE_WRITE_HOST_RE = re.compile(
+    r"^write-host"
+    r"(?:\s+(?:-(?:nonewline|foregroundcolor|backgroundcolor|separator)\s+\S+|'[^']*'|\"[^\"]*\"|\S+))?",
+    re.IGNORECASE,
+)
+_PS_BOILERPLATE_SIG_SUFFIXES: frozenset[str] = frozenset(
+    {"set-location", "cd", "write-host"}
+)
+
+
+def _split_ps_segments(command: str) -> list[str]:
+    """Split a PowerShell command string on unquoted newlines and semicolons."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("\n", "\r", ";"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def strip_powershell_boilerplate(command: str) -> str:
+    """Strip leading PowerShell setup boilerplate (Set-Location, cd, $env:, Write-Host).
+
+    Handles both multi-line / semicolon-separated commands and flattened single-line
+    ``Set-Location -LiteralPath ... -ErrorAction Stop <next_cmd>`` strings.
+    Returns an empty string when only boilerplate is present.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return ""
+    segments = _split_ps_segments(command)
+    idx = 0
+    while idx < len(segments):
+        seg = segments[idx].strip()
+        if not seg:
+            idx += 1
+            continue
+        if _PS_ENV_ASSIGN_RE.match(seg):
+            m = _PS_INLINE_ENV_ASSIGN_RE.match(seg)
+            remainder = seg[m.end():].strip() if m else ""
+            if remainder:
+                segments[idx] = remainder
+                continue
+            idx += 1
+            continue
+        if _PS_WRITE_HOST_RE.match(seg):
+            m = _PS_INLINE_WRITE_HOST_RE.match(seg)
+            remainder = seg[m.end():].strip() if m else ""
+            if remainder and (
+                _PS_ENV_ASSIGN_RE.match(remainder)
+                or _PS_WRITE_HOST_RE.match(remainder)
+                or _PS_SET_LOC_HEAD_RE.match(remainder)
+                or re.match(
+                    r"^(?:pytest|ruff|python3?|gh|git|fractalpus|node|npm|cargo|pwsh|powershell)\b",
+                    remainder,
+                    re.IGNORECASE,
+                )
+            ):
+                segments[idx] = remainder
+                continue
+            idx += 1
+            continue
+        if _PS_SET_LOC_HEAD_RE.match(seg):
+            m = _PS_INLINE_SET_LOC_RE.match(seg)
+            remainder = seg[m.end():].strip() if m else ""
+            if remainder:
+                segments[idx] = remainder
+                continue
+            idx += 1
+            continue
+        break
+    return "; ".join(segments[idx:]).strip()
+
+
+def extract_command_signature(
+    raw_command: str,
+    *,
+    tool_name: str = "run_command",
+    fallback_signature: str = "",
+) -> str:
+    """Extract a normalized ``<tool>:<cmd>`` signature after stripping PS boilerplate."""
+    tool_norm = str(tool_name or "run_command").strip().lower() or "run_command"
+    cleaned = strip_powershell_boilerplate(raw_command)
+    if not cleaned:
+        fb = str(fallback_signature or "").strip().lower()
+        if fb:
+            return fb
+        if _PS_SET_LOC_HEAD_RE.match(str(raw_command or "").strip()):
+            return f"{tool_norm}:set-location"
+        return f"{tool_norm}:unknown"
+    first_seg = _split_ps_segments(cleaned)[0] if cleaned else ""
+    tokens = first_seg.split()
+    if not tokens:
+        return str(fallback_signature or "").strip().lower() or f"{tool_norm}:unknown"
+    tok = tokens[0].strip("'\"`").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    tok = tok.removesuffix(".exe")
+    tok = re.sub(r"[^a-z0-9_.-]+", "-", tok).strip("-")
+    if not tok:
+        return str(fallback_signature or "").strip().lower() or f"{tool_norm}:unknown"
+    return f"{tool_norm}:{tok}"
+
+
+def _is_boilerplate_signature(signature: str) -> bool:
+    raw = str(signature or "").strip().lower()
+    if not raw:
+        return True
+    suffix = raw.rsplit(":", 1)[-1]
+    return suffix in _PS_BOILERPLATE_SIG_SUFFIXES or suffix.startswith("env_")
+
+
+def normalize_friction_candidate_signature(rec: Mapping[str, Any]) -> str:
+    """Normalize a ``friction_candidates.jsonl`` record's command signature."""
+    raw_sig = str(rec.get("signature") or "").strip()
+    tool_name = str(rec.get("tool_name") or rec.get("tool") or "run_command").strip() or "run_command"
+    raw_cmd = str(rec.get("command_skeleton") or rec.get("command") or rec.get("cmd") or "").strip()
+    if raw_cmd and _is_boilerplate_signature(raw_sig):
+        return extract_command_signature(raw_cmd, tool_name=tool_name, fallback_signature=raw_sig)
+    return raw_sig or extract_command_signature(raw_cmd, tool_name=tool_name)
+
+
 __all__ = [
     "HarvestResult",
     "VerifiedFriction",
+    "extract_command_signature",
     "harvest_verified_friction",
+    "normalize_friction_candidate_signature",
     "normalize_root_cause_fingerprint",
     "normalize_root_cause_text",
+    "strip_powershell_boilerplate",
 ]
 
 
@@ -765,12 +931,14 @@ def harvest_verified_friction(
             if _is_synthetic_or_unverified(rec, tags=tags, require_receipt_hash=False):
                 _append_unique(skipped_unverified, skipped_unverified_seen, fid)
                 continue
+            raw_sig = str(rec.get("signature") or "").strip()
+            effective_sig = normalize_friction_candidate_signature(rec)
             title = str(
                 rec.get("title")
                 or rec.get("summary")
                 or rec.get("symptom")
                 or rec.get("message")
-                or rec.get("signature")
+                or effective_sig
                 or rec.get("command_skeleton")
                 or rec.get("tool_name")
                 or fid
@@ -779,7 +947,7 @@ def harvest_verified_friction(
                 rec.get("symptom")
                 or rec.get("observed_evidence")
                 or rec.get("error")
-                or rec.get("signature")
+                or effective_sig
                 or rec.get("command_skeleton")
                 or rec.get("tool_name")
                 or title
@@ -798,6 +966,10 @@ def harvest_verified_friction(
             normalized_category = classify_friction_category(rec)
             raw_ctx = dict(rec)
             raw_ctx["category"] = normalized_category
+            if effective_sig:
+                raw_ctx["signature"] = effective_sig
+                if raw_sig and raw_sig != effective_sig:
+                    raw_ctx["raw_signature"] = raw_sig
             merged_tags = tuple(dict.fromkeys((*(tags or ("friction_candidate",)), normalized_category)))
             candidate = VerifiedFriction(
                 friction_id=fid,

@@ -853,7 +853,7 @@ Auto-discovered **48** bundled skills from `skills/*/SKILL.md`:
 | `ghost-hands` | [`skills/ghost-hands/SKILL.md`](../skills/ghost-hands/SKILL.md) | Automate desktop apps and private browsers with safety pauses. (Fractalpus) |
 | `guide` | [`skills/guide/SKILL.md`](../skills/guide/SKILL.md) | Inspect your repo and recommend the best next workflow. (Fractalpus) |
 | `humanizer` | [`skills/humanizer/SKILL.md`](../skills/humanizer/SKILL.md) | Translate dense engineering jargon into plain human language. Extensible metaphors (kitchen, pit_crew, organism), and two-host dialogue via… |
-| `init-org` | [`skills/init-org/SKILL.md`](../skills/init-org/SKILL.md) | Set up Fractalpus in any repository with a quick repo-grounded 3-question. Interview and non-interactive initialization for autonomy profil… |
+| `init-org` | [`skills/init-org/SKILL.md`](../skills/init-org/SKILL.md) | Initialize Fractalpus in any repository using read-only discovery, emergent intent grounding, and non-interactive autonomy and feature-togg… |
 | `jev` | [`skills/jev/SKILL.md`](../skills/jev/SKILL.md) | Build, lint, and optimize Jev 1.16.0 LTSafe System-One packs (noul, choice. Score, box) with calibrated probabilities, multimodal images, a… |
 | `l0` | [`skills/l0/SKILL.md`](../skills/l0/SKILL.md) | Executive Orchestrator (L0) for the strict 4-tier L0 -> L1 -> L2 -> Top-Level. Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Worke… |
 | `l1` | [`skills/l1/SKILL.md`](../skills/l1/SKILL.md) | Domain Coordinator (L1) in the strict 4-tier L0 -> L1 -> L2 -> Top-Level Mode A. L3 -> Native [swarm](slashCommand;swarm) Atomic Workers &… |

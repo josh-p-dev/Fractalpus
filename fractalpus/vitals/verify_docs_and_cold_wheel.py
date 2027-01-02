@@ -7,7 +7,7 @@ Standalone, pure Python 3.10+ stdlib fail-closed verification gate that:
 1. Extracts every ``fractalpus ...`` CLI invocation from:
    - ``README.md``
    - ``llms.txt``
-   - ``docs/guide/AGENT-ONBOARDING-INTERVIEW.md``
+   - ``docs/guide/EMERGENT-ONBOARDING.md``
    - ``fractalpus/native_cutover/harness_hook_compiler.py`` (AST + emitted specs)
    including fenced shell code blocks AND JSON ``"args": [...]`` MCP snippets.
 2. Executes exact documented invocations (NO ``--help`` substitution theater)
@@ -52,7 +52,7 @@ SCHEMA_VERSION: str = "mm1.executable_docs_and_cold_wheel.v1"
 DEFAULT_DOC_SOURCES: tuple[str, ...] = (
     "README.md",
     "llms.txt",
-    "docs/guide/AGENT-ONBOARDING-INTERVIEW.md",
+    "docs/guide/EMERGENT-ONBOARDING.md",
     "fractalpus/native_cutover/harness_hook_compiler.py",
 )
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,14 +18,16 @@ UTF8_BOM = b"\xef\xbb\xbf"
 
 def test_bus_io_is_lock_stale_parses_bom_prefixed_json(tmp_path: Path) -> None:
     lock_path = tmp_path / "state.json.lock"
-    payload = {"pid": 999999, "ts": 9999999999.0}
-    lock_path.write_bytes(UTF8_BOM + json.dumps(payload).encode("utf-8"))
+    dead_pid = 999_999_999
+    lock_path.write_bytes(
+        UTF8_BOM + json.dumps({"pid": dead_pid, "ts": 9999999999.0}).encode("utf-8")
+    )
+    assert bus_io._is_lock_stale(lock_path, stale_s=60.0) is True
 
-    with patch.object(bus_io, "_is_pid_alive", return_value=False):
-        assert bus_io._is_lock_stale(lock_path, stale_s=60.0) is True
-
-    with patch.object(bus_io, "_is_pid_alive", return_value=True):
-        assert bus_io._is_lock_stale(lock_path, stale_s=60.0) is False
+    lock_path.write_bytes(
+        UTF8_BOM + json.dumps({"pid": os.getpid(), "ts": 9999999999.0}).encode("utf-8")
+    )
+    assert bus_io._is_lock_stale(lock_path, stale_s=60.0) is False
 
 
 def test_bus_io_read_json_file_handles_bom_and_raises_on_errors(tmp_path: Path) -> None:
@@ -148,7 +152,9 @@ def test_peer_reviewer_ledger_readers_handle_bom(tmp_path: Path) -> None:
     assert latest["diff_hash"] == "abc123"
 
 
-def test_peer_reviewer_codex_meta_and_output_readers_use_utf8_sig(tmp_path: Path) -> None:
+def test_peer_reviewer_codex_meta_and_output_readers_use_utf8_sig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Verify BOM-prefixed output/meta files are read cleanly during codex dispatch.
     class _FakeAstra:
         @staticmethod
@@ -193,16 +199,15 @@ def test_peer_reviewer_codex_meta_and_output_readers_use_utf8_sig(tmp_path: Path
         "preferred_provider": "codex",
     }
 
-    with (
-        patch.object(peer_reviewer, "detect_peer_reviewers", return_value=fake_det),
-        patch.object(peer_reviewer, "_get_astra_portable", return_value=_FakeAstra()),
-        patch.object(peer_reviewer, "_collect_git_diff", return_value=(["scripts/peer_reviewer.py"], "diff")),
-    ):
+    monkeypatch.setitem(sys.modules, "invoke_astra_portable", _FakeAstra())
+    with patch.object(peer_reviewer, "detect_peer_reviewers", return_value=fake_det):
         result = peer_reviewer.run_peer_review(
             cwd=tmp_path,
             provider="codex",
             prompt="Review this",
             pr="9477",
+            diff_files=["scripts/peer_reviewer.py"],
+            diff_hash="deadbeef",
         )
 
     assert result["exit_code"] == 0

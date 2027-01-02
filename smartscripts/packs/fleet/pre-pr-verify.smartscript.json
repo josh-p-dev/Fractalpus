@@ -9,6 +9,7 @@
     {"name": "skip_pytest", "param_type": "bool", "required": false, "default": false},
     {"name": "pytest_targets", "param_type": "list", "required": false, "default": []},
     {"name": "base_ref", "param_type": "str", "required": false, "default": "origin/main"},
+    {"name": "changed_only", "param_type": "bool", "required": false, "default": true},
     {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
   ],
   "preconditions": [
@@ -35,6 +36,7 @@
         "skip_pytest": "{{skip_pytest}}",
         "pytest_targets": "{{pytest_targets}}",
         "base_ref": "{{base_ref}}",
+        "changed_only": "{{changed_only}}",
         "dry_run": "{{dry_run}}"
       }
     }

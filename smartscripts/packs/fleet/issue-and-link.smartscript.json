@@ -7,15 +7,14 @@
   "input_schema": [
     {"name": "repo_root", "param_type": "str", "required": true},
     {"name": "repo", "param_type": "str", "required": false, "default": ""},
-    {"name": "title", "param_type": "str", "required": true},
+    {"name": "title", "param_type": "str", "required": false, "default": ""},
     {"name": "body", "param_type": "str", "required": false, "default": ""},
     {"name": "labels", "param_type": "list", "required": false, "default": []},
     {"name": "parent_epic", "param_type": "str", "required": false, "default": ""},
     {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
   ],
   "preconditions": [
-    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"},
-    {"name": "title_non_empty", "field_path": "inputs.title", "operator": "non_empty"}
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
   ],
   "steps": [
     {

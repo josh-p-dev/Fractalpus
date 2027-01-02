@@ -142,7 +142,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             verbose=verbose_mode,
         )
         if self_repair_receipt is not None:
+            report["dry_run"] = True
             report["self_repair"] = self_repair_receipt
+            report["planned_actions"] = list(self_repair_receipt.get("planned_actions") or [])
         if "elapsed_ms" not in report:
             total_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
             report["elapsed_ms"] = total_ms

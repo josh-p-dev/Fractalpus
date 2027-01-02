@@ -808,7 +808,7 @@ def compile_rules_from_records(
     graveyard_path: Path | None = None,
     emit_ledger: bool = False,
     compile_overrides: dict[str, dict[str, Any]] | None = None,
-    offline: bool = False,
+    offline: bool = True,
     use_3gear: bool = True,
     jev_fn: Any = None,
     s2_fn: Any = None,

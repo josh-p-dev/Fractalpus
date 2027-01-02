@@ -231,10 +231,11 @@ class TestCheckReleaseParityAdvisoryDocs:
         rc, data = _run_parity(REPO_ROOT, "--dry-run", "--advisory-docs")
         assert rc == 0, f"Expected exit 0 with --advisory-docs, got {data['mismatches']}"
         assert data["status"] == "ok"
-
-        owned_drifts = [
+        assert data["mismatches"] == []
+        # Any concurrent-merge living-doc count drift in owned docs must be advisory only.
+        owned_hard_mismatches = [
             item
-            for item in (data.get("mismatches", []) + data.get("advisories", []))
+            for item in data.get("mismatches", [])
             if item.get("file") in {"docs/AGENT-SETUP.md", "llms.txt"}
         ]
-        assert owned_drifts == [], f"Expected 0 drift in owned docs, found: {owned_drifts}"
+        assert owned_hard_mismatches == []

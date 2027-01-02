@@ -21,9 +21,7 @@ _repo_root_path = Path(__file__).resolve().parents[1]
 if (_repo_root_path / "fractalpus" / "docs_sync").is_dir():
     _repo_root_str = str(_repo_root_path)
     if sys.path[:1] != [_repo_root_str]:
-        if _repo_root_str in sys.path:
-            sys.path.remove(_repo_root_str)
-        sys.path.insert(0, _repo_root_str)
+        sys.path = [_repo_root_str, *(p for p in sys.path if p != _repo_root_str)]
     _existing_pkg = sys.modules.get("fractalpus")
     _local_pkg_dir = str(_repo_root_path / "fractalpus")
     if (

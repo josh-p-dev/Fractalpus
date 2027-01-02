@@ -9,9 +9,6 @@ from collections import defaultdict
 from pathlib import Path
 
 _REPO_ROOT_PATH = Path(__file__).resolve().parents[2]
-_REPO_ROOT_STR = str(_REPO_ROOT_PATH)
-if _REPO_ROOT_STR not in sys.path:
-    sys.path.insert(0, _REPO_ROOT_STR)
 
 try:
     from fractalpus.strangler_cells import check_organ_wiring_helpers as _wiring_helpers

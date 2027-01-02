@@ -173,7 +173,7 @@ def _import_prompt_vault() -> tuple[Any, Any]:
         repo_dir = Path(__file__).resolve().parents[2]
         repo_str = str(repo_dir)
         if repo_str not in sys.path:
-            sys.path.insert(0, repo_str)
+            sys.path = [repo_str, *sys.path]
         pkg_dir = str(repo_dir / "fractalpus")
         pkg = sys.modules.get("fractalpus")
         if pkg is not None and hasattr(pkg, "__path__") and pkg_dir not in pkg.__path__:

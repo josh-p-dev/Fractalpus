@@ -15,9 +15,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import shutil
+import subprocess
+import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +34,7 @@ from fractalpus.bridges.gh_actions_bridge import (
 )
 from fractalpus.capability_discovery import record_capability_event
 from fractalpus.octopus_mesh.ledger import emit_organ_receipt, work_allowed
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
     from fractalpus.octopus_mesh.neural_routing import REV48_BANNED_TOKENS
@@ -66,6 +71,9 @@ __all__ = [
     "bridge_ci_event",
     "dispatch_wire_frame",
     "escalate_wire_modality",
+    "get_wire_mesh_native_circuit_state",
+    "invoke_wire_mesh_native",
+    "reset_wire_mesh_native_circuit",
     "roundtrip_wire_frame",
     "validate_peer_wire_routes",
 ]
@@ -105,6 +113,526 @@ _WORKFLOW_CONFIG_FIELDS = (
     "workflow_name",
     "verify_proof_capsules",
 )
+
+# ---------------------------------------------------------------------------
+# Bounded-timeout native wire-mesh dispatch & in-process circuit breaker
+# ---------------------------------------------------------------------------
+
+_DEFAULT_NATIVE_TIMEOUT_S: float = 10.0
+_DEFAULT_NATIVE_COOLDOWN_S: float = 60.0
+_DEFAULT_NATIVE_FAILURE_THRESHOLD: int = 2
+_NATIVE_TRUTHY_TOKENS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+_WIRE_MESH_BREAKER_LOCK = threading.Lock()
+_WIRE_MESH_BREAKER: dict[str, Any] = {
+    "state": "closed",
+    "consecutive_timeouts": 0,
+    "consecutive_failures": 0,
+    "opened_at_monotonic": None,
+    "probe_in_flight": False,
+    "last_fallback_reason": None,
+    "last_latency_ms": 0.0,
+    "total_native_calls": 0,
+    "total_short_circuits": 0,
+    "last_error": None,
+}
+
+
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _NATIVE_TRUTHY_TOKENS
+
+
+def _resolve_positive_float_env(name: str, default: float, *, allow_zero: bool = False) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val):
+        return default
+    if allow_zero:
+        return val if val >= 0.0 else default
+    return val if val > 0.0 else default
+
+
+def _resolve_int_env(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return val if val >= minimum else default
+
+
+def _effective_native_timeout_s(timeout_s: float | None = None) -> float:
+    if timeout_s is not None:
+        val = float(timeout_s)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    return _resolve_positive_float_env(
+        "FRACTALPUS_WIRE_MESH_NATIVE_TIMEOUT_S",
+        _DEFAULT_NATIVE_TIMEOUT_S,
+    )
+
+
+def _effective_native_cooldown_s(cooldown_s: float | None = None) -> float:
+    if cooldown_s is not None:
+        val = float(cooldown_s)
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    return _resolve_positive_float_env(
+        "FRACTALPUS_WIRE_MESH_NATIVE_COOLDOWN_S",
+        _DEFAULT_NATIVE_COOLDOWN_S,
+        allow_zero=True,
+    )
+
+
+def _effective_native_failure_threshold(failure_threshold: int | None = None) -> int:
+    if failure_threshold is not None and not isinstance(failure_threshold, bool):
+        val = int(failure_threshold)
+        if val >= 1:
+            return val
+    return _resolve_int_env(
+        "FRACTALPUS_WIRE_MESH_NATIVE_FAILURE_THRESHOLD",
+        _DEFAULT_NATIVE_FAILURE_THRESHOLD,
+        minimum=1,
+    )
+
+
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard JSON constants (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"Non-standard JSON constant rejected: {token!r}")
+
+
+def _resolve_wire_mesh_native_binary(binary_path: str | Path | None = None) -> Path | None:
+    """Locate the ``fractalpus-native`` binary without spawning subprocesses."""
+    if binary_path is not None:
+        cand = Path(binary_path)
+        try:
+            return cand if cand.is_file() else None
+        except OSError:
+            return None
+
+    for env_key in ("FRACTALPUS_WIRE_MESH_NATIVE_BIN", "FRACTALPUS_NATIVE_BIN"):
+        env_raw = os.environ.get(env_key, "").strip()
+        if env_raw:
+            cand = Path(env_raw).expanduser()
+            try:
+                return cand if cand.is_file() else None
+            except OSError:
+                return None
+
+    names = (
+        ("fractalpus-native.exe", "fractalpus-native")
+        if os.name == "nt"
+        else ("fractalpus-native", "fractalpus-native.exe")
+    )
+    for name in names:
+        hit = shutil.which(name)
+        if hit:
+            return Path(hit)
+    return None
+
+
+def _compute_breaker_snapshot_unlocked(
+    *,
+    now: float,
+    cooldown_s: float,
+    timeout_s: float,
+    failure_threshold: int,
+) -> dict[str, Any]:
+    stored_state = str(_WIRE_MESH_BREAKER["state"])
+    opened_at = _WIRE_MESH_BREAKER["opened_at_monotonic"]
+    remaining = 0.0
+    effective_state = stored_state
+
+    if stored_state == "open":
+        if opened_at is None:
+            remaining = 0.0
+            effective_state = "half_open"
+        else:
+            remaining = max(0.0, (float(opened_at) + cooldown_s) - now)
+            if remaining <= 0.0:
+                effective_state = "half_open"
+
+    return {
+        "circuit_state": effective_state,
+        "consecutive_timeouts": int(_WIRE_MESH_BREAKER["consecutive_timeouts"]),
+        "consecutive_failures": int(_WIRE_MESH_BREAKER["consecutive_failures"]),
+        "cooldown_remaining_s": round(remaining, 6),
+        "cooldown_s": cooldown_s,
+        "timeout_s": timeout_s,
+        "failure_threshold": failure_threshold,
+        "probe_in_flight": bool(_WIRE_MESH_BREAKER["probe_in_flight"]),
+        "last_fallback_reason": _WIRE_MESH_BREAKER["last_fallback_reason"],
+        "last_latency_ms": round(float(_WIRE_MESH_BREAKER["last_latency_ms"]), 4),
+        "total_native_calls": int(_WIRE_MESH_BREAKER["total_native_calls"]),
+        "total_short_circuits": int(_WIRE_MESH_BREAKER["total_short_circuits"]),
+        "last_error": _WIRE_MESH_BREAKER["last_error"],
+    }
+
+
+def get_wire_mesh_native_circuit_state(
+    *,
+    cooldown_s: float | None = None,
+    timeout_s: float | None = None,
+    failure_threshold: int | None = None,
+) -> dict[str, Any]:
+    """Return a thread-safe, JSON-safe snapshot of the wire-mesh native circuit breaker."""
+    eff_cooldown = _effective_native_cooldown_s(cooldown_s)
+    eff_timeout = _effective_native_timeout_s(timeout_s)
+    eff_threshold = _effective_native_failure_threshold(failure_threshold)
+    now = time.monotonic()
+    with _WIRE_MESH_BREAKER_LOCK:
+        return _compute_breaker_snapshot_unlocked(
+            now=now,
+            cooldown_s=eff_cooldown,
+            timeout_s=eff_timeout,
+            failure_threshold=eff_threshold,
+        )
+
+
+def reset_wire_mesh_native_circuit() -> dict[str, Any]:
+    """Reset the wire-mesh native circuit breaker to a clean ``closed`` state."""
+    eff_cooldown = _effective_native_cooldown_s()
+    eff_timeout = _effective_native_timeout_s()
+    eff_threshold = _effective_native_failure_threshold()
+    now = time.monotonic()
+    with _WIRE_MESH_BREAKER_LOCK:
+        _WIRE_MESH_BREAKER["state"] = "closed"
+        _WIRE_MESH_BREAKER["consecutive_timeouts"] = 0
+        _WIRE_MESH_BREAKER["consecutive_failures"] = 0
+        _WIRE_MESH_BREAKER["opened_at_monotonic"] = None
+        _WIRE_MESH_BREAKER["probe_in_flight"] = False
+        _WIRE_MESH_BREAKER["last_fallback_reason"] = None
+        _WIRE_MESH_BREAKER["last_latency_ms"] = 0.0
+        _WIRE_MESH_BREAKER["total_native_calls"] = 0
+        _WIRE_MESH_BREAKER["total_short_circuits"] = 0
+        _WIRE_MESH_BREAKER["last_error"] = None
+        return _compute_breaker_snapshot_unlocked(
+            now=now,
+            cooldown_s=eff_cooldown,
+            timeout_s=eff_timeout,
+            failure_threshold=eff_threshold,
+        )
+
+
+def _record_native_success_unlocked(latency_ms: float) -> None:
+    _WIRE_MESH_BREAKER["state"] = "closed"
+    _WIRE_MESH_BREAKER["consecutive_timeouts"] = 0
+    _WIRE_MESH_BREAKER["consecutive_failures"] = 0
+    _WIRE_MESH_BREAKER["opened_at_monotonic"] = None
+    _WIRE_MESH_BREAKER["probe_in_flight"] = False
+    _WIRE_MESH_BREAKER["last_fallback_reason"] = None
+    _WIRE_MESH_BREAKER["last_latency_ms"] = latency_ms
+    _WIRE_MESH_BREAKER["last_error"] = None
+
+
+def _record_native_failure_unlocked(
+    *,
+    reason: str,
+    is_timeout: bool,
+    error: str | None,
+    latency_ms: float,
+    now: float,
+    failure_threshold: int,
+    was_probe: bool,
+) -> None:
+    _WIRE_MESH_BREAKER["consecutive_failures"] = int(_WIRE_MESH_BREAKER["consecutive_failures"]) + 1
+    if is_timeout:
+        _WIRE_MESH_BREAKER["consecutive_timeouts"] = (
+            int(_WIRE_MESH_BREAKER["consecutive_timeouts"]) + 1
+        )
+    _WIRE_MESH_BREAKER["last_fallback_reason"] = reason
+    _WIRE_MESH_BREAKER["last_latency_ms"] = latency_ms
+    _WIRE_MESH_BREAKER["last_error"] = error
+    _WIRE_MESH_BREAKER["probe_in_flight"] = False
+
+    if was_probe or int(_WIRE_MESH_BREAKER["consecutive_failures"]) >= failure_threshold:
+        _WIRE_MESH_BREAKER["state"] = "open"
+        _WIRE_MESH_BREAKER["opened_at_monotonic"] = now
+
+
+def _build_native_telemetry(
+    *,
+    used_native: bool,
+    latency_ms: float,
+    fallback_reason: str | None,
+    snapshot: Mapping[str, Any],
+    short_circuited: bool = False,
+) -> dict[str, Any]:
+    return {
+        "used_native": bool(used_native),
+        "latency_ms": round(max(0.0, float(latency_ms)), 4),
+        "fallback_reason": None if used_native else fallback_reason,
+        "circuit_state": str(snapshot.get("circuit_state", "closed")),
+        "consecutive_timeouts": int(snapshot.get("consecutive_timeouts", 0)),
+        "cooldown_remaining_s": float(snapshot.get("cooldown_remaining_s", 0.0)),
+        "short_circuited": bool(short_circuited),
+    }
+
+
+def _passive_native_telemetry() -> dict[str, Any]:
+    """Return honest telemetry when native invocation was not requested."""
+    snap = get_wire_mesh_native_circuit_state()
+    if _env_truthy("FRACTALPUS_WIRE_MESH_DISABLE_NATIVE") or _env_truthy(
+        "FRACTALPUS_DISABLE_NATIVE_BLOOD"
+    ):
+        reason = "env_opt_out"
+    elif snap["circuit_state"] == "open":
+        reason = "circuit_open"
+    else:
+        reason = "python_default"
+    return _build_native_telemetry(
+        used_native=False,
+        latency_ms=0.0,
+        fallback_reason=reason,
+        snapshot=snap,
+        short_circuited=False,
+    )
+
+
+def invoke_wire_mesh_native(
+    subcommand_argv: Sequence[str],
+    *,
+    timeout_s: float | None = None,
+    cooldown_s: float | None = None,
+    failure_threshold: int | None = None,
+    stdin_bytes: bytes | None = None,
+    binary_path: str | Path | None = None,
+    expect_json: bool = True,
+) -> dict[str, Any]:
+    """Invoke ``fractalpus-native wire-mesh`` with timeout and circuit-breaker protection.
+
+    Never raises on timeout, missing binary, OS error, non-zero exit, or malformed/NaN
+    JSON. Returns honest ``native_telemetry`` on every path and writes zero files to disk.
+    """
+    t0 = time.perf_counter()
+    eff_timeout = _effective_native_timeout_s(timeout_s)
+    eff_cooldown = _effective_native_cooldown_s(cooldown_s)
+    eff_threshold = _effective_native_failure_threshold(failure_threshold)
+
+    if _env_truthy("FRACTALPUS_WIRE_MESH_DISABLE_NATIVE") or _env_truthy(
+        "FRACTALPUS_DISABLE_NATIVE_BLOOD"
+    ):
+        snap = get_wire_mesh_native_circuit_state(
+            cooldown_s=eff_cooldown,
+            timeout_s=eff_timeout,
+            failure_threshold=eff_threshold,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "ok": False,
+            "used_native": False,
+            "value": None,
+            "native_telemetry": _build_native_telemetry(
+                used_native=False,
+                latency_ms=elapsed_ms,
+                fallback_reason="env_opt_out",
+                snapshot=snap,
+                short_circuited=False,
+            ),
+        }
+
+    was_probe = False
+    now_mono = time.monotonic()
+    with _WIRE_MESH_BREAKER_LOCK:
+        stored_state = str(_WIRE_MESH_BREAKER["state"])
+        if stored_state == "open":
+            opened_at = _WIRE_MESH_BREAKER["opened_at_monotonic"]
+            remaining = (
+                0.0 if opened_at is None else max(0.0, (float(opened_at) + eff_cooldown) - now_mono)
+            )
+            if remaining > 0.0:
+                _WIRE_MESH_BREAKER["total_short_circuits"] = (
+                    int(_WIRE_MESH_BREAKER["total_short_circuits"]) + 1
+                )
+                _WIRE_MESH_BREAKER["last_fallback_reason"] = "circuit_open"
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                _WIRE_MESH_BREAKER["last_latency_ms"] = elapsed_ms
+                snap = _compute_breaker_snapshot_unlocked(
+                    now=now_mono,
+                    cooldown_s=eff_cooldown,
+                    timeout_s=eff_timeout,
+                    failure_threshold=eff_threshold,
+                )
+                return {
+                    "ok": False,
+                    "used_native": False,
+                    "value": None,
+                    "native_telemetry": _build_native_telemetry(
+                        used_native=False,
+                        latency_ms=elapsed_ms,
+                        fallback_reason="circuit_open",
+                        snapshot=snap,
+                        short_circuited=True,
+                    ),
+                }
+            _WIRE_MESH_BREAKER["state"] = "half_open"
+            _WIRE_MESH_BREAKER["probe_in_flight"] = True
+            was_probe = True
+        elif stored_state == "half_open":
+            if _WIRE_MESH_BREAKER["probe_in_flight"]:
+                _WIRE_MESH_BREAKER["total_short_circuits"] = (
+                    int(_WIRE_MESH_BREAKER["total_short_circuits"]) + 1
+                )
+                _WIRE_MESH_BREAKER["last_fallback_reason"] = "circuit_open"
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                _WIRE_MESH_BREAKER["last_latency_ms"] = elapsed_ms
+                snap = _compute_breaker_snapshot_unlocked(
+                    now=now_mono,
+                    cooldown_s=eff_cooldown,
+                    timeout_s=eff_timeout,
+                    failure_threshold=eff_threshold,
+                )
+                return {
+                    "ok": False,
+                    "used_native": False,
+                    "value": None,
+                    "native_telemetry": _build_native_telemetry(
+                        used_native=False,
+                        latency_ms=elapsed_ms,
+                        fallback_reason="circuit_open",
+                        snapshot=snap,
+                        short_circuited=True,
+                    ),
+                }
+            _WIRE_MESH_BREAKER["probe_in_flight"] = True
+            was_probe = True
+
+    exe = _resolve_wire_mesh_native_binary(binary_path)
+    if exe is None:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with _WIRE_MESH_BREAKER_LOCK:
+            if was_probe:
+                _record_native_failure_unlocked(
+                    reason="binary_missing",
+                    is_timeout=False,
+                    error="native binary not found",
+                    latency_ms=elapsed_ms,
+                    now=time.monotonic(),
+                    failure_threshold=eff_threshold,
+                    was_probe=True,
+                )
+            else:
+                _WIRE_MESH_BREAKER["last_fallback_reason"] = "binary_missing"
+                _WIRE_MESH_BREAKER["last_latency_ms"] = elapsed_ms
+            snap = _compute_breaker_snapshot_unlocked(
+                now=time.monotonic(),
+                cooldown_s=eff_cooldown,
+                timeout_s=eff_timeout,
+                failure_threshold=eff_threshold,
+            )
+        return {
+            "ok": False,
+            "used_native": False,
+            "value": None,
+            "native_telemetry": _build_native_telemetry(
+                used_native=False,
+                latency_ms=elapsed_ms,
+                fallback_reason="binary_missing",
+                snapshot=snap,
+                short_circuited=False,
+            ),
+        }
+
+    cmd = [str(exe), "wire-mesh", *(str(arg) for arg in subcommand_argv)]
+    fallback_reason: str | None = None
+    is_timeout = False
+    error_detail: str | None = None
+    parsed_value: Any = None
+    succeeded = False
+
+    with _WIRE_MESH_BREAKER_LOCK:
+        _WIRE_MESH_BREAKER["total_native_calls"] = (
+            int(_WIRE_MESH_BREAKER["total_native_calls"]) + 1
+        )
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin_bytes,
+            capture_output=True,
+            timeout=eff_timeout,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if proc.returncode != 0:
+            fallback_reason = "nonzero_exit"
+            error_detail = f"exit={proc.returncode}"
+        else:
+            raw_stdout = proc.stdout if isinstance(proc.stdout, (bytes, bytearray)) else str(proc.stdout or "").encode("utf-8")
+            stdout_text = raw_stdout.decode("utf-8")
+            if expect_json:
+                if not stdout_text.strip():
+                    fallback_reason = "malformed_output"
+                    error_detail = "empty_stdout"
+                else:
+                    candidate = json.loads(stdout_text, parse_constant=_reject_json_constant)
+                    if not isinstance(candidate, dict):
+                        fallback_reason = "malformed_output"
+                        error_detail = f"expected_json_object_got_{type(candidate).__name__}"
+                    else:
+                        parsed_value = candidate
+                        succeeded = True
+            else:
+                parsed_value = stdout_text
+                succeeded = True
+    except subprocess.TimeoutExpired as exc:
+        fallback_reason = "timeout"
+        is_timeout = True
+        error_detail = f"{type(exc).__name__}: timeout={eff_timeout}s"
+    except UnicodeDecodeError as exc:
+        fallback_reason = "invalid_utf8"
+        error_detail = f"{type(exc).__name__}: {exc}"
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        fallback_reason = "malformed_output"
+        error_detail = f"{type(exc).__name__}: {exc}"
+    except OSError as exc:
+        fallback_reason = "os_error"
+        error_detail = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:  # noqa: BLE001
+        fallback_reason = "unexpected_error"
+        error_detail = f"{type(exc).__name__}: {exc}"
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    now_end = time.monotonic()
+    with _WIRE_MESH_BREAKER_LOCK:
+        if succeeded:
+            _record_native_success_unlocked(elapsed_ms)
+        else:
+            _record_native_failure_unlocked(
+                reason=fallback_reason or "unknown_error",
+                is_timeout=is_timeout,
+                error=error_detail,
+                latency_ms=elapsed_ms,
+                now=now_end,
+                failure_threshold=eff_threshold,
+                was_probe=was_probe,
+            )
+        snap = _compute_breaker_snapshot_unlocked(
+            now=now_end,
+            cooldown_s=eff_cooldown,
+            timeout_s=eff_timeout,
+            failure_threshold=eff_threshold,
+        )
+
+    return {
+        "ok": succeeded,
+        "used_native": succeeded,
+        "value": parsed_value,
+        "native_telemetry": _build_native_telemetry(
+            used_native=succeeded,
+            latency_ms=elapsed_ms,
+            fallback_reason=fallback_reason,
+            snapshot=snap,
+            short_circuited=False,
+        ),
+    }
 
 
 def validate_peer_wire_routes(routes: Mapping[str, Any]) -> dict[str, Any]:
@@ -648,11 +1176,20 @@ def escalate_wire_modality(
 def roundtrip_wire_frame(
     payload: dict[str, Any],
     repo_root: str | Path | None = None,
+    *,
+    use_native: bool | None = None,
+    native_timeout_s: float | None = None,
+    native_cooldown_s: float | None = None,
 ) -> dict[str, Any]:
     """Encode (or validate caller-supplied) ``!FWP3`` wire frame and verify roundtrip."""
     t0 = time.perf_counter()
     execution_id = f"wmesh_rt_{uuid.uuid4().hex[:12]}"
     errors: list[str] = []
+    wants_native = (
+        _env_truthy("FRACTALPUS_WIRE_MESH_USE_NATIVE")
+        if use_native is None
+        else bool(use_native)
+    )
 
     if not isinstance(payload, dict):
         err = f"payload must be a dict, got {type(payload).__name__}"
@@ -700,6 +1237,7 @@ def roundtrip_wire_frame(
             "errors": errors,
             "organs_invoked": ["wire_protocol"],
             "ledger_events": ledger_events,
+            "native_telemetry": _passive_native_telemetry(),
         }
 
     banned = _find_banned_models(payload)
@@ -724,6 +1262,7 @@ def roundtrip_wire_frame(
                 "errors": errors,
                 "organs_invoked": [],
                 "ledger_events": [],
+                "native_telemetry": _passive_native_telemetry(),
             }
         )
 
@@ -811,6 +1350,18 @@ def roundtrip_wire_frame(
         else:
             errors.append("Decoded !FWP3 payload missing state mapping")
 
+    native_telemetry: dict[str, Any]
+    if wants_native and isinstance(wire_frame, str) and wire_frame:
+        native_res = invoke_wire_mesh_native(
+            ["fwp3-validate", wire_frame],
+            timeout_s=native_timeout_s,
+            cooldown_s=native_cooldown_s,
+            expect_json=True,
+        )
+        native_telemetry = native_res["native_telemetry"]
+    else:
+        native_telemetry = _passive_native_telemetry()
+
     ok = bool(roundtrip_verified and len(errors) == 0)
     ledger_events = _emit_organ_lifecycle(
         repo_root,
@@ -859,6 +1410,7 @@ def roundtrip_wire_frame(
             "errors": errors,
             "organs_invoked": ["wire_protocol"],
             "ledger_events": ledger_events,
+            "native_telemetry": native_telemetry,
         }
     )
 
@@ -1046,6 +1598,10 @@ def bridge_ci_event(
 def dispatch_wire_frame(
     event_spec: dict[str, Any],
     repo_root: str | Path | None = None,
+    *,
+    use_native: bool | None = None,
+    native_timeout_s: float | None = None,
+    native_cooldown_s: float | None = None,
 ) -> dict[str, Any]:
     """Dispatch a wire event across ``wire_protocol``, ``wire_fleet_bridge``, and optional GH bridge."""
     t0 = time.perf_counter()
@@ -1063,6 +1619,7 @@ def dispatch_wire_frame(
             "organs_invoked": [],
             "ledger_events": [],
             "errors": [f"event_spec must be a dict, got {type(event_spec).__name__}"],
+            "native_telemetry": _passive_native_telemetry(),
         }
 
     banned = _find_banned_models(event_spec)
@@ -1133,7 +1690,19 @@ def dispatch_wire_frame(
     if "wire_frame" in event_spec and event_spec["wire_frame"] is not None:
         rt_payload["wire_frame"] = event_spec["wire_frame"]
 
-    rt_res = roundtrip_wire_frame(rt_payload, repo_root=repo_root)
+    eff_use_native = (
+        event_spec.get("use_native")
+        if use_native is None and isinstance(event_spec.get("use_native"), bool)
+        else use_native
+    )
+    rt_res = roundtrip_wire_frame(
+        rt_payload,
+        repo_root=repo_root,
+        use_native=eff_use_native,
+        native_timeout_s=native_timeout_s,
+        native_cooldown_s=native_cooldown_s,
+    )
+    native_telemetry = rt_res.get("native_telemetry") or _passive_native_telemetry()
     rt_ok = bool(rt_res.get("ok", False))
     organs_invoked.extend(rt_res.get("organs_invoked", []))
     ledger_events.extend(rt_res.get("ledger_events", []))
@@ -1252,5 +1821,6 @@ def dispatch_wire_frame(
             "organs_invoked": organs_invoked,
             "ledger_events": ledger_events,
             "errors": errors,
+            "native_telemetry": native_telemetry,
         }
     )

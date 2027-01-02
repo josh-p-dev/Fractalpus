@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import subprocess
 import time
 from pathlib import Path
 from unittest import mock
@@ -251,9 +252,15 @@ class TestBloodRunnerBridgeCutover:
         _write_ops_native(tmp_path)
         dag = build_sample_dag(step_count=2)
 
+        fake_proc = subprocess.CompletedProcess(
+            args=["fractalpus-native", "run", "--dry-run"],
+            returncode=2,
+            stdout="",
+            stderr="unknown subcommand",
+        )
         with mock.patch(
-            "fractalpus.smartscripts.blood_runner_bridge._invoke_native_binary",
-            return_value=(None, "Native binary exited with code 2 and empty stdout: unknown subcommand"),
+            "fractalpus.smartscripts.blood_runner_bridge.subprocess.run",
+            return_value=fake_proc,
         ):
             res = run_smartscript_dag(dag, dry_run=True, repo_root=tmp_path)
 

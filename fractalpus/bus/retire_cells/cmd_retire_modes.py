@@ -6,6 +6,7 @@ import argparse
 import json
 import pathlib
 import sys
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -145,31 +146,40 @@ def _run_single_cid_mode(
     call_retire_tree: Callable[..., dict[str, Any]], run_post_retire_hooks_fn: Callable[..., dict[str, Any]],
 ) -> int:
     """Execute ``cmd_retire`` in single conversation ID mode."""
+    t_total_start = time.perf_counter()
+    phase_timings_ms: dict[str, float] = {}
     if dry_run_flag:
+        phase_timings_ms["total_ms"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
         print(
             json.dumps({
                 "conversation_id": cid_arg, "dry_run": True,
                 "planned_archive": archive_flag, "planned_recursive": recursive_flag,
+                "phase_timings_ms": phase_timings_ms,
             }),
             flush=True,
         )
         return 0
 
+    t0 = time.perf_counter()
     result = call_retire_tree(cid_arg, manifest_path_val=manifest_arg)
+    phase_timings_ms["retire_tree_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
     ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
     res_id = str(getattr(args, "budget_reservation_id", "") or "").strip()
-    retired_card: dict[str, Any] = {}
-    try:
-        s_dir = ob._resolve_shifts_dir_for_manifest({}, shifts_dir=shifts_dir_arg, repo_root=repo_root_arg)
-        if s_dir is not None:
-            retired_card = _read_shift_card_active_or_legacy(s_dir, cid_arg)
-            if not retired_card:
-                cards = _merge_active_shift_cards_map(s_dir, ob._load_shift_cards_map(s_dir))
-                retired_card = ob._safe_dict(cards.get(cid_arg))
-            if not res_id:
-                res_id = str(retired_card.get("budget_reservation_id") or "").strip()
-    except Exception:
-        retired_card = _read_shift_card_active_or_legacy(resolved_shifts_dir, cid_arg)
+    retired_card = _read_shift_card_active_or_legacy(resolved_shifts_dir, cid_arg)
+    if not retired_card and any(
+        "_load_shift_cards_map" in getattr(cls, "__dict__", {}) for cls in type(ob).__mro__
+    ) or (not retired_card and "_load_shift_cards_map" in getattr(ob, "__dict__", {})):
+        try:
+            cards = _merge_active_shift_cards_map(
+                resolved_shifts_dir, ob._load_shift_cards_map(resolved_shifts_dir)
+            )
+            retired_card = ob._safe_dict(cards.get(cid_arg))
+        except Exception:
+            retired_card = _read_shift_card_active_or_legacy(resolved_shifts_dir, cid_arg)
+    if not res_id:
+        res_id = str(retired_card.get("budget_reservation_id") or "").strip()
     retire_ops_dir = (
         pathlib.Path(ops_dir_arg) if ops_dir_arg
         else ((pathlib.Path(repo_root_arg) / ".ops") if repo_root_arg else (pathlib.Path.cwd() / ".ops"))
@@ -181,6 +191,9 @@ def _run_single_cid_mode(
         or retired_card.get("selection_chosen_role") or retired_card.get("composable_role")
         or retired_card.get("role") or "unknown"
     ).strip() or "unknown"
+    phase_timings_ms["load_card_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
     bridge = ob._make_stigmergic_bridge(retire_ops_dir, use_jev=not bool(getattr(args, "no_jev", False)))
     if bridge is not None:
         try:
@@ -192,7 +205,10 @@ def _run_single_cid_mode(
             if ob._is_budget_or_leakage_error(exc):
                 raise
             print(f"[stigmergic-bridge] warn: post_retire_settle failed ({exc})", file=sys.stderr, flush=True)
+    phase_timings_ms["bridge_settle_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
     confirmed_cids = _extract_confirmed_retired_cids(cid_arg, result)
+    t0 = time.perf_counter()
     post_retire_res = run_post_retire_hooks_fn(
         repo_root=resolved_repo, ops_dir=retire_ops_dir, wave_id=wave_id_arg,
         retired_cids=confirmed_cids, slot=slot_arg, dry_run=dry_run_flag,
@@ -202,20 +218,33 @@ def _run_single_cid_mode(
             "retired_card": retired_card, "skip_worktree_cleanup": bool(getattr(args, "no_worktree_cleanup", False)),
         },
     )
+    phase_timings_ms["post_retire_hooks_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     if isinstance(result, dict):
         result["post_retire"] = post_retire_res
+
+    t0 = time.perf_counter()
     if not dry_run_flag and archive_flag is not False:
         archived_cards = _archive_retired_card_files(
             resolved_shifts_dir, confirmed_cids, ops_dir=retire_ops_dir, cascade=False,
         )
         if isinstance(post_retire_res, dict) and archived_cards:
             post_retire_res["archived_cards"] = archived_cards
+    phase_timings_ms["archive_cards_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
     if not dry_run_flag and archive_flag is not False and not _should_skip_auto_reap(args):
         try:
             ob._best_effort_reap_orphans(shifts_dir=shifts_dir_arg, repo_root=str(resolved_repo or ""), dry_run=dry_run_flag)
         except Exception as exc:
             _log_degraded_hook("auto_reap_orphans", exc, ops_dir=retire_ops_dir)
+    phase_timings_ms["reap_orphans_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    phase_timings_ms["total_ms"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+
+    if isinstance(result, dict):
+        result["phase_timings_ms"] = phase_timings_ms
     out_payload = result if bool(getattr(args, "verbose", False)) else _slim_retire_output(result)
+    if isinstance(out_payload, dict):
+        out_payload["phase_timings_ms"] = phase_timings_ms
     print(json.dumps(out_payload), flush=True)
     custody_failed = (
         isinstance(post_retire_res, dict)

@@ -17,7 +17,7 @@ from scripts.config_loader import ConfigError, _read_json_dict
 
 def test_config_loader_reads_utf8_bom_json(tmp_path: Path) -> None:
     cfg = tmp_path / "fractalpus.json"
-    payload = {"org_name": "TestOrg", "models": {"l3": "gemini-helium-medium"}}
+    payload = {"org_name": "TestOrg", "models": {"l3": "test-model-alpha"}}
     cfg.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
 
     assert _read_json_dict(cfg) == payload
@@ -25,7 +25,7 @@ def test_config_loader_reads_utf8_bom_json(tmp_path: Path) -> None:
 
 def test_config_loader_reads_plain_utf8_json(tmp_path: Path) -> None:
     cfg = tmp_path / "fractalpus.json"
-    payload = {"org_name": "PlainOrg", "models": {"l3": "gemini-helium-medium"}}
+    payload = {"org_name": "PlainOrg", "models": {"l3": "test-model-alpha"}}
     cfg.write_text(json.dumps(payload), encoding="utf-8")
 
     assert _read_json_dict(cfg) == payload

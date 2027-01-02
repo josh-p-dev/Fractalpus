@@ -18,6 +18,7 @@ from typing import Any
 from ._common import (
     DEFAULT_STALE_TTL_SECONDS,
     DEFAULT_UPGRADE_LOCK_NAME,
+    SKIP_DIR_NAMES,
     _is_pid_alive,
     _make_check,
     _read_json,
@@ -34,13 +35,36 @@ _DEBRIS_RE = re.compile(
     r")$",
     re.IGNORECASE,
 )
-_SKIP_WALK_DIRS = frozenset({"__pycache__", ".git"})
+_TMP_DEBRIS_RE = re.compile(
+    r"^(?:"
+    r"pip-[^/\\]+\.tmp"
+    r"|~[^/\\]+\.tmp"
+    r"|fractalpus[^/\\]*\.tmp"
+    r"|[^/\\]+\.(?:dist-info|egg-info)\.tmp"
+    r")$",
+    re.IGNORECASE,
+)
+_SKIP_WALK_DIRS = SKIP_DIR_NAMES | frozenset({".venv", "venv"})
 _LEADING_PID_RE = re.compile(r"^(\d+)(?:$|:|\s)")
 
 
 def _is_pip_debris_dirname(name: str) -> bool:
-    """Return True if directory name matches pip uninstall temp debris."""
+    """Return True if directory name matches pip uninstall or .tmp debris."""
+    if _TMP_DEBRIS_RE.match(name) is not None:
+        return True
     return len(name) >= 2 and name.startswith("~") and _DEBRIS_RE.match(name) is not None
+
+
+def _is_pip_debris_filename(name: str) -> bool:
+    """Return True if filename matches pip temp (.tmp) debris."""
+    return _TMP_DEBRIS_RE.match(name) is not None
+
+
+def _is_python_prefix_root(path: Path) -> bool:
+    """Return True if path is a Python prefix root whose Lib/site-packages is the real target."""
+    if path.name.lower() in {"site-packages", "dist-packages"}:
+        return False
+    return (path / "Lib" / "site-packages").is_dir()
 
 
 def _norm_key(path: Path) -> str:
@@ -48,7 +72,7 @@ def _norm_key(path: Path) -> str:
 
 
 def _scan_pip_debris_dirs(sp_dirs: list[Path]) -> list[Path]:
-    """Scan top-level site-packages and recursively inside fractalpus/ for ~* debris dirs."""
+    """Scan bounded site-packages dirs and fractalpus/ for ~* and .tmp pip debris."""
     debris: list[Path] = []
     seen: set[str] = set()
 
@@ -59,12 +83,16 @@ def _scan_pip_debris_dirs(sp_dirs: list[Path]) -> list[Path]:
             debris.append(path)
 
     for sp_dir in sp_dirs:
+        if _is_python_prefix_root(sp_dir):
+            continue
         try:
             with os.scandir(sp_dir) as it:
                 for entry in it:
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
-                    if _is_pip_debris_dirname(entry.name):
+                    name = entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if _is_pip_debris_dirname(name):
+                            _record(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False) and _is_pip_debris_filename(name):
                         _record(Path(entry.path))
         except OSError:
             continue
@@ -73,52 +101,58 @@ def _scan_pip_debris_dirs(sp_dirs: list[Path]) -> list[Path]:
         try:
             if not pkg_dir.is_dir() or pkg_dir.is_symlink():
                 continue
-            for root, dirnames, _filenames in os.walk(pkg_dir, topdown=True, followlinks=False):
-                kept: list[str] = []
-                for dname in dirnames:
-                    if dname in _SKIP_WALK_DIRS:
-                        continue
-                    dpath = Path(root) / dname
-                    try:
-                        if dpath.is_symlink():
-                            continue
-                    except OSError:
-                        continue
-                    if _is_pip_debris_dirname(dname):
-                        _record(dpath)
-                        continue
-                    kept.append(dname)
-                dirnames[:] = kept
         except OSError:
             continue
+
+        stack: list[Path] = [pkg_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        dname = entry.name
+                        if dname in _SKIP_WALK_DIRS:
+                            continue
+                        dpath = Path(entry.path)
+                        if _is_pip_debris_dirname(dname):
+                            _record(dpath)
+                            continue
+                        stack.append(dpath)
+            except OSError:
+                continue
 
     return debris
 
 
 def _scan_double_lock_debris(ops_dir: Path) -> list[Path]:
-    """Scan an .ops directory recursively for double .lock.lock debris files."""
-    if not ops_dir.is_dir():
+    """Scan an .ops directory for double .lock.lock debris files via fast scandir walk."""
+    try:
+        if not ops_dir.is_dir() or ops_dir.is_symlink():
+            return []
+    except OSError:
         return []
     found: list[Path] = []
     seen: set[str] = set()
-    try:
-        for root, dirnames, filenames in os.walk(ops_dir, topdown=True, followlinks=False):
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_WALK_DIRS]
-            for fname in filenames:
-                if not fname.lower().endswith(".lock.lock"):
-                    continue
-                fpath = Path(root) / fname
-                key = _norm_key(fpath)
-                if key in seen:
-                    continue
-                try:
-                    if fpath.is_file() and not fpath.is_symlink():
-                        seen.add(key)
-                        found.append(fpath)
-                except OSError:
-                    continue
-    except OSError:
-        return found
+    stack: list[Path] = [ops_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if name not in _SKIP_WALK_DIRS:
+                            stack.append(Path(entry.path))
+                    elif name.lower().endswith(".lock.lock") and entry.is_file(follow_symlinks=False):
+                        fpath = Path(entry.path)
+                        key = _norm_key(fpath)
+                        if key not in seen:
+                            seen.add(key)
+                            found.append(fpath)
+        except OSError:
+            continue
     return found
 
 
@@ -316,7 +350,10 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
     if ctx["apply_fix"]:
         for entry in debris:
             try:
-                result = _rmtree_resilient(entry)
+                if entry.is_file() or entry.is_symlink():
+                    result = _unlink_resilient(entry)
+                else:
+                    result = _rmtree_resilient(entry)
                 if result.startswith("error:"):
                     remaining.append(str(entry))
                     errors[str(entry)] = result

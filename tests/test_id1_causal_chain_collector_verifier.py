@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
+import io
+import json
 import math
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from fractalpus.bus import close_wave
 from fractalpus.rsi.causal_chain_collector import verify_collected_causal_chains
 from fractalpus.rsi.causal_chain_collector_verifier import (
     DEFAULT_DIGEST_FIELD,
@@ -145,3 +152,74 @@ def test_non_finite_float_fails_fast() -> None:
         canonical_json_bytes({"x": math.nan})
     with pytest.raises(ValueError):
         sha384_canonical_json({"x": math.inf})
+
+
+def test_close_wave_verifies_causal_chains_live_entrypoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    chains_path = ops_dir / "rsi" / "causal_chains.jsonl"
+    chains_path.parent.mkdir(parents=True, exist_ok=True)
+    args = argparse.Namespace(
+        wave="wave-id1-live",
+        repo_root=str(tmp_path),
+        ops_dir=str(ops_dir),
+        no_retire=True,
+        dry_run=True,
+        no_sleep=True,
+        archive=False,
+        shifts_dir="",
+    )
+
+    monkeypatch.setattr(
+        close_wave,
+        "resolve_org_bus",
+        lambda mod=None: SimpleNamespace(
+            cmd_close_wave=lambda _a: (print(json.dumps({"ok": True, "wave": _a.wave})) or 0)
+        ),
+    )
+
+    # Fail-open skip when causal_chains.jsonl is absent.
+    buf_skip = io.StringIO()
+    with redirect_stdout(buf_skip):
+        rc_skip = close_wave.cmd_close_wave(args)
+    assert rc_skip == 0
+    payload_skip = json.loads(buf_skip.getvalue())
+    assert payload_skip["causal_chains"]["ok"] is True
+    assert payload_skip["causal_chains"]["skipped"] is True
+    assert payload_skip["causal_chains"]["reason"] == "no_causal_chains"
+
+    # Valid signed causal chain passes through cmd_close_wave.
+    valid_records = [
+        _signed({"evidence_id": "e1", "summary": "root"}),
+        _signed({"evidence_id": "e2", "parent_id": "e1", "summary": "child"}),
+    ]
+    chains_path.write_text(
+        "\n".join(json.dumps(rec) for rec in valid_records) + "\n",
+        encoding="utf-8",
+    )
+    buf_ok = io.StringIO()
+    with redirect_stdout(buf_ok):
+        rc_ok = close_wave.cmd_close_wave(args)
+    assert rc_ok == 0
+    payload_ok = json.loads(buf_ok.getvalue())
+    assert payload_ok["causal_chains"]["ok"] is True
+    assert payload_ok["causal_chains"]["require_digests"] is True
+    assert payload_ok["causal_chains"]["total_records"] == 2
+    assert payload_ok["causal_chains"]["broken_parent_count"] == 0
+    assert payload_ok["causal_chains"]["cycle_count"] == 0
+    assert payload_ok["causal_chains"]["digest_issue_count"] == 0
+
+    # Broken parent link and tampered digest are reported without crashing close-wave.
+    bad_rec = _signed({"evidence_id": "e3", "parent_id": "missing-parent", "summary": "orig"})
+    bad_rec["summary"] = "tampered"
+    chains_path.write_text(json.dumps(bad_rec) + "\n", encoding="utf-8")
+    buf_bad = io.StringIO()
+    with redirect_stdout(buf_bad):
+        rc_bad = close_wave.cmd_close_wave(args)
+    assert rc_bad == 0
+    payload_bad = json.loads(buf_bad.getvalue())
+    assert payload_bad["causal_chains"]["ok"] is False
+    assert payload_bad["causal_chains"]["broken_parent_count"] == 1
+    assert payload_bad["causal_chains"]["digest_issue_count"] == 1

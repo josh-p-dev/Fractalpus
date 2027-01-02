@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1091,6 +1092,201 @@ def _cmd_inspect_with_bundled_fallback(argv: list[str]) -> int:
     return 0
 
 
+_GEAR_LABELS: dict[str, str] = {
+    "S0": "native Blood / deterministic",
+    "S1": "Jev (System-1)",
+    "S2": "LLM / model (System-2)",
+}
+
+
+def _classify_step_gear(step: Any) -> str:
+    """Classify a SmartScript step/node/receipt dict into gear S0, S1, or S2."""
+    if isinstance(step, str):
+        low = step.lower()
+        if "s2" in low or "llm" in low or "deepseek" in low or "openrouter" in low:
+            return "S2"
+        if "s1" in low or "jev" in low:
+            return "S1"
+        return "S0"
+    if not isinstance(step, dict):
+        return "S0"
+    for key in ("gear", "cost_tier", "tier"):
+        raw = str(step.get(key) or "").strip().lower()
+        if not raw:
+            continue
+        if raw.startswith("s2") or "llm" in raw or "model" in raw or "deepseek" in raw or "openrouter" in raw:
+            return "S2"
+        if raw.startswith("s1") or "jev" in raw or "system-1" in raw or "system1" in raw:
+            return "S1"
+        if raw.startswith("s0") or "blood" in raw or "deterministic" in raw or "local" in raw:
+            return "S0"
+    for key in ("kind", "type", "runtime", "engine", "provider", "executor"):
+        raw = str(step.get(key) or "").strip().lower()
+        if not raw:
+            continue
+        if any(tok in raw for tok in ("llm", "model", "agent", "s2", "prompt", "deepseek", "openrouter", "planner")):
+            return "S2"
+        if any(tok in raw for tok in ("jev", "system1", "system-1", "s1", "classifier", "noul", "rubric")):
+            return "S1"
+        if any(tok in raw for tok in ("blood", "shell", "command", "python", "deterministic", "script", "s0", "validator", "scrubber")):
+            return "S0"
+    if step.get("model") or step.get("prompt"):
+        return "S2"
+    return "S0"
+
+
+def _extract_step_list(manifest: dict[str, Any] | None) -> list[Any]:
+    if not isinstance(manifest, dict):
+        return []
+    for key in ("stages", "steps", "nodes", "plan", "workflow"):
+        val = manifest.get(key)
+        if isinstance(val, list) and val:
+            return val
+    return []
+
+
+def _build_explain_plan(
+    skill_id: str,
+    manifest: dict[str, Any] | None,
+    *,
+    source: str,
+    store_dir: str,
+    dry_run: bool,
+    auto_heal: bool,
+) -> dict[str, Any]:
+    """Build an offline, plain-English --explain plan with zero ETA strings."""
+    raw_steps = _extract_step_list(manifest)
+    gear_counts: dict[str, int] = {"S0": 0, "S1": 0, "S2": 0}
+    steps: list[dict[str, Any]] = []
+    for idx, raw_step in enumerate(raw_steps, start=1):
+        gear = _classify_step_gear(raw_step)
+        gear_counts[gear] += 1
+        if isinstance(raw_step, dict):
+            step_id = str(raw_step.get("id") or raw_step.get("step_id") or f"step-{idx}")
+            step_name = str(raw_step.get("name") or raw_step.get("description") or raw_step.get("kind") or step_id)
+        else:
+            step_id = f"step-{idx}"
+            step_name = str(raw_step)
+        steps.append(
+            {
+                "index": idx,
+                "id": step_id,
+                "name": step_name,
+                "gear": gear,
+                "gear_label": _GEAR_LABELS[gear],
+                "summary": f"{gear} ({_GEAR_LABELS[gear]}): {step_name}",
+            }
+        )
+
+    if not steps:
+        fallback_gear = _classify_step_gear(manifest) if isinstance(manifest, dict) else "S0"
+        gear_counts[fallback_gear] += 1
+
+    active_gears = [g for g in ("S0", "S1", "S2") if gear_counts[g] > 0]
+    mode_label = "dry-run (no side effects)" if dry_run else "live"
+    lines = [
+        f"Explain: smartscripts run {skill_id}",
+        f"  1. Check SmartScript store at {store_dir} (source={source}, offline preview)",
+        f"  2. Execution mode: {mode_label} (auto_heal={auto_heal})",
+        f"  3. Gears: S0={gear_counts['S0']} (native Blood) | S1={gear_counts['S1']} (Jev) | S2={gear_counts['S2']} (LLM)",
+    ]
+    if steps:
+        lines.append("  4. Ordered step plan:")
+        for st in steps:
+            lines.append(f"     {st['index']}. [{st['gear']}] {st['name']} ({st['gear_label']})")
+    else:
+        lines.append("  4. Execute resolved SmartScript without executing during --explain preview")
+
+    return {
+        "ok": True,
+        "explain": True,
+        "offline": True,
+        "skill_id": skill_id,
+        "source": source,
+        "store_dir": store_dir,
+        "dry_run": dry_run,
+        "auto_heal": auto_heal,
+        "gears": active_gears,
+        "gear_summary": gear_counts,
+        "gear_labels": dict(_GEAR_LABELS),
+        "steps": steps,
+        "summary_lines": lines,
+    }
+
+
+def _compute_gear_timing_ms(payload: dict[str, Any], wall_elapsed_ms: float) -> dict[str, float]:
+    """Compute real per-gear S0/S1/S2 elapsed ms from trace timings or wall-clock fallback."""
+    existing = payload.get("timing_ms")
+    if isinstance(existing, dict) and all(k in existing for k in ("s0_ms", "s1_ms", "s2_ms")):
+        try:
+            s0 = max(0.0, float(existing["s0_ms"]))
+            s1 = max(0.0, float(existing["s1_ms"]))
+            s2 = max(0.0, float(existing["s2_ms"]))
+            total = max(0.0, float(existing.get("total_ms", s0 + s1 + s2)))
+            return {
+                "s0_ms": round(s0, 3),
+                "s1_ms": round(s1, 3),
+                "s2_ms": round(s2, 3),
+                "total_ms": round(total, 3),
+            }
+        except (TypeError, ValueError):
+            pass
+
+    buckets: dict[str, float] = {"S0": 0.0, "S1": 0.0, "S2": 0.0}
+    found_step_timing = False
+    for list_key in ("steps", "step_receipts", "node_receipts", "stages", "trace", "execution_trace"):
+        entries = payload.get(list_key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            raw_ms: Any = None
+            for ms_key in ("elapsed_ms", "latency_ms", "duration_ms", "ms"):
+                if ms_key in entry and entry[ms_key] is not None:
+                    raw_ms = entry[ms_key]
+                    break
+            if raw_ms is None:
+                continue
+            try:
+                val = max(0.0, float(raw_ms))
+            except (TypeError, ValueError):
+                continue
+            gear = _classify_step_gear(entry)
+            buckets[gear] += val
+            found_step_timing = True
+
+    if not found_step_timing:
+        fallback_ms = max(0.0, float(wall_elapsed_ms))
+        raw_lat = payload.get("latency_ms")
+        if raw_lat is not None:
+            try:
+                lat_val = float(raw_lat)
+                if lat_val > 0.0:
+                    fallback_ms = lat_val
+            except (TypeError, ValueError):
+                pass
+        gear = _classify_step_gear(payload)
+        buckets[gear] = fallback_ms
+
+    total_ms = buckets["S0"] + buckets["S1"] + buckets["S2"]
+    return {
+        "s0_ms": round(buckets["S0"], 3),
+        "s1_ms": round(buckets["S1"], 3),
+        "s2_ms": round(buckets["S2"], 3),
+        "total_ms": round(total_ms, 3),
+    }
+
+
+def _format_timing_ms(timing: dict[str, float]) -> str:
+    return (
+        f"timing_ms: S0={timing.get('s0_ms', 0.0):.1f}ms (native Blood) | "
+        f"S1={timing.get('s1_ms', 0.0):.1f}ms (Jev) | "
+        f"S2={timing.get('s2_ms', 0.0):.1f}ms (LLM) | "
+        f"total={timing.get('total_ms', 0.0):.1f}ms"
+    )
+
+
 def _format_run_error_suffix(payload: dict[str, Any]) -> str:
     parts: list[str] = []
     err_details = payload.get("error_details")
@@ -1138,18 +1334,58 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
     else:
         resolved_store_dir = _DEFAULT_STORE_DIR
 
-    if bool(args.explain) and not bool(args.json):
-        print(
-            "\n".join(
-                [
-                    f"Explain: smartscripts run {skill_id}",
-                    f"  1. Check SmartScript store at {resolved_store_dir}",
-                    "  2. If missing, resolve via ops pack or bundled *.smartscript.json pack",
-                    f"  3. Execution mode: {'dry-run (no side effects)' if args.dry_run else 'live'} (auto_heal={bool(args.auto_heal)})",
-                    "  4. Execute skill and emit receipt",
-                ]
-            )
+    if bool(args.explain):
+        manifest_data: dict[str, Any] | None = None
+        explain_source = "not_found"
+        try:
+            from fractalpus.smartscripts.runtime import SmartScriptStore
+
+            store = SmartScriptStore(resolved_store_dir)
+            loaded = store.load_manifest(skill_id, version=args.version)
+            if isinstance(loaded, dict):
+                manifest_data = loaded
+            elif hasattr(loaded, "to_dict"):
+                manifest_data = loaded.to_dict()
+            explain_source = "store"
+        except FileNotFoundError:
+            manifest_data = None
+        except Exception:  # noqa: BLE001
+            manifest_data = None
+
+        if manifest_data is None:
+            try:
+                from fractalpus.smartscripts.ops_pack import OPS_SMARTSCRIPT_IDS
+
+                if skill_id in OPS_SMARTSCRIPT_IDS:
+                    explain_source = "ops_pack"
+            except Exception:  # noqa: BLE001
+                explain_source = "not_found"
+
+        if manifest_data is None and explain_source == "not_found":
+            found_explain = find_bundled_smartscript_pack(skill_id, sandbox=args.sandbox)
+            if found_explain is not None:
+                _, manifest_data = found_explain
+                explain_source = "bundled_pack"
+
+        plan = _build_explain_plan(
+            skill_id,
+            manifest_data,
+            source=explain_source,
+            store_dir=resolved_store_dir,
+            dry_run=bool(args.dry_run),
+            auto_heal=bool(args.auto_heal),
         )
+        if args.json:
+            print(
+                json.dumps(
+                    {"schema": "fractalpus.ss.v1", "verb": "run", "ok": True, "data": plan, **plan},
+                    indent=2,
+                    sort_keys=True,
+                    default=str,
+                )
+            )
+        else:
+            print("\n".join(plan["summary_lines"]))
         return 0
 
     from fractalpus.smartscripts.runtime import SmartScriptRuntime, SmartScriptStore
@@ -1205,9 +1441,12 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
                 "fallback_reason": "",
                 "error_details": {},
             }
+            payload["timing_ms"] = _compute_gear_timing_ms(payload, 0.0)
         else:
+            t0 = time.perf_counter()
             try:
                 ops_result = run_ops_pack_skill(skill_id, **run_inputs)
+                wall_ms = (time.perf_counter() - t0) * 1000.0
                 ok = bool(ops_result.get("ok", True)) if isinstance(ops_result, dict) else True
                 payload = {
                     "ok": ok,
@@ -1218,12 +1457,14 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
                     "dry_run": False,
                     "healed": False,
                     "tokens_used": 0,
-                    "latency_ms": 0.0,
+                    "latency_ms": round(wall_ms, 3),
                     "result": ops_result,
                     "fallback_reason": str(ops_result.get("fallback_reason") or "") if isinstance(ops_result, dict) else "",
                     "error_details": ops_result.get("error_details", {}) if isinstance(ops_result, dict) and isinstance(ops_result.get("error_details"), dict) else {},
                 }
+                payload["timing_ms"] = _compute_gear_timing_ms(payload, wall_ms)
             except Exception as exc:  # noqa: BLE001
+                wall_ms = (time.perf_counter() - t0) * 1000.0
                 payload = {
                     "ok": False,
                     "success": False,
@@ -1233,11 +1474,12 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
                     "dry_run": False,
                     "healed": False,
                     "tokens_used": 0,
-                    "latency_ms": 0.0,
+                    "latency_ms": round(wall_ms, 3),
                     "error": str(exc),
                     "fallback_reason": "ops_pack_execution_failed",
                     "error_details": {"error_type": type(exc).__name__, "message": str(exc)},
                 }
+                payload["timing_ms"] = _compute_gear_timing_ms(payload, wall_ms)
         ok = bool(payload.get("ok"))
         if args.json:
             print(json.dumps({"schema": "fractalpus.ss.v1", "verb": "run", "ok": ok, "data": payload, **payload}, indent=2, sort_keys=True, default=str))
@@ -1246,6 +1488,7 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
                 f"run skill_id={skill_id} version=0 source=ops_pack success={ok} "
                 f"dry_run={dry_run}{_format_run_error_suffix(payload)}"
             )
+            print(_format_timing_ms(payload["timing_ms"]))
             if not ok:
                 print(format_smartscript_failure_text(payload), file=sys.stderr)
         return 0 if ok else 1
@@ -1255,7 +1498,10 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
         pack_path, pack_data = found
         from fractalpus.smartscripts.pack_loader import execute_bundled_pack
 
+        t0 = time.perf_counter()
         payload = execute_bundled_pack(pack_path, pack_data, inputs=run_inputs, dry_run=dry_run)
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        payload["timing_ms"] = _compute_gear_timing_ms(payload, wall_ms)
         ok = bool(payload.get("ok"))
         if args.json:
             print(json.dumps({"schema": "fractalpus.ss.v1", "verb": "run", "ok": ok, "data": payload, **payload}, indent=2, sort_keys=True, default=str))
@@ -1265,11 +1511,13 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
                 f"success={ok} dry_run={dry_run} latency_ms={float(payload.get('latency_ms', 0.0)):.1f}"
                 f"{_format_run_error_suffix(payload)}"
             )
+            print(_format_timing_ms(payload["timing_ms"]))
             if not ok:
                 print(format_smartscript_failure_text(payload), file=sys.stderr)
         return 0 if ok else 1
 
     runtime = SmartScriptRuntime(store_dir=resolved_store_dir)
+    t0 = time.perf_counter()
     receipt = runtime.run(
         skill_id,
         run_inputs,
@@ -1278,7 +1526,9 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
         dry_run=dry_run,
         require_live_provenance=not bool(args.allow_synthetic),
     )
+    wall_ms = (time.perf_counter() - t0) * 1000.0
     payload = receipt.to_dict()
+    payload["timing_ms"] = _compute_gear_timing_ms(payload, wall_ms)
     ok = bool(receipt.success)
     if args.json:
         print(json.dumps({"schema": "fractalpus.ss.v1", "verb": "run", "ok": ok, "data": payload, **payload}, indent=2, sort_keys=True, default=str))
@@ -1289,6 +1539,7 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
             f"latency_ms={receipt.latency_ms:.1f} tokens_used={receipt.tokens_used}"
             f"{_format_run_error_suffix(payload)}"
         )
+        print(_format_timing_ms(payload["timing_ms"]))
         if not ok:
             print(format_smartscript_failure_text(payload), file=sys.stderr)
     return 0 if ok else 1

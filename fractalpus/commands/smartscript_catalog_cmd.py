@@ -77,11 +77,77 @@ def save_catalog_cache(
     return True
 
 
+_GEAR_LABELS: dict[str, str] = {
+    "S0": "native Blood",
+    "S1": "Jev",
+    "S2": "LLM",
+}
+
+
+def _extract_pack_gears(pack: dict[str, Any]) -> list[str]:
+    """Return sorted unique gears (S0/S1/S2) declared by a catalog pack."""
+    found: set[str] = set()
+    raw_gears = pack.get("gears")
+    if isinstance(raw_gears, list):
+        for item in raw_gears:
+            tok = str(item).strip().upper()
+            if tok.startswith("S0") or "BLOOD" in tok:
+                found.add("S0")
+            elif tok.startswith("S1") or "JEV" in tok:
+                found.add("S1")
+            elif tok.startswith("S2") or "LLM" in tok:
+                found.add("S2")
+    cost_tier = str(pack.get("cost_tier") or pack.get("tier") or "").strip().upper()
+    if cost_tier:
+        if "S0" in cost_tier or "BLOOD" in cost_tier or "DETERMINISTIC" in cost_tier:
+            found.add("S0")
+        if "S1" in cost_tier or "JEV" in cost_tier:
+            found.add("S1")
+        if "S2" in cost_tier or "LLM" in cost_tier or "MODEL" in cost_tier:
+            found.add("S2")
+    for list_key in ("stages", "steps", "nodes"):
+        items = pack.get(list_key)
+        if isinstance(items, list):
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                g = str(entry.get("gear") or entry.get("tier") or entry.get("cost_tier") or "").upper()
+                if g.startswith("S2") or "LLM" in g:
+                    found.add("S2")
+                elif g.startswith("S1") or "JEV" in g:
+                    found.add("S1")
+                elif g.startswith("S0") or "BLOOD" in g:
+                    found.add("S0")
+    if not found:
+        found.add("S0")
+    return [g for g in ("S0", "S1", "S2") if g in found]
+
+
+def summarize_pack_gears(packs: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """Count packs by gear composition (S0 native Blood / S1 Jev / S2 LLM)."""
+    counts = {"S0": 0, "S1": 0, "S2": 0}
+    for pack in packs:
+        if not isinstance(pack, dict):
+            continue
+        for gear in _extract_pack_gears(pack):
+            counts[gear] += 1
+    return counts
+
+
+def _format_gear_summary(counts: dict[str, int]) -> str:
+    return (
+        f"Gears: S0={counts.get('S0', 0)} ({_GEAR_LABELS['S0']}) | "
+        f"S1={counts.get('S1', 0)} ({_GEAR_LABELS['S1']}) | "
+        f"S2={counts.get('S2', 0)} ({_GEAR_LABELS['S2']})"
+    )
+
+
 def _default_catalog_summary(packs: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return {
         "count": len(packs),
         "pack_ids": sorted(str(p.get("id", "")) for p in packs if p.get("id")),
         "categories": sorted({str(p.get("category", "")) for p in packs if p.get("category")}),
+        "gear_counts": summarize_pack_gears(packs),
     }
 
 
@@ -167,12 +233,20 @@ def _cmd_list(args: argparse.Namespace) -> int:
         )
         print(text)
         return 0
+    gear_counts = summarize_pack_gears(packs)
     lines = [
         f"{p['id']} [{p['category']}] ({p['cost_tier']}) - {p['description']}"
         for p in packs
     ]
-    text = "\n".join(lines) if lines else "No SmartScript packs found."
-    _emit({"ok": True, "count": len(packs), "packs": packs}, as_json=bool(args.json), text=text)
+    if lines:
+        text = "\n".join([*lines, _format_gear_summary(gear_counts)])
+    else:
+        text = "No SmartScript packs found."
+    _emit(
+        {"ok": True, "count": len(packs), "gear_summary": gear_counts, "packs": packs},
+        as_json=bool(args.json),
+        text=text,
+    )
     return 0
 
 
@@ -226,13 +300,16 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         err = {"ok": False, "error": str(exc)}
         _emit(err, as_json=bool(args.json), text=f"error: {exc}")
         return 1
+    gears = _extract_pack_gears(spec)
+    gear_text = ", ".join(f"{g} ({_GEAR_LABELS[g]})" for g in gears)
     text = (
         f"{spec['id']} ({spec['name']}) [{spec['category']}]\n"
         f"Description: {spec['description']}\n"
+        f"Gears: {gear_text}\n"
         f"Entrypoint: {spec.get('entrypoint') or 'none'} (callable={spec['callable_available']})\n"
         f"Example: {spec['example_cli']}"
     )
-    _emit({"ok": True, "pack": spec}, as_json=bool(args.json), text=text)
+    _emit({"ok": True, "gears": gears, "pack": spec}, as_json=bool(args.json), text=text)
     return 0
 
 

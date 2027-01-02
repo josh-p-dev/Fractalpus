@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib
+import importlib.metadata
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +40,290 @@ _CONSENT_BYPASS_FLAGS: tuple[str, ...] = (
     "federation_opt_in",
     "skip_consent",
 )
+
+MIN_PQC_DEPOT_VERSION: tuple[int, int, int] = (0, 29, 0)
+MIN_PQC_DEPOT_VERSION_STR: str = "0.29.0"
+DEPOT_INSTALL_HINT: str = 'pip install "smartscript-depot>=0.29.0"'
+DEPOT_UPGRADE_HINT: str = 'pip install --upgrade "smartscript-depot>=0.29.0"'
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[a-zA-Z0-9._+-]*)?$")
+
+
+def _parse_semver(raw: str | None) -> tuple[int, int, int] | None:
+    """Parse a semver-like version string into ``(major, minor, patch)``."""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    match = _SEMVER_RE.match(cleaned)
+    if not match:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor, patch)
+
+
+def _default_depot_cache_dir() -> Path:
+    return Path.home() / ".cache" / "smartscript-depot"
+
+
+def _check_cache_health(cache_dir: str | Path | None = None) -> dict[str, Any]:
+    path = Path(cache_dir).expanduser() if cache_dir else _default_depot_cache_dir()
+    try:
+        exists = path.exists()
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": str(path),
+            "exists": False,
+            "is_dir": False,
+            "readable": False,
+            "error": str(exc),
+        }
+
+    if not exists:
+        return {
+            "ok": True,
+            "path": str(path),
+            "exists": False,
+            "is_dir": False,
+            "readable": False,
+            "error": None,
+        }
+
+    try:
+        is_dir = path.is_dir()
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": str(path),
+            "exists": True,
+            "is_dir": False,
+            "readable": False,
+            "error": str(exc),
+        }
+
+    if not is_dir:
+        return {
+            "ok": False,
+            "path": str(path),
+            "exists": True,
+            "is_dir": False,
+            "readable": False,
+            "error": "cache path exists and is not a directory",
+        }
+
+    try:
+        if not os.access(path, os.R_OK):
+            raise PermissionError(f"cache directory is not readable: {path}")
+        next(path.iterdir(), None)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": str(path),
+            "exists": True,
+            "is_dir": True,
+            "readable": False,
+            "error": str(exc),
+        }
+
+    return {
+        "ok": True,
+        "path": str(path),
+        "exists": True,
+        "is_dir": True,
+        "readable": True,
+        "error": None,
+    }
+
+
+def _check_pqc_envelope() -> dict[str, Any]:
+    try:
+        mod = importlib.import_module("smartscript_depot.verification.pqc_envelope")
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    has_envelope = hasattr(mod, "PackEnvelopeV2")
+    has_verify = callable(getattr(mod, "verify_pack_envelope", None))
+    missing: list[str] = []
+    if not has_envelope:
+        missing.append("PackEnvelopeV2")
+    if not has_verify:
+        missing.append("verify_pack_envelope")
+
+    digest_algs = getattr(mod, "APPROVED_DIGEST_ALGS", None)
+    sig_algs = getattr(mod, "APPROVED_SIGNATURE_ALGS", None)
+    sha384_in_algs: bool | None = None
+    slh_dsa_in_algs: bool | None = None
+
+    if digest_algs is not None:
+        normalized_digests = {str(a).lower().replace("-", "") for a in digest_algs}
+        sha384_in_algs = "sha384" in normalized_digests
+        if not sha384_in_algs:
+            missing.append("APPROVED_DIGEST_ALGS[sha384]")
+
+    if sig_algs is not None:
+        normalized_sigs = {str(a).lower().replace("_", "-") for a in sig_algs}
+        slh_dsa_in_algs = any("slh-dsa" in s for s in normalized_sigs)
+        if not slh_dsa_in_algs:
+            missing.append("APPROVED_SIGNATURE_ALGS[SLH-DSA]")
+
+    return {
+        "ok": not missing,
+        "has_pack_envelope_v2": has_envelope,
+        "has_verify_pack_envelope": has_verify,
+        "sha384_approved": sha384_in_algs,
+        "slh_dsa_approved": slh_dsa_in_algs,
+        "missing": missing,
+        "error": f"missing pqc_envelope symbols: {', '.join(missing)}" if missing else None,
+    }
+
+
+def _check_pqc_slh_dsa() -> dict[str, Any]:
+    try:
+        mod = importlib.import_module("smartscript_depot.verification.pqc_slh_dsa")
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    params = getattr(mod, "SUPPORTED_SLH_DSA_PARAMS", None)
+    has_sign = callable(getattr(mod, "sign", None))
+    has_verify = callable(getattr(mod, "verify", None))
+    has_params = bool(params)
+    missing: list[str] = []
+    if not has_params:
+        missing.append("SUPPORTED_SLH_DSA_PARAMS")
+    if not has_sign:
+        missing.append("sign")
+    if not has_verify:
+        missing.append("verify")
+
+    return {
+        "ok": not missing,
+        "supported_params": sorted(str(p) for p in params) if has_params else [],
+        "has_sign": has_sign,
+        "has_verify": has_verify,
+        "missing": missing,
+        "error": f"missing pqc_slh_dsa symbols: {', '.join(missing)}" if missing else None,
+    }
+
+
+def probe_depot_doctor(cache_dir: str | Path | None = None) -> dict[str, Any]:
+    """Run offline PQC readiness checks for ``smartscript-depot >= 0.29.0``."""
+    try:
+        sha384_digest = hashlib.sha384(b"fractalpus-depot-doctor").digest()
+        sha384_ready = len(sha384_digest) == 48
+        sha384_check: dict[str, Any] = {
+            "ok": sha384_ready,
+            "digest_bytes": len(sha384_digest),
+            "error": None if sha384_ready else f"unexpected sha384 digest length: {len(sha384_digest)}",
+        }
+    except (AttributeError, TypeError, ValueError, OSError) as exc:
+        sha384_ready = False
+        sha384_check = {"ok": False, "digest_bytes": 0, "error": f"{type(exc).__name__}: {exc}"}
+
+    version: str | None = None
+    installed = False
+    error: str | None = None
+    hint: str | None = None
+
+    try:
+        version = importlib.metadata.version("smartscript-depot")
+        installed = True
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        try:
+            mod = importlib.import_module("smartscript_depot")
+            installed = True
+            raw_ver = getattr(mod, "__version__", None)
+            version = str(raw_ver) if raw_ver is not None else None
+        except (ImportError, OSError, RuntimeError, ValueError):
+            installed = False
+
+    parsed_version = _parse_semver(version) if installed else None
+    if not installed:
+        version_ok = False
+        hint = DEPOT_INSTALL_HINT
+        error = f"smartscript-depot is not installed (requires >={MIN_PQC_DEPOT_VERSION_STR})"
+        envelope_check: dict[str, Any] = {"ok": False, "skipped": True, "error": "smartscript-depot not installed"}
+        slh_dsa_check: dict[str, Any] = {"ok": False, "skipped": True, "error": "smartscript-depot not installed"}
+    else:
+        if parsed_version is None:
+            version_ok = False
+            hint = DEPOT_UPGRADE_HINT
+            error = f"unparseable smartscript-depot version: {version!r}"
+        elif parsed_version < MIN_PQC_DEPOT_VERSION:
+            version_ok = False
+            hint = DEPOT_UPGRADE_HINT
+            error = f"smartscript-depot {version} is older than required {MIN_PQC_DEPOT_VERSION_STR}"
+        else:
+            version_ok = True
+
+        envelope_check = _check_pqc_envelope()
+        slh_dsa_check = _check_pqc_slh_dsa()
+
+    fips_205_ready = bool(envelope_check.get("ok") and slh_dsa_check.get("ok"))
+    pqc_ready = bool(sha384_ready and envelope_check.get("ok") and slh_dsa_check.get("ok"))
+    cache_check = _check_cache_health(cache_dir)
+
+    if error is None:
+        if not sha384_ready:
+            error = sha384_check.get("error")
+        elif not envelope_check.get("ok"):
+            error = envelope_check.get("error")
+            hint = hint or DEPOT_UPGRADE_HINT
+        elif not slh_dsa_check.get("ok"):
+            error = slh_dsa_check.get("error")
+            hint = hint or DEPOT_UPGRADE_HINT
+        elif not cache_check.get("ok"):
+            error = cache_check.get("error")
+
+    ok = bool(installed and version_ok and pqc_ready and fips_205_ready and sha384_ready and cache_check["ok"])
+    return {
+        "ok": ok,
+        "installed": installed,
+        "version": version,
+        "min_version": MIN_PQC_DEPOT_VERSION_STR,
+        "version_ok": version_ok,
+        "pqc_ready": pqc_ready,
+        "fips_205_ready": fips_205_ready,
+        "sha384_ready": sha384_ready,
+        "cache": cache_check,
+        "checks": {
+            "sha384": sha384_check,
+            "pqc_envelope": envelope_check,
+            "pqc_slh_dsa": slh_dsa_check,
+            "cache": cache_check,
+        },
+        "hint": hint,
+        "error": error,
+    }
+
+
+def _format_human_doctor(result: dict[str, Any]) -> str:
+    ok = bool(result.get("ok"))
+    installed = bool(result.get("installed"))
+    version = result.get("version") or "missing"
+    min_version = result.get("min_version") or MIN_PQC_DEPOT_VERSION_STR
+    status_label = "healthy" if ok else "unhealthy"
+    lines = [
+        f"depot doctor: {status_label} (installed={installed}, version={version}, min_version={min_version})",
+        (
+            f"readiness: pqc_ready={bool(result.get('pqc_ready'))} "
+            f"fips_205_ready={bool(result.get('fips_205_ready'))} "
+            f"sha384_ready={bool(result.get('sha384_ready'))}"
+        ),
+    ]
+    cache = result.get("cache")
+    if isinstance(cache, dict):
+        lines.append(
+            f"cache: path={cache.get('path')} exists={bool(cache.get('exists'))} "
+            f"readable={bool(cache.get('readable'))} ok={bool(cache.get('ok'))}"
+        )
+    if result.get("hint"):
+        lines.append(f"hint: {result['hint']}")
+    if result.get("error"):
+        lines.append(f"error: {result['error']}")
+    return "\n".join(lines)
 
 
 def _format_human_status(result: dict[str, Any]) -> list[str]:
@@ -333,6 +622,14 @@ def cmd_depot(args: argparse.Namespace) -> int:
     if action == "package-contribution":
         return _handle_package_contribution(args, as_json=as_json)
 
+    if action == "doctor":
+        result = probe_depot_doctor(cache_dir=getattr(args, "cache_dir", None))
+        if as_json:
+            print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        else:
+            print(_format_human_doctor(result))
+        return 0 if result.get("ok") else 1
+
     rc = 0
     if action == "status":
         result = probe_depot_capabilities()
@@ -416,6 +713,14 @@ def register_parser(
     )
     p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
     p_status.set_defaults(func=cmd_depot, depot_command="status")
+
+    p_doctor = depot_sub.add_parser(
+        "doctor",
+        help="Check offline Smartscript-Depot >=0.29.0 PQC (FIPS 205 / SHA-384) readiness.",
+    )
+    p_doctor.add_argument("--cache-dir", default=None, help="Optional local depot cache directory to inspect.")
+    p_doctor.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
+    p_doctor.set_defaults(func=cmd_depot, depot_command="doctor")
 
     p_list = depot_sub.add_parser(
         "list",

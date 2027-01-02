@@ -1039,11 +1039,6 @@ def evict_disguised_native_binaries(
     }
 
 
-from fractalpus.upgrade_cells import (
-    shadow_eviction_parity_verifier as _shadow_eviction_parity_verifier,
-)
-
-
 def verify_shadow_eviction_parity(
     plugins_dir: Path | str,
     *,
@@ -1061,6 +1056,10 @@ def verify_shadow_eviction_parity(
     shim_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Delegate shadow eviction parity verification and SHA-384 receipt emission."""
+    from fractalpus.upgrade_cells import (
+        shadow_eviction_parity_verifier as _shadow_eviction_parity_verifier,
+    )
+
     resolved_shim_names = (
         _shadow_eviction_parity_verifier.DEFAULT_SHIM_NAMES
         if shim_names is None

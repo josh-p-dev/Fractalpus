@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import math  # noqa: F401
 import os
 import pathlib
 import random
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -15,9 +17,15 @@ import urllib.request  # noqa: F401
 from datetime import datetime, timedelta, timezone  # noqa: F401
 from typing import Any
 
-from . import _deps
-
 _LAZY_CONFIG_LOCK = threading.RLock()
+
+
+def _get_deps() -> Any:
+    """Lazily resolve ``fractalpus.bus_cells._deps`` without top-level package cycles."""
+    mod = sys.modules.get("fractalpus.bus_cells._deps")
+    if mod is not None:
+        return mod
+    return importlib.import_module("fractalpus.bus_cells._deps")
 
 
 def _shared_dep(name: str) -> Any:
@@ -25,7 +33,7 @@ def _shared_dep(name: str) -> Any:
     mod_globals = globals()
     if name in mod_globals:
         return mod_globals[name]
-    return getattr(_deps, name)
+    return getattr(_get_deps(), name)
 
 _ORG_BUS_MOD: Any | None = None
 
@@ -485,10 +493,10 @@ def __getattr__(name: str) -> Any:
     try:
         # Forward dynamically to _deps without caching in _shared.__dict__ so
         # monkeypatch.setattr(_deps, ...) is always visible through _shared.
-        return getattr(_deps, name)
+        return getattr(_get_deps(), name)
     except AttributeError as exc:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY_CONFIG_ATTRS) | set(dir(_deps)))
+    return sorted(set(globals()) | set(_LAZY_CONFIG_ATTRS) | set(dir(_get_deps())))

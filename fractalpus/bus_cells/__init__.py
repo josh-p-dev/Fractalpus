@@ -16,14 +16,20 @@ import threading
 from types import ModuleType
 from typing import Any
 
-from ._shared import get_org_bus, set_org_bus_module
-
+_SHARED_EXPORTS: frozenset[str] = frozenset({"get_org_bus", "set_org_bus_module"})
 _CELLS_DIR = pathlib.Path(__file__).resolve().parent
 _CELL_LOCK = threading.RLock()
 _LOADED_CELLS: dict[str, ModuleType] = {}
 _SYMBOL_INDEX: dict[str, str] | None = None
 _SHARED_SYMBOLS: set[str] | None = None
 _REGISTER_CELLS: list[str] | None = None
+
+
+def _get_shared_module() -> ModuleType:
+    """Lazily import ``fractalpus.bus_cells._shared`` without top-level package cycles."""
+    import fractalpus.bus_cells._shared as shared_mod
+
+    return shared_mod
 
 __all__ = [
     "discover_cell_names",
@@ -125,7 +131,7 @@ def load_cell(stem: str) -> ModuleType:
             raise ImportError(f"Bus cell not found: {cell_path}")
         try:
             mod = importlib.import_module(f".{stem}", package=__name__)
-        except Exception:
+        except Exception:  # noqa: BLE001 — fallback to direct file spec loader
             spec = importlib.util.spec_from_file_location(full_name, str(cell_path))
             if spec is None or spec.loader is None:
                 raise ImportError(f"Cannot load bus cell {full_name} from {cell_path}")
@@ -142,9 +148,10 @@ def load_cell(stem: str) -> ModuleType:
 
 def register_all_bus_cell_commands(subparsers: Any, org_bus_mod: Any = None) -> list[str]:
     """Call ``register_subparser(subparsers, org_bus_mod)`` on every cell that defines it."""
+    shared = _get_shared_module()
     with _CELL_LOCK:
         if org_bus_mod is not None:
-            set_org_bus_module(org_bus_mod)
+            shared.set_org_bus_module(org_bus_mod)
         _ensure_index()
         stems = list(_REGISTER_CELLS or [])
     registered: list[str] = []
@@ -152,7 +159,7 @@ def register_all_bus_cell_commands(subparsers: Any, org_bus_mod: Any = None) -> 
         mod = load_cell(stem)
         fn = getattr(mod, "register_subparser", None)
         if callable(fn):
-            fn(subparsers, org_bus_mod if org_bus_mod is not None else get_org_bus())
+            fn(subparsers, org_bus_mod if org_bus_mod is not None else shared.get_org_bus())
             registered.append(stem)
     return registered
 
@@ -160,10 +167,9 @@ def register_all_bus_cell_commands(subparsers: Any, org_bus_mod: Any = None) -> 
 def resolve_symbol(name: str) -> Any:
     """Resolve ``name`` from ``_shared`` or the owning cell via the lazy AST index."""
     if name in _ensure_shared_symbols():
-        from . import _shared
-
-        if hasattr(_shared, name):
-            return getattr(_shared, name)
+        shared = _get_shared_module()
+        if hasattr(shared, name):
+            return getattr(shared, name)
     index = _ensure_index()
     stem = index.get(name)
     if stem is not None:
@@ -178,3 +184,13 @@ def list_exported_symbols() -> list[str]:
     names = set(_ensure_index().keys())
     names.update(_ensure_shared_symbols())
     return sorted(names)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SHARED_EXPORTS:
+        return getattr(_get_shared_module(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

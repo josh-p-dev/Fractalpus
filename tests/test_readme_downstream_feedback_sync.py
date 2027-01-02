@@ -93,7 +93,8 @@ def test_readme_includes_downstream_feedback_section_and_prompt_block() -> None:
     assert prompt_blocks, "Expected a copy-pasteable ```text ... ``` Downstream L0 Prompt Block"
 
     prompt_text = prompt_blocks[0]
-    assert "[feedback](slashCommand;feedback)" in prompt_text
+    assert "/feedback" in prompt_text
+    assert "slashCommand;" not in prompt_text
     assert ".ops/feedback/" in prompt_text
     assert VERBATIM_CONSENT_PHRASE in prompt_text
 

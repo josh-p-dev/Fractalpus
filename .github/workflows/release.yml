@@ -1276,9 +1276,176 @@ jobs:
           path: dist-native/fractalpus-native*
           if-no-files-found: error
 
+  verify-windows-live-install-upgrade:
+    name: Verify Windows Live Install, Upgrade & Selftest Gate
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - name: Checkout tag ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Verify core selftests (Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B scripts/gh_board.py --self-test
+          python -B hooks/guard_universal_safety.py --self-test
+
+      - name: Install build tooling
+        shell: bash
+        run: python -B -m pip install build "setuptools>=77.0.3" wheel
+
+      - name: Build wheel for Windows live gate
+        shell: bash
+        run: python -m build --wheel --outdir dist
+
+      - name: Live Windows isolated-venv install, doctor & NTFS swap timing gate
+        shell: bash
+        env:
+          VERSION: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python -B - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+          import time
+          import venv
+
+          raw_tag = os.environ["VERSION"].strip()
+          version = raw_tag[1:] if raw_tag.startswith("v") else raw_tag
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found: {wheels}"
+          whl_path = wheels[0].resolve()
+
+          with tempfile.TemporaryDirectory(prefix="fractalpus-win-live-gate-") as tmp:
+              tmp_root = pathlib.Path(tmp)
+              venv_dir = tmp_root / "venv"
+              empty_cwd = tmp_root / "empty_cwd"
+              tmp_plugins = tmp_root / "plugins"
+              tmp_repo = tmp_root / "sample_repo"
+              empty_cwd.mkdir()
+              tmp_plugins.mkdir()
+              tmp_repo.mkdir()
+
+              venv.EnvBuilder(with_pip=True).create(venv_dir)
+              vpy = venv_dir / "Scripts" / "python.exe"
+              vcli = venv_dir / "Scripts" / "fractalpus.exe"
+
+              subprocess.run(
+                  [str(vpy), "-m", "pip", "install", "--no-deps", str(whl_path)],
+                  cwd=str(empty_cwd),
+                  check=True,
+              )
+
+              env = os.environ.copy()
+              env.pop("FRACTALPUS_ROOT", None)
+              env.pop("PLUGIN_ROOT", None)
+              env.pop("PYTHONPATH", None)
+
+              # 1. Timed copy install (< 10.0s)
+              target = tmp_plugins / "fractalpus"
+              t0 = time.perf_counter()
+              inst_proc = subprocess.run(
+                  [str(vcli), "install", "--mode", "copy", "--target", str(target), "--force"],
+                  cwd=str(empty_cwd),
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              install_elapsed = time.perf_counter() - t0
+              print(f"TIMING: install --mode copy elapsed={install_elapsed:.3f}s rc={inst_proc.returncode}")
+              assert inst_proc.returncode == 0, (
+                  f"install --mode copy failed (rc={inst_proc.returncode}): "
+                  f"stdout={inst_proc.stdout!r}, stderr={inst_proc.stderr!r}"
+              )
+              assert install_elapsed < 10.0, (
+                  f"install --mode copy exceeded 10.0s budget: {install_elapsed:.3f}s"
+              )
+              assert (target / "plugin.json").is_file(), f"Missing plugin.json: {target / 'plugin.json'}"
+              assert (target / "hooks.json").is_file(), f"Missing hooks.json: {target / 'hooks.json'}"
+
+              # 2. init + doctor --json (ok == True)
+              subprocess.run([str(vcli), "init", str(tmp_repo)], cwd=str(empty_cwd), env=env, check=True)
+              doc_proc = subprocess.run(
+                  [str(vcli), "doctor", "--repo", str(tmp_repo), "--plugins-dir", str(tmp_plugins), "--json"],
+                  cwd=str(empty_cwd),
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert doc_proc.returncode == 0, (
+                  f"doctor exited {doc_proc.returncode}: "
+                  f"stdout={doc_proc.stdout!r}, stderr={doc_proc.stderr!r}"
+              )
+              report = json.loads(doc_proc.stdout)
+              assert report.get("ok") is True, f"doctor failed: {report}"
+              print(f"OK: isolated-venv install ({install_elapsed:.3f}s) and doctor passed for {version}")
+
+              # 3. Realistic NTFS target upgrade / _robocopy_mirror + stage=swap (< 2.0s)
+              ntfs_script = (
+                  "import json, pathlib, tempfile, time\n"
+                  "from fractalpus.plugin_recovery import _robocopy_mirror, activate_staged_plugin\n"
+                  "with tempfile.TemporaryDirectory(prefix='fractalpus-ntfs-swap-') as d:\n"
+                  "    base = pathlib.Path(d)\n"
+                  "    live = base / 'live' / 'fractalpus'\n"
+                  "    staged = base / 'staged' / 'fractalpus'\n"
+                  "    live.mkdir(parents=True)\n"
+                  "    staged.mkdir(parents=True)\n"
+                  "    (live / 'plugin.json').write_text(json.dumps({'name': 'fractalpus', 'version': 'prev'}), encoding='utf-8')\n"
+                  "    (staged / 'plugin.json').write_text(json.dumps({'name': 'fractalpus', 'version': 'next'}), encoding='utf-8')\n"
+                  "    for rel in ('.git/objects', '__pycache__', 'build/lib'):\n"
+                  "        p = live / rel\n"
+                  "        p.mkdir(parents=True, exist_ok=True)\n"
+                  "        (p / 'seed.bin').write_bytes(b'x' * 4096)\n"
+                  "    mirror_dst = base / 'mirror_dst'\n"
+                  "    rc = _robocopy_mirror(live, mirror_dst)\n"
+                  "    assert 0 <= rc < 8, f'unexpected robocopy rc={rc}'\n"
+                  "    for excluded in ('.git', '__pycache__', 'build'):\n"
+                  "        assert not (mirror_dst / excluded).exists(), f'excluded dir leaked: {excluded}'\n"
+                  "    assert (mirror_dst / 'plugin.json').is_file(), 'missing plugin.json in mirror_dst'\n"
+                  "    t0 = time.perf_counter()\n"
+                  "    strategy = activate_staged_plugin(staged, live, lambda p: (p / 'plugin.json').is_file(), verify_live_before_swap=False)\n"
+                  "    swap_elapsed = time.perf_counter() - t0\n"
+                  "    print(f'TIMING: stage=swap elapsed={swap_elapsed:.3f}s strategy={strategy} robocopy_rc={rc}')\n"
+                  "    assert swap_elapsed < 2.0, f'stage=swap exceeded 2.0s budget: {swap_elapsed:.3f}s'\n"
+                  "    assert (live / 'plugin.json').is_file(), 'missing plugin.json after swap'\n"
+              )
+              swap_proc = subprocess.run(
+                  [str(vpy), "-B", "-c", ntfs_script],
+                  cwd=str(empty_cwd),
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if swap_proc.stdout:
+                  print(swap_proc.stdout.strip())
+              if swap_proc.stderr:
+                  print(swap_proc.stderr.strip())
+              assert swap_proc.returncode == 0, f"NTFS _robocopy_mirror + stage=swap gate failed (rc={swap_proc.returncode})"
+              print("OK: Windows NTFS _robocopy_mirror + stage=swap gate passed (< 2.0s)")
+          PY
+
   release:
     name: Build, Verify & Publish Release
-    needs: [build-ghost-hands-windows, build-ghost-hands-macos, build-ghost-hands-linux, build-native-blood]
+    needs: [build-ghost-hands-windows, build-ghost-hands-macos, build-ghost-hands-linux, build-native-blood, verify-windows-live-install-upgrade]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -1342,6 +1509,12 @@ jobs:
                   fh.write(f"version={version}\n")
           print(f"OK: tag={raw_tag} matches pyproject.toml and plugin.json ({version})")
           PY
+
+      - name: Verify core selftests before publish
+        run: |
+          set -euo pipefail
+          python -B scripts/gh_board.py --self-test
+          python -B hooks/guard_universal_safety.py --self-test
 
       - name: Fast security & leak scan
         run: |

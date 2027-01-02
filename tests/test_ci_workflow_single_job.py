@@ -103,7 +103,33 @@ def test_ci_workflow_pr_gate_avoids_doc_sync_cement_and_uses_diff_scoped_guards(
 
     assert len(anti_theater_steps) == 1
     at_flags = _extract_python_script_flags(anti_theater_steps[0].get("run") or "", "scripts/anti_theater_guard.py")
-    assert {"--diff-base", "--skip-organ-wiring"}.issubset(at_flags)
+    assert {"--diff-base", "--strict"}.issubset(at_flags)
+
+
+def test_ci_workflow_runs_core_selftests_on_pull_requests() -> None:
+    parsed = _load_workflow("ci.yml")
+    steps = (parsed.get("jobs") or {}).get("fast-gate", {}).get("steps") or []
+    assert steps
+
+    selftest_scripts = (
+        "scripts/gh_board.py",
+        "hooks/guard_universal_safety.py",
+    )
+    for script in selftest_scripts:
+        matching_steps = [
+            step
+            for step in steps
+            if isinstance(step, dict)
+            and "--self-test" in _extract_python_script_flags(step.get("run") or "", script)
+        ]
+        assert matching_steps, f"{script} --self-test missing from ci.yml"
+        non_pr_only = [
+            step
+            for step in matching_steps
+            if "github.event_name != 'pull_request'" in (step.get("if") or "")
+            and "||" not in (step.get("if") or "")
+        ]
+        assert not non_pr_only, f"{script} --self-test must not be restricted to non-PR events"
 
 
 def test_oss_shield_workflow_has_no_pull_request_trigger() -> None:

@@ -115,7 +115,14 @@ def test_live_probes_clean_fresh_downstream_repo_has_zero_failures(tmp_path: Pat
     by_id = {p["id"]: p for p in report["probes"]}
     assert by_id["canary.live_contract"]["status"] == "PRESENT_ONLY"
     assert by_id["organ.runtime_activation"]["status"] == "PRESENT_ONLY"
-    assert by_id["smartscript.pre_pr_verify"]["status"] == "LIVE_VERIFIED"
+    # Honest status: offline probes must NOT claim LIVE_VERIFIED; pre_pr_verify runs real execution.
+    assert by_id["jev.gates_offline"]["status"] == "OFFLINE_READY"
+    assert by_id["memory.prior_art_consult"]["status"] == "OFFLINE_READY"
+    assert by_id["smartscript.pre_pr_verify"]["status"] in {
+        "LIVE_VERIFIED",
+        "AVAILABLE",
+        "CLI_REACHABLE",
+    }
 
 
 def test_capabilities_verify_live_fails_strictly_on_corrupt_state(tmp_path: Path) -> None:

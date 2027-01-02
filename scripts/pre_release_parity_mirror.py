@@ -11,7 +11,7 @@ def _ensure_repo_on_sys_path() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     repo_str = str(repo_root)
     if repo_str not in sys.path:
-        sys.path.insert(0, repo_str)
+        sys.path = [repo_str, *sys.path]
 
 
 def main(argv: list[str] | None = None) -> int:

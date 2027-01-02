@@ -27,9 +27,13 @@ from . import glob_reservation_cell as grc
 
 
 def _ensure_org_bus_bound() -> None:
-    """Ensure ``scripts.org_bus`` is imported so ``bus_cells._shared.get_org_bus()`` is bound."""
+    """Ensure ``scripts.org_bus`` is loaded so ``bus_cells._shared.get_org_bus()`` is bound."""
     if grc.get_org_bus() is None:
-        import scripts.org_bus  # noqa: F401
+        from fractalpus._paths import load_plugin_script
+
+        mod = load_plugin_script("org_bus")
+        if grc.get_org_bus() is None:
+            grc.set_org_bus_module(mod)
 
 
 def compute_fencing_receipt_sha384(summary: dict[str, Any]) -> str:

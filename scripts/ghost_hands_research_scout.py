@@ -76,7 +76,7 @@ if __package__ == "scripts":
     )
 else:
     if str(_SCRIPTS_DIR) not in sys.path:
-        sys.path.insert(0, str(_SCRIPTS_DIR))
+        sys.path = [str(_SCRIPTS_DIR), *sys.path]
     from ghost_hands_scout_cells import (
         DEFAULT_BROWSER_SOURCE_RAM_MB,
         DEFAULT_CACHE_TTL_S,

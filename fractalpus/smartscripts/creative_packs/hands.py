@@ -7,6 +7,7 @@ Provides four composable runners:
 - ``hands/browser-research-swarm``
 """
 
+# cli-only-intentional: reason=On-demand user-invoked SmartScript pack dispatched via fractalpus smartscripts run / fractalpus.commands expiry=2027-07-01
 from __future__ import annotations
 
 import contextlib
@@ -16,11 +17,13 @@ import json
 import re
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from .redteam import BROWSER_INJECTION_PATTERNS
 
@@ -385,14 +388,57 @@ def _resolve_html_input(
     return "", "none", repo
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _fetch_url_html(
+    url: str,
+    timeout_s: float = 10.0,
+) -> tuple[str, int | None, dict[str, str], int, str]:
+    """Perform a real read-only HTTP GET and return (text, status, headers, bytes, error)."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return "", None, {}, 0, f"Invalid HTTP(S) URL: {url}"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "fractalpus-live-app-qa/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.5, float(timeout_s))) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = resp.getcode()
+            raw = resp.read(_MAX_HTML_BYTES)
+            headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            text = raw.decode("utf-8", errors="replace")
+            return text, int(status) if status is not None else None, headers, len(raw), ""
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read(_MAX_HTML_BYTES)
+        except OSError:
+            raw = b""
+        headers = {str(k).lower(): str(v) for k, v in exc.headers.items()} if exc.headers else {}
+        text = raw.decode("utf-8", errors="replace")
+        return text, int(exc.code), headers, len(raw), f"HTTP {exc.code}: {exc.reason}"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return "", None, {}, 0, f"{type(exc).__name__}: {exc}"
+
+
 def run_live_app_qa(
     repo_root: str | Path = ".",
     app_url: str | None = None,
     html_snapshot: str | None = None,
     checks: list[str] | tuple[str, ...] | None = None,
     upstream_ports: dict[str, Any] | None = None,
+    timeout_s: float = 10.0,
 ) -> dict[str, Any]:
-    """Inspect an app HTML snapshot using stdlib HTMLParser and emit a Ghost Hands QA plan."""
+    """Inspect an app URL (real HTTP GET) or explicit/local HTML snapshot honestly."""
     t0 = time.monotonic()
     repo = _safe_repo_path(repo_root)
     checks_run = (
@@ -402,10 +448,40 @@ def run_live_app_qa(
     )
     active_checks = set(checks_run)
 
-    html_text, source_desc, base_dir = _resolve_html_input(
-        repo, html_snapshot, upstream_ports
-    )
-    byte_length = len(html_text.encode("utf-8", errors="replace"))
+    url_str = str(app_url).strip() if app_url is not None and str(app_url).strip() else None
+    http_requests_made = 0
+    http_status: int | None = None
+    http_headers: dict[str, str] = {}
+    fetch_error = ""
+    target_reached = False
+    scope = "none"
+    unverified_remaining: list[str] = ["interactive_ui_flows", "client_side_js_execution"]
+    local_only = True
+
+    if url_str is not None:
+        http_requests_made = 1
+        scope = "http_fetch_only"
+        local_only = _is_loopback_url(url_str)
+        html_text, http_status, http_headers, byte_length, fetch_error = _fetch_url_html(
+            url_str,
+            timeout_s=timeout_s,
+        )
+        source_desc = url_str
+        base_dir = None
+        target_reached = http_status is not None and 200 <= http_status < 400 and not fetch_error
+    else:
+        html_text, source_desc, base_dir = _resolve_html_input(
+            repo, html_snapshot, upstream_ports
+        )
+        byte_length = len(html_text.encode("utf-8", errors="replace"))
+        if source_desc != "none" and byte_length > 0:
+            scope = "local_snapshot"
+            target_reached = True
+        else:
+            scope = "none"
+            target_reached = False
+            unverified_remaining.insert(0, "html_source_missing")
+
     html_sha256 = _sha256_text(html_text)
 
     parser = _DomQaParser()
@@ -416,11 +492,21 @@ def run_live_app_qa(
 
     issues: list[dict[str, str]] = []
 
-    if source_desc == "none":
+    if url_str is not None and not target_reached:
+        issues.append(
+            {
+                "category": "http",
+                "severity": "error",
+                "code": "http_target_unreachable" if http_status is None else f"http_status_{http_status}",
+                "message": fetch_error or f"Target URL returned HTTP {http_status}.",
+                "target": url_str,
+            }
+        )
+    elif source_desc == "none":
         issues.append(
             {
                 "category": "dom",
-                "severity": "info",
+                "severity": "error",
                 "code": "no_html_source",
                 "message": "No HTML snapshot or local .html/.htm file was discovered.",
                 "target": str(repo),
@@ -677,10 +763,15 @@ def run_live_app_qa(
     }
 
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    surface = "http_fetch" if url_str is not None else ("local_snapshot" if scope == "local_snapshot" else "none")
+    mode = "http_fetch_only" if url_str is not None else scope
+    ok = bool(target_reached and byte_length > 0)
+
     qa_plan = {
-        "surface": "ghost_hands_isolated",
-        "mode": "isolated_browser_tab_group" if app_url else "local_snapshot",
-        "target": app_url or source_desc,
+        "surface": surface,
+        "scope": scope,
+        "mode": mode,
+        "target": url_str or source_desc,
         "checks": checks_run,
         "viewports": [
             {"name": "desktop", "width": 1440, "height": 900},
@@ -690,14 +781,22 @@ def run_live_app_qa(
         "privacy_note": (
             "All Ghost Hands browser/desktop captures stay strictly local outside git."
         ),
-        "local_only": True,
+        "local_only": local_only,
     }
 
     receipt = {
         "pack_id": "hands/live-app-qa",
-        "surface": "ghost_hands_isolated",
-        "local_only": True,
-        "app_url": app_url,
+        "surface": surface,
+        "scope": scope,
+        "local_only": local_only,
+        "app_url": url_str,
+        "target_reached": target_reached,
+        "http_requests_made": http_requests_made,
+        "http_status": http_status,
+        "http_headers": http_headers,
+        "bytes_inspected": byte_length,
+        "fetch_error": fetch_error,
+        "unverified_remaining": unverified_remaining,
         "issue_count": len(issues),
         "severity_counts": dict(severity_counts),
         "qa_plan": qa_plan,
@@ -706,15 +805,22 @@ def run_live_app_qa(
     }
 
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "hands/live-app-qa",
         "cost_tier": "s0_deterministic",
+        "target_reached": target_reached,
+        "http_requests_made": http_requests_made,
+        "http_status": http_status,
+        "bytes_inspected": byte_length,
+        "scope": scope,
+        "unverified_remaining": unverified_remaining,
         "ports": {
             "VisualDiff": visual_diff,
             "ArtifactReceipt": receipt,
         },
         "summary": (
-            f"Live App QA scanned {byte_length} bytes from {source_desc}: "
+            f"Live App QA ({scope}) inspected {byte_length} bytes from {source_desc} "
+            f"(target_reached={target_reached}, http_requests_made={http_requests_made}): "
             f"{len(issues)} issues ({severity_counts['error']} error, "
             f"{severity_counts['warning']} warning, {severity_counts['info']} info)."
         ),
@@ -1057,10 +1163,14 @@ def run_before_after_visual_pr(
             if local_cand.exists() and local_cand.is_file():
                 resolved_after = _read_text_safe(local_cand)
 
+    synthesized_before = False
+    synthesized_after = False
     if resolved_before is None:
         resolved_before = _synthesize_preview_html("Before", base_ref, diff_files, git_stat)
+        synthesized_before = True
     if resolved_after is None:
         resolved_after = _synthesize_preview_html("After", head_ref, diff_files, git_stat)
+        synthesized_after = True
 
     before_res = run_live_app_qa(repo_root=repo, html_snapshot=resolved_before)
     after_res = run_live_app_qa(repo_root=repo, html_snapshot=resolved_after)
@@ -1176,10 +1286,30 @@ def run_before_after_visual_pr(
         "sha256": report_sha,
     }
 
+    has_real_target = bool(
+        diff_files
+        or target_html_rel
+        or not (synthesized_before and synthesized_after)
+    )
+    ok = bool(has_real_target and before_res["ok"] and after_res["ok"])
+    scope = (
+        "local_html_diff"
+        if not (synthesized_before and synthesized_after)
+        else ("git_diff_preview" if diff_files else "none")
+    )
+    unverified_remaining = ["visual_pixel_rendering", "interactive_ui_flows"]
+    if not has_real_target:
+        unverified_remaining.insert(0, "diff_or_html_target_missing")
+    bytes_inspected = int(before_vd["byte_length"]) + int(after_vd["byte_length"])
+
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "hands/before-after-visual-pr",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "target_reached": has_real_target,
+        "bytes_inspected": bytes_inspected,
+        "unverified_remaining": unverified_remaining,
         "composed_stages": composed_stages,
         "ports": {
             "VisualDiff": visual_diff,
@@ -1193,6 +1323,10 @@ def run_before_after_visual_pr(
         "receipts": {
             "base_ref": base_ref,
             "head_ref": head_ref,
+            "scope": scope,
+            "target_reached": has_real_target,
+            "bytes_inspected": bytes_inspected,
+            "unverified_remaining": unverified_remaining,
             "net_status": net_status,
             "diff_file_count": len(diff_files),
             "resolved_count": len(resolved_issues),
@@ -1398,6 +1532,9 @@ def run_universal_app_macro(
     execution_plan = {
         "app_name": app_label,
         "dry_run": bool(dry_run),
+        "scope": "plan_compilation_only",
+        "executed": False,
+        "unverified_remaining": ["desktop_action_execution"],
         "effective_steps": len(all_steps_annotated),
         "tier_a_count": len(tier_a_steps),
         "tier_b_paused_count": len(tier_b_paused_steps),
@@ -1406,9 +1543,18 @@ def run_universal_app_macro(
     }
     plan_sha256 = _sha256_text(json.dumps(execution_plan, sort_keys=True, default=str))
 
+    valid_app_name = bool(isinstance(app_name, str) and app_name.strip())
+    ok = bool(valid_app_name and len(all_steps_annotated) > 0)
+    unverified_remaining = ["desktop_action_execution"]
+    if len(all_steps_annotated) == 0:
+        unverified_remaining.insert(0, "macro_steps_missing")
+
     receipt = {
         "app_name": app_label,
         "dry_run": bool(dry_run),
+        "scope": "plan_compilation_only",
+        "executed": False,
+        "unverified_remaining": unverified_remaining,
         "tier_a_steps": tier_a_steps,
         "tier_b_paused_steps": tier_b_paused_steps,
         "hard_wall_triggers": hard_wall_triggers,
@@ -1420,14 +1566,17 @@ def run_universal_app_macro(
     }
 
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "hands/universal-app-macro",
         "cost_tier": "s0_deterministic",
+        "scope": "plan_compilation_only",
+        "executed": False,
+        "unverified_remaining": unverified_remaining,
         "ports": {
             "ArtifactReceipt": receipt,
         },
         "summary": (
-            f"Macro plan for '{app_label}' (dry_run={bool(dry_run)}): "
+            f"Macro plan for '{app_label}' (dry_run={bool(dry_run)}, executed=False): "
             f"{len(all_steps_annotated)} steps, {len(tier_a_steps)} allowed, "
             f"{len(tier_b_paused_steps)} paused at Tier-B Hard Wall."
         ),
@@ -1614,9 +1763,34 @@ def run_browser_research_swarm(
     rows: list[dict[str, Any]] = []
     all_stripped: list[dict[str, Any]] = []
     total_stripped = 0
+    http_requests_made = 0
+    bytes_inspected = 0
+    fetch_errors: list[dict[str, str]] = []
+    used_http = False
+    used_local = False
 
     for src in norm_sources:
-        sanitized, stripped = _sanitize_untrusted_text(src["content"])
+        content = src["content"]
+        url_candidate = src["url"].strip()
+        if (
+            not content.strip()
+            and url_candidate.lower().startswith(("http://", "https://"))
+        ):
+            http_requests_made += 1
+            used_http = True
+            fetched_text, status, _hdrs, fetched_bytes, ferr = _fetch_url_html(url_candidate)
+            bytes_inspected += fetched_bytes
+            if ferr or (status is not None and status >= 400):
+                fetch_errors.append(
+                    {"url": url_candidate, "error": ferr or f"HTTP {status}"}
+                )
+            else:
+                content = fetched_text
+        elif content:
+            used_local = True
+            bytes_inspected += len(content.encode("utf-8", errors="replace"))
+
+        sanitized, stripped = _sanitize_untrusted_text(content)
         fenced = _wrap_untrusted(sanitized)
         total_stripped += len(stripped)
         if stripped:
@@ -1682,19 +1856,48 @@ def run_browser_research_swarm(
         "sha256": html_sha,
     }
 
+    if used_http and used_local:
+        scope = "mixed_sources"
+    elif used_http:
+        scope = "http_fetch_only"
+    elif used_local:
+        scope = "local_sources"
+    else:
+        scope = "none"
+
+    target_reached = bool(len(rows) > 0 and bytes_inspected > 0 and len(fetch_errors) < len(rows))
+    unverified_remaining: list[str] = ["interactive_ui_flows", "client_side_js_execution"]
+    if not rows:
+        unverified_remaining.insert(0, "sources_missing")
+    if fetch_errors:
+        unverified_remaining.append("failed_url_fetches")
+    ok = bool(len(rows) > 0 and bytes_inspected > 0 and len(fetch_errors) == 0)
+
     return {
-        "ok": True,
+        "ok": ok,
         "pack_id": "hands/browser-research-swarm",
         "cost_tier": "s0_deterministic",
+        "scope": scope,
+        "target_reached": target_reached,
+        "http_requests_made": http_requests_made,
+        "bytes_inspected": bytes_inspected,
+        "unverified_remaining": unverified_remaining,
         "ports": {
             "MarkdownBrief": markdown_brief,
             "HtmlArtifact": html_artifact,
         },
         "summary": (
-            f"Research matrix built across {len(rows)} sources and {len(crit_list)} criteria; "
+            f"Research matrix ({scope}) built across {len(rows)} sources and {len(crit_list)} criteria; "
+            f"{bytes_inspected} bytes inspected, {http_requests_made} HTTP requests, "
             f"{total_stripped} injection directives stripped."
         ),
         "receipts": {
+            "scope": scope,
+            "target_reached": target_reached,
+            "http_requests_made": http_requests_made,
+            "bytes_inspected": bytes_inspected,
+            "fetch_errors": fetch_errors,
+            "unverified_remaining": unverified_remaining,
             "source_count": len(rows),
             "criteria": crit_list,
             "injection_directives_stripped": total_stripped,

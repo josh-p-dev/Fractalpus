@@ -314,7 +314,7 @@ def assert_composition_acyclic(
     )
     if has_cycle:
         raise CompositionCycleError(
-            f"Refusing to persist cyclic composition manifest in {cdir}: "
+            f"Refusing to persist composition manifest that would introduce cycle(s) in {cdir}: "
             f"{', '.join(cycles)}",
             cycles=cycles,
             comp_dir=str(cdir),

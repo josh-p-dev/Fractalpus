@@ -179,6 +179,35 @@ def _is_nonempty_str_local(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _has_card_timestamp(src: dict[str, Any]) -> bool:
+    """Return True if *src* carries at least one non-empty timestamp string."""
+    return any(
+        _is_nonempty_str_local(src.get(k))
+        for k in ("updated_utc", "launch_utc", "created_utc", "completed_utc")
+    )
+
+
+def _load_status_cfg_once() -> dict[str, Any]:
+    """Load config once per status call; return {} on failure to prevent per-slot retries."""
+    try:
+        from scripts import config_loader
+
+        loaded = config_loader.load_config()
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _compute_zone_with_cfg(watchdog_zone_fn: Any, steps: int | None, cfg: dict[str, Any]) -> str:
+    """Invoke watchdog_zone_fn with pre-resolved cfg, falling back to 1-arg for test stubs."""
+    if steps is None:
+        return "UNKNOWN"
+    try:
+        return watchdog_zone_fn(steps, cfg=cfg)
+    except TypeError:
+        return watchdog_zone_fn(steps)
+
+
 def _is_stale_age_card_local(
     card: dict[str, Any],
     *,
@@ -481,6 +510,16 @@ def _build_status_tree(
     is_nonempty_str_fn = _resolve_ob_attr(ob, "_is_nonempty_str", _is_nonempty_str_local)
     manifest_d = safe_dict_fn(manifest)
     now_dt = datetime.now(timezone.utc)
+    status_cfg: dict[str, Any] | None = None
+    watchdog_zone_fn = _resolve_ob_attr(ob, "_compute_watchdog_zone")
+
+    def _zone_for_steps(steps_val: int | None) -> str:
+        nonlocal status_cfg
+        if steps_val is None:
+            return "UNKNOWN"
+        if status_cfg is None:
+            status_cfg = _load_status_cfg_once()
+        return _compute_zone_with_cfg(watchdog_zone_fn, steps_val, status_cfg)
 
     manifest_parent = str(
         manifest_d.get("parent_conversation_id") or manifest_d.get("parent_cid") or ""
@@ -611,7 +650,7 @@ def _build_status_tree(
         if parent_cid == cid:
             parent_cid = ""
         steps = pf_steps if cid in prefetched_rpc else ob._resolve_live_steps(cid, card=card, entry=e)
-        watchdog_zone = ob._compute_watchdog_zone(steps)
+        watchdog_zone = _zone_for_steps(steps)
         model = ob._resolve_entry_model(e, card)
         issue = ob._extract_issue_label(e, card)
         return {
@@ -676,7 +715,7 @@ def _build_status_tree(
                 status = "DONE" if done_ok else fallback_state
                 eff_parent = parent_cid if parent_cid != card_cid else ""
                 steps = pf_steps if card_cid in prefetched_rpc else ob._resolve_live_steps(card_cid, card=card, entry=None)
-                watchdog_zone = ob._compute_watchdog_zone(steps)
+                watchdog_zone = _zone_for_steps(steps)
                 model = ob._resolve_entry_model({}, card)
                 nodes[card_cid] = {
                     "conversation_id": card_cid,
@@ -873,8 +912,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     safe_list_fn = _resolve_ob_attr(ob, "_safe_list", _safe_list_local)
     is_retired_fn = _resolve_ob_attr(ob, "_is_retired_card", _is_card_retired_local)
     is_stale_fn = _resolve_ob_attr(ob, "_is_stale_age_card", _is_stale_age_card_local)
+    now_dt = datetime.now(timezone.utc)
     if not manifest_paths:
-        now_dt = datetime.now(timezone.utc)
         entries = [
             card for card in sorted(
                 cards_by_cid.values(),
@@ -938,6 +977,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     watchdog_zone_fn = _resolve_ob_attr(ob, "_compute_watchdog_zone")
     get_conv_state_fn = _resolve_ob_attr(ob, "get_conv_state")
     status_cs_timeout_fn = _resolve_ob_attr(ob, "_status_cs_timeout_s")
+    status_cfg: dict[str, Any] | None = None
+    filter_stale_unknown = (not include_retired) and (max_age_hours is not None) and (max_age_hours > 0.0)
     for e in safe_list_fn(manifest.get("conversations")):
         if not isinstance(e, dict):
             continue
@@ -945,6 +986,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         card = safe_dict_fn(cards_by_cid.get(cid)) if cid else {}
         is_retired = is_retired_fn(e) or is_retired_fn(card)
         if is_retired and not include_retired:
+            continue
+        age_src = e if _has_card_timestamp(e) else card
+        if filter_stale_unknown and is_stale_fn(age_src, max_age_hours=max_age_hours, now_dt=now_dt):
             continue
         slot = str(e.get("slot") or card.get("slot") or "").strip()
         if not cid and not slot:
@@ -999,6 +1043,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         else:
             run_state = "UNLAUNCHED"
             status = "UNLAUNCHED"
+        if (
+            filter_stale_unknown
+            and (run_state == "UNKNOWN" or run_state.startswith("ERR("))
+            and not _has_card_timestamp(age_src)
+        ):
+            continue
         parent_cid = str(
             e.get("parent_conversation_id")
             or e.get("parent_cid")
@@ -1009,6 +1059,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         if parent_cid == cid:
             parent_cid = ""
         steps = resolve_steps_fn(cid, card=card, entry=e)
+        if steps is None:
+            watchdog_zone = "UNKNOWN"
+        else:
+            if status_cfg is None:
+                status_cfg = _load_status_cfg_once()
+            watchdog_zone = _compute_zone_with_cfg(watchdog_zone_fn, steps, status_cfg)
         rows.append({
             "slot": slot,
             "conversation_id": cid,
@@ -1020,7 +1076,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "level": lvl_disp,
             "role": role,
             "steps": steps,
-            "watchdog_zone": watchdog_zone_fn(steps),
+            "watchdog_zone": watchdog_zone,
             "status": status,
             "retired": is_retired,
         })

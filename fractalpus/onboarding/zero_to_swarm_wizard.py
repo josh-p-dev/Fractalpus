@@ -349,26 +349,53 @@ def _build_first_swarm_hint(repo_root: Path, profile: str) -> str:
     )
 
 
-def format_quickstart_summary(result: QuickstartResult) -> str:
+def format_quickstart_summary(result: QuickstartResult, *, verbose: bool = False) -> str:
     """Format a concise plain-English summary of ``QuickstartResult``."""
     status_label = "READY" if result.ok else "NEEDS ATTENTION"
+    header = (
+        f"Fractalpus Quickstart - {status_label} ({result.elapsed_ms:.1f} ms)"
+        if verbose
+        else f"Fractalpus Quickstart - {status_label}"
+    )
     lines = [
-        f"Fractalpus Quickstart — {status_label} ({result.elapsed_ms:.1f} ms)",
+        header,
         f"  Repository : {result.repo_root}",
         f"  Profile    : {result.profile}",
         f"  GitHub repo: {sanitize_github_repo_slug(result.github_repo) or '(not bound)'}",
-        f"  Mode       : {'non-interactive' if result.non_interactive else 'interactive'}",
     ]
+    if verbose:
+        lines.append(
+            f"  Mode       : {'non-interactive' if result.non_interactive else 'interactive'}"
+        )
 
-    key_parts = [f"{k}={v.get('status', 'missing')}" for k, v in result.api_keys.items()]
-    lines.append(f"  API keys   : {', '.join(key_parts)}")
+    if verbose:
+        key_parts = [f"{k}={v.get('status', 'missing')}" for k, v in result.api_keys.items()]
+        lines.append(f"  API keys   : {', '.join(key_parts)}")
+    else:
+        key_parts = [
+            f"{k}: {'set' if v.get('present') else 'not set'}"
+            for k, v in result.api_keys.items()
+        ]
+        lines.append(f"  API keys   : {', '.join(key_parts)}")
 
-    organs_txt = ", ".join(result.activated_organs) if result.activated_organs else "none configured yet"
-    lines.append(f"  Subsystems : {organs_txt}")
+    if verbose:
+        organs_txt = (
+            ", ".join(result.activated_organs) if result.activated_organs else "none configured yet"
+        )
+        lines.append(f"  Subsystems : {organs_txt}")
+    else:
+        count = len(result.activated_organs)
+        if count == 0:
+            lines.append("  Features   : none enabled yet")
+        else:
+            lines.append(f"  Features   : {count} enabled")
 
     if result.arch_map_path:
-        fp_short = result.arch_fingerprint[:12] if result.arch_fingerprint else "n/a"
-        lines.append(f"  Arch map   : {result.arch_map_path} (fingerprint: {fp_short})")
+        if verbose:
+            fp_short = result.arch_fingerprint[:12] if result.arch_fingerprint else "n/a"
+            lines.append(f"  Arch map   : {result.arch_map_path} (fingerprint: {fp_short})")
+        else:
+            lines.append(f"  Arch map   : {result.arch_map_path}")
 
     if result.doctor_ok is not None:
         doc_label = "OK" if result.doctor_ok else "FAIL"
@@ -412,6 +439,7 @@ def run_zero_to_swarm_wizard(
     env: Mapping[str, str] | None = None,
     org_name: str | None = None,
     reset_config: bool = False,
+    verbose: bool = False,
 ) -> QuickstartResult:
     """Run the <60s Zero-to-First-Swarm onboarding wizard on ``repo_root``."""
     t0 = time.perf_counter()
@@ -632,7 +660,7 @@ def run_zero_to_swarm_wizard(
 
     if not non_interactive:
         emit("")
-        emit(format_quickstart_summary(result))
+        emit(format_quickstart_summary(result, verbose=verbose))
 
     return result
 

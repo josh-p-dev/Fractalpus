@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
+from fractalpus.commands import discover_commands
 from fractalpus.onboarding.stack_autodetect_cell import StackProfile, detect_stacks
 
 
@@ -135,3 +138,57 @@ def test_corrupt_manifests_degrade_gracefully_with_warnings(tmp_path: Path) -> N
     assert len(profile.warnings) == 2
     assert any("package.json" in w for w in profile.warnings)
     assert any("pyproject.toml" in w for w in profile.warnings)
+
+
+def test_stack_detect_cli_command_discovery_and_json_output(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "cli-demo"\n[tool.pytest.ini_options]\n[tool.ruff]\nline-length = 100\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "cli-demo-rs"\n', encoding="utf-8")
+
+    registry = discover_commands()
+    assert "stack-detect" in registry
+    assert registry["stack-detect"].group == "onboarding"
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.cli", "stack-detect", "--repo", str(tmp_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+    payload = json.loads(proc.stdout)
+    assert payload["primary_stack"] == "python"
+    assert payload["stacks"] == ["python", "rust"]
+    assert "pyproject.toml" in payload["manifest_paths"]
+    assert "Cargo.toml" in payload["manifest_paths"]
+    assert "pytest" in payload["recommended_test_commands"]
+    assert "cargo test" in payload["recommended_test_commands"]
+    assert payload["warnings"] == []
+
+
+def test_stack_detect_cli_human_output_and_missing_repo(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text("module example.com/cli\n", encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.cli", "stack-detect", "--repo", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+    assert "Primary stack: go" in proc.stdout
+    assert "go.mod" in proc.stdout
+
+    missing = tmp_path / "does_not_exist"
+    bad_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.cli", "stack-detect", "--repo", str(missing), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode == 1
+    bad_payload = json.loads(bad_proc.stdout)
+    assert bad_payload["stacks"] == []
+    assert bad_payload["warnings"]

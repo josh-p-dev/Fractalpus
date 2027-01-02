@@ -1,6 +1,7 @@
 """Shared constants, path/module loaders, facade binding, and GitHub CLI helpers."""
 from __future__ import annotations
 
+import contextlib
 import importlib
 import importlib.util
 import json
@@ -18,14 +19,12 @@ except ImportError:
 
 def _resolve_scripts_dir() -> pathlib.Path:
     """Resolve the repository or wheel-bundled ``scripts/`` directory."""
-    try:
+    with contextlib.suppress(ImportError, OSError, RuntimeError, ValueError):
         from fractalpus._paths import get_plugin_root
 
         root = get_plugin_root()
         if (root / "scripts").is_dir():
             return root / "scripts"
-    except Exception:
-        pass
     pkg_dir = pathlib.Path(__file__).resolve().parents[1]
     bundled = pkg_dir / "_plugin_root" / "scripts"
     if bundled.is_dir():
@@ -71,7 +70,7 @@ def _load_local_module(mod_name: str, file_path: pathlib.Path) -> Any:
 config_loader = _load_local_module("config_loader", _THIS_DIR / "config_loader.py")
 
 try:
-    from fractalpus import roadmap_sync  # noqa: E402
+    from fractalpus import roadmap_sync
 except ImportError:
     roadmap_sync = None
     for _cand in (
@@ -181,6 +180,7 @@ def run_gh(args: list[str], stdin_text: str | None = None) -> str:
         capture_output=True,
         text=True,
         encoding="utf-8",
+        check=False,
         **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0:
@@ -394,3 +394,18 @@ def emit_board_decision_receipt(
         }
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def verify_common_hygiene(
+    *,
+    paths: Any = (),
+    texts: Any = (),
+    repo_root: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Lazy hook delegating path normalization and hygiene checks to the verifier module."""
+    from fractalpus.board_cells.board_common_hygiene_verifier import (
+        verify_board_common_hygiene,
+    )
+
+    return verify_board_common_hygiene(paths=paths, texts=texts, repo_root=repo_root)
+

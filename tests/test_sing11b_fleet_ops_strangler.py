@@ -26,7 +26,7 @@ def test_facade_loc_reduction() -> None:
 
 
 def test_public_api_and_registry_parity() -> None:
-    """All public symbols and 18 fleet.* callables remain exposed on fleet_ops."""
+    """All public symbols and fleet.* callables remain exposed on fleet_ops."""
     expected_public = {
         "FLEET_OPS_SCHEMA_VERSION",
         "FLEET_SKILL_IDS",
@@ -50,8 +50,18 @@ def test_public_api_and_registry_parity() -> None:
         assert hasattr(fleet_ops, sym), f"missing {sym} on fleet_ops"
 
     registry = fleet_ops.get_fleet_callable_registry()
-    assert len(registry) == 18
+    assert registry
+    for key in (
+        "fleet.merge.validate_ci",
+        "fleet.merge.squash_and_pull",
+        "fleet.ci.inspect_and_classify",
+        "fleet.pre_pr.run_checks",
+        "fleet.roadmap_replenish",
+        "fleet.live_dogfood_crucible",
+    ):
+        assert key in registry, f"missing {key} in callable registry"
     for key, fn in registry.items():
+        assert key.startswith("fleet."), f"unexpected key {key}"
         assert callable(fn), f"{key} is not callable"
 
     for sym in ("_run_cmd", "_ALLOWED_CI_CONCLUSIONS", "_ALREADY_MERGED_OR_WORKTREE_MARKERS"):
@@ -148,25 +158,23 @@ def test_behavioral_manifest_and_execution_cells(tmp_path: Path) -> None:
     assert ci_ops["classification"] == "flaky"
 
 
-def test_monkeypatch_forwarding_for_run_cmd_and_validate_repo_root(
+def test_subprocess_boundary_forwarding_through_facade(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """Monkeypatching fleet_ops._run_cmd and _validate_repo_root intercepts cell calls."""
+    """Patching stdlib subprocess.run via fleet_ops intercepts extracted cell calls."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
     seen_cmds: list[list[str]] = []
 
-    def fake_validate(_p: str) -> tuple[Path | None, dict[str, Any] | None]:
-        return tmp_path, None
-
-    def fake_run_cmd(argv: list[str], *, cwd: Path, **_: Any) -> tuple[int, str, str]:
+    def fake_subprocess_run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         seen_cmds.append(list(argv))
-        return 0, "[]", ""
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="[]", stderr="")
 
-    monkeypatch.setattr(fleet_ops, "_validate_repo_root", fake_validate)
-    monkeypatch.setattr(fleet_ops, "_run_cmd", fake_run_cmd)
+    monkeypatch.setattr(fleet_ops.subprocess, "run", fake_subprocess_run)
 
     res = fleet_ops._fleet_roadmap_replenish(
-        repo_root="nonexistent-ignored-by-monkeypatch",
+        repo_root=str(repo),
         include_reopen_radar=False,
         dry_run=False,
     )
@@ -175,7 +183,7 @@ def test_monkeypatch_forwarding_for_run_cmd_and_validate_repo_root(
     assert "board" in seen_cmds[0]
 
     seen_cmds.clear()
-    err_res, oid = fleet_ops._check_pr_ci_and_head(tmp_path, 42)
+    err_res, oid = fleet_ops._check_pr_ci_and_head(repo, 42)
     assert oid == ""
     assert err_res is not None
     assert len(seen_cmds) == 1

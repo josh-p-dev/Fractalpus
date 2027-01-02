@@ -14,10 +14,15 @@ import datetime
 import json
 import os
 import re
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+CACHE_SCHEMA_VERSION = 1
+CACHE_REL_PATH = (".ops", "cache", "reachability_graph_v1.json")
 
 SKIP_DIRS = frozenset(
     {
@@ -65,21 +70,36 @@ def _is_package_init(rel_path: str) -> bool:
     return _normalize_rel(rel_path).endswith("/__init__.py")
 
 
-def _discover_python_files(repo_root: Path) -> list[tuple[str, Path]]:
-    results: list[tuple[str, Path]] = []
+def _discover_python_files(repo_root: Path) -> list[tuple[str, Path, int, int]]:
+    results: list[tuple[str, Path, int, int]] = []
     pkg_dir = repo_root / "fractalpus"
     if pkg_dir.is_dir():
-        for dirpath, dirnames, filenames in os.walk(pkg_dir):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-            for fname in filenames:
-                if fname.endswith(".py"):
-                    full_path = Path(dirpath) / fname
-                    rel = full_path.relative_to(repo_root).as_posix()
-                    results.append((rel, full_path))
+        stack: list[tuple[str, str]] = [(str(pkg_dir), "fractalpus")]
+        while stack:
+            dir_str, rel_prefix = stack.pop()
+            try:
+                with os.scandir(dir_str) as it:
+                    for entry in it:
+                        name = entry.name
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if name not in SKIP_DIRS:
+                                    stack.append((entry.path, f"{rel_prefix}/{name}"))
+                            elif name.endswith(".py") and entry.is_file(follow_symlinks=False):
+                                st = entry.stat(follow_symlinks=False)
+                                results.append((f"{rel_prefix}/{name}", Path(entry.path), st.st_size, st.st_mtime_ns))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
     for special in SPECIAL_ENTRYPOINT_FILES:
         special_path = repo_root / special
-        if special_path.is_file():
-            results.append((special, special_path))
+        try:
+            st = special_path.stat(follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode):
+                results.append((special, special_path, st.st_size, st.st_mtime_ns))
+        except OSError:
+            continue
     return results
 
 
@@ -222,36 +242,134 @@ def _is_entrypoint_fast(rel_path: str, *, has_cmd_spec: bool, has_mcp: bool) -> 
     return has_mcp
 
 
+def _cache_path(repo_root: Path) -> Path:
+    return repo_root.joinpath(*CACHE_REL_PATH)
+
+
+def _load_facts_cache(cache_file: Path) -> dict[str, list[Any]]:
+    try:
+        raw = cache_file.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if data.get("schema_version") != CACHE_SCHEMA_VERSION:
+        return {}
+    files = data.get("files")
+    if not isinstance(files, dict):
+        return {}
+    return files
+
+
+def _save_facts_cache(cache_file: Path, files_map: dict[str, list[Any]]) -> None:
+    payload = {
+        "schema_version": CACHE_SCHEMA_VERSION,
+        "files": files_map,
+    }
+    tmp_path: str | None = None
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(cache_file.parent),
+            prefix=".reachability_graph_v1.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(payload, fh, separators=(",", ":"))
+        os.replace(tmp_path, str(cache_file))
+        tmp_path = None
+    except OSError:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def _build_graph(
     repo_root: Path,
+    *,
+    use_cache: bool = True,
 ) -> tuple[dict[str, str], dict[str, set[str]], set[str]]:
     """Return (mod_to_rel, adjacency, entrypoints)."""
     files = _discover_python_files(repo_root)
-    work_items: list[tuple[str, Path, str, bool]] = []
-    for rel, full_path in files:
-        mod_name = _module_name_from_rel(rel)
-        if mod_name:
-            work_items.append((rel, full_path, mod_name, _is_package_init(rel)))
+    cache_file = _cache_path(repo_root)
+    cached_files = _load_facts_cache(cache_file) if use_cache else {}
 
+    work_items: list[tuple[str, Path, str, bool, int, int]] = []
+    next_cache: dict[str, list[Any]] = {}
     mod_to_rel: dict[str, str] = {}
     extracted: list[tuple[str, str, bool, list[str], list[tuple[int, str | None, list[str]]], list[str]]] = []
+    dirty = False
 
-    def _read_one(path: Path) -> str | None:
-        try:
-            return path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            return None
-
-    with concurrent.futures.ThreadPoolExecutor() as pool:
-        sources = list(pool.map(_read_one, (w[1] for w in work_items)))
-
-    for (rel, full_path, mod_name, is_pkg_init), src in zip(work_items, sources):
-        if src is None:
+    seen_rels: set[str] = set()
+    for rel, full_path, st_size, st_mtime_ns in files:
+        mod_name = _module_name_from_rel(rel)
+        if not mod_name:
             continue
-        item = _extract_file_facts(rel, full_path, mod_name, is_pkg_init, source=src)
-        if item is not None:
-            extracted.append(item)
-            mod_to_rel[item[1]] = item[0]
+        seen_rels.add(rel)
+        entry = cached_files.get(rel) if use_cache else None
+        if (
+            isinstance(entry, list)
+            and len(entry) == 7
+            and entry[0] == st_size
+            and entry[1] == st_mtime_ns
+            and entry[2] == mod_name
+        ):
+            _, _, c_mod, c_is_ep, c_abs, c_from, c_dyn = entry
+            extracted.append(
+                (
+                    rel,
+                    str(c_mod),
+                    bool(c_is_ep),
+                    list(c_abs),
+                    [(int(lvl), mod, list(names)) for lvl, mod, names in c_from],
+                    list(c_dyn),
+                )
+            )
+            mod_to_rel[str(c_mod)] = rel
+            next_cache[rel] = entry
+        else:
+            dirty = True
+            work_items.append((rel, full_path, mod_name, _is_package_init(rel), st_size, st_mtime_ns))
+
+    if use_cache and len(cached_files) != len(seen_rels) - len(work_items):
+        # Deleted files existed in cache and must be pruned.
+        dirty = True
+
+    if work_items:
+        def _read_one(path: Path) -> str | None:
+            try:
+                return path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return None
+
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            sources = list(pool.map(_read_one, (w[1] for w in work_items)))
+
+        for (rel, full_path, mod_name, is_pkg_init, st_size, st_mtime_ns), src in zip(work_items, sources):
+            if src is None:
+                continue
+            item = _extract_file_facts(rel, full_path, mod_name, is_pkg_init, source=src)
+            if item is not None:
+                extracted.append(item)
+                mod_to_rel[item[1]] = item[0]
+                next_cache[rel] = [
+                    st_size,
+                    st_mtime_ns,
+                    item[1],
+                    item[2],
+                    item[3],
+                    [[lvl, mod, names] for lvl, mod, names in item[4]],
+                    item[5],
+                ]
+
+    if use_cache and (dirty or not cache_file.is_file()):
+        _save_facts_cache(cache_file, next_cache)
 
     all_modules = set(mod_to_rel.keys())
     adjacency: dict[str, set[str]] = {m: set() for m in all_modules}
@@ -360,11 +478,12 @@ def run_reachability_gate(
     changed_files: list[str] | None = None,
     full_repo: bool = False,
     strict: bool = False,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     root = (repo_root or Path.cwd()).resolve()
 
-    mod_to_rel, adjacency, entrypoints = _build_graph(root)
+    mod_to_rel, adjacency, entrypoints = _build_graph(root, use_cache=use_cache)
     reachable = _compute_reachable(adjacency, entrypoints)
 
     # Track only fractalpus/ modules in unreachable/total stats
@@ -495,6 +614,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="Emit structured JSON output.",
     )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass the incremental JSON facts cache.",
+    )
     return parser
 
 
@@ -507,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
         changed_files=args.changed_files,
         full_repo=args.full_repo,
         strict=args.strict,
+        use_cache=not args.no_cache,
     )
     if args.as_json:
         print(json.dumps(report, indent=2))

@@ -310,7 +310,7 @@ def cmd_done(args: argparse.Namespace) -> int:
 
     completed_utc = datetime.now(timezone.utc).isoformat()
     payload: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "conversation_id": cid,
         "parent_conversation_id": str(card_data.get("parent_conversation_id") or ""),
         "slot": slot,
@@ -321,6 +321,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         "deliverable_path": deliv_raw,
         "deliverable_sha256": deliv_sha,
         "completed_utc": completed_utc,
+        "completed_at_utc": completed_utc,
         "verification": {
             "command": str(getattr(args, "verify_cmd", "") or ""),
             "exit_code": int(getattr(args, "verify_exit_code", 0) or 0),
@@ -361,6 +362,9 @@ def cmd_done(args: argparse.Namespace) -> int:
             deliverable_path=deliv_raw or None,
             receipts=payload.get("verification"),
         )
+    from fractalpus.bus_cells.done_honesty_cell import canonicalize_done_payload
+
+    payload = canonicalize_done_payload(payload, target_path=out_path)
 
     tmp_path: pathlib.Path | None = None
     with ob._manifest_file_lock(out_path):
@@ -797,6 +801,225 @@ def _maybe_run_jev_done_audit(
     return result if isinstance(result, dict) else {"status": "ok", "result": result}
 
 
+def _classify_recheck_entry(entry: dict[str, Any]) -> str:
+    """Deterministically classify one ``done_audit_recheck_queue.jsonl`` row."""
+    raw_file = str(entry.get("file") or "").strip()
+    if not raw_file:
+        return "resolved_missing_file"
+    done_path = pathlib.Path(raw_file)
+    if not done_path.is_file():
+        return "resolved_missing_file"
+    data = _read_done_json_bom_safe(done_path)
+    if data is None:
+        return "resolved_unreadable"
+
+    unit_claiming_live = entry.get("unit_only_claiming_live") is True
+    claims_match = entry.get("claims_match_receipts")
+    if (
+        unit_claiming_live
+        and str(data.get("verification_tier") or "").strip().lower() == "unit_verified"
+        and data.get("activated_live") is False
+    ):
+        return "resolved_downgraded_honest"
+
+    from .done_honesty_cell import _get_default_done_receipt_keys
+
+    receipt_keys = _get_default_done_receipt_keys()
+    has_receipt_value = any(data.get(k) not in (None, "", {}, []) for k in receipt_keys)
+    ver = data.get("verification")
+    has_passing_ver = (
+        isinstance(ver, dict)
+        and _coerce_exit_code(ver.get("exit_code"), default=1) == 0
+        and int(ver.get("tests_failed", 0) or 0) == 0
+        and bool(ver.get("command") or ver.get("tests_passed"))
+    )
+    if claims_match is False and (has_receipt_value or has_passing_ver):
+        return "resolved_receipts_present"
+    if not unit_claiming_live and claims_match is not False:
+        return "resolved_no_mismatch"
+    return "unresolved"
+
+
+def _atomic_write_text(target: pathlib.Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: pathlib.Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = pathlib.Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        replace_with_retry(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def drain_done_audit_recheck_queue(
+    ops_dir: pathlib.Path | str,
+    *,
+    archive_path: pathlib.Path | str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Deterministically classify and atomically archive resolved recheck queue rows."""
+    ops_path = pathlib.Path(ops_dir)
+    queue_path = ops_path / "rsi" / "done_audit_recheck_queue.jsonl"
+    arch_path = (
+        pathlib.Path(archive_path)
+        if archive_path is not None
+        else ops_path / "rsi" / "done_audit_recheck_archive.jsonl"
+    )
+    if not queue_path.is_file():
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "queue_path": str(queue_path),
+            "archive_path": str(arch_path),
+            "total_seen": 0,
+            "drained_count": 0,
+            "remaining_count": 0,
+            "counts_by_classification": {},
+        }
+
+    drained_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    raw_lines = queue_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    resolved_lines: list[str] = []
+    unresolved_lines: list[str] = []
+    counts: dict[str, int] = {}
+    total_seen = 0
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        total_seen += 1
+        try:
+            entry = json.loads(stripped)
+        except ValueError:
+            classification = "resolved_malformed"
+            counts[classification] = counts.get(classification, 0) + 1
+            resolved_lines.append(
+                json.dumps(
+                    {
+                        "raw_line": stripped,
+                        "drainer_classification": classification,
+                        "drained_utc": drained_utc,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            continue
+
+        if not isinstance(entry, dict):
+            classification = "resolved_malformed"
+            counts[classification] = counts.get(classification, 0) + 1
+            resolved_lines.append(
+                json.dumps(
+                    {
+                        "raw_entry": entry,
+                        "drainer_classification": classification,
+                        "drained_utc": drained_utc,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            continue
+
+        classification = _classify_recheck_entry(entry)
+        counts[classification] = counts.get(classification, 0) + 1
+        if classification == "unresolved":
+            unresolved_lines.append(json.dumps(entry, ensure_ascii=False))
+        else:
+            archived = dict(entry)
+            archived["drainer_classification"] = classification
+            archived["drained_utc"] = drained_utc
+            resolved_lines.append(json.dumps(archived, ensure_ascii=False))
+
+    if not dry_run and resolved_lines:
+        existing_arch = ""
+        if arch_path.is_file():
+            existing_arch = arch_path.read_text(encoding="utf-8-sig", errors="replace")
+            if existing_arch and not existing_arch.endswith("\n"):
+                existing_arch += "\n"
+        new_arch = existing_arch + "\n".join(resolved_lines) + "\n"
+        _atomic_write_text(arch_path, new_arch)
+        new_queue = ("\n".join(unresolved_lines) + "\n") if unresolved_lines else ""
+        _atomic_write_text(queue_path, new_queue)
+        _emit_cell_decision_effect(
+            action="drain_done_audit_recheck_queue",
+            effective=True,
+            consumer_id="org_bus.done_audit_recheck_consumer",
+            activation_mechanism="fractalpus.bus_cells.done_cmd_cell:drain_done_audit_recheck_queue",
+            before=f"queued={total_seen}",
+            after=f"drained={len(resolved_lines)},remaining={len(unresolved_lines)}",
+            receipt_id=f"drain:{drained_utc}",
+            ops_dir=ops_path,
+            detail={
+                "queue_path": str(queue_path),
+                "archive_path": str(arch_path),
+                "counts_by_classification": counts,
+            },
+        )
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "queue_path": str(queue_path),
+        "archive_path": str(arch_path),
+        "total_seen": total_seen,
+        "drained_count": len(resolved_lines),
+        "remaining_count": len(unresolved_lines),
+        "counts_by_classification": counts,
+    }
+
+
+def cmd_drain_recheck_queue(args: argparse.Namespace) -> int:
+    """CLI handler for draining ``done_audit_recheck_queue.jsonl``."""
+    ops_dir = pathlib.Path(str(getattr(args, "ops_dir", "") or "") or (pathlib.Path.cwd() / ".ops"))
+    archive_raw = str(getattr(args, "archive", "") or "").strip()
+    report = drain_done_audit_recheck_queue(
+        ops_dir,
+        archive_path=archive_raw or None,
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    print(json.dumps(report, indent=2), flush=True)
+    return 0
+
+
+def _add_done_writer_args(parser: argparse.ArgumentParser, org_bus_mod: Any) -> None:
+    parser.add_argument("--slot", default="")
+    parser.add_argument("--file", default="")
+    parser.add_argument("--cid", default="")
+    parser.add_argument("--deliverable", default="")
+    parser.add_argument("--status", default="done")
+    parser.add_argument("--verify-cmd", default="")
+    parser.add_argument("--verify-exit-code", type=int, default=0)
+    parser.add_argument("--tests-passed", type=int, default=0)
+    parser.add_argument("--tests-failed", type=int, default=0)
+    parser.add_argument("--expected-deliverable", action="append", default=[])
+    parser.add_argument("--no-change-justified", action="store_true")
+    parser.add_argument("--no-change-rationale", default="")
+    parser.add_argument("--gh-issue-updated", action="store_true")
+    parser.add_argument("--pr-url", default="")
+    parser.add_argument("--commit-sha", default="")
+    parser.add_argument("--living-memory", dest="living_memory", default="")
+    parser.add_argument("--auto-enrich-closeout", dest="auto_enrich_closeout", action="store_true")
+    parser.add_argument("--out", default="")
+    parser.set_defaults(func=org_bus_mod.cmd_done)
+
+
 def register_subparser(sub: Any, org_bus_mod: Any) -> None:
     p_val = sub.add_parser("validate", allow_abbrev=False)
     p_val.add_argument("--kind", choices=["done", "handoff"], required=True)
@@ -807,22 +1030,21 @@ def register_subparser(sub: Any, org_bus_mod: Any) -> None:
     p_val.set_defaults(func=org_bus_mod.cmd_validate)
 
     p_done = sub.add_parser("done", allow_abbrev=False, help="Atomically write, validate, and close out DONE.json")
-    p_done.add_argument("--slot", default="")
-    p_done.add_argument("--file", default="")
-    p_done.add_argument("--cid", default="")
-    p_done.add_argument("--deliverable", default="")
-    p_done.add_argument("--status", default="done")
-    p_done.add_argument("--verify-cmd", default="")
-    p_done.add_argument("--verify-exit-code", type=int, default=0)
-    p_done.add_argument("--tests-passed", type=int, default=0)
-    p_done.add_argument("--tests-failed", type=int, default=0)
-    p_done.add_argument("--expected-deliverable", action="append", default=[])
-    p_done.add_argument("--no-change-justified", action="store_true")
-    p_done.add_argument("--no-change-rationale", default="")
-    p_done.add_argument("--gh-issue-updated", action="store_true")
-    p_done.add_argument("--pr-url", default="")
-    p_done.add_argument("--commit-sha", default="")
-    p_done.add_argument("--living-memory", dest="living_memory", default="")
-    p_done.add_argument("--auto-enrich-closeout", dest="auto_enrich_closeout", action="store_true")
-    p_done.add_argument("--out", default="")
-    p_done.set_defaults(func=org_bus_mod.cmd_done)
+    _add_done_writer_args(p_done, org_bus_mod)
+
+    p_write_done = sub.add_parser(
+        "write-done",
+        allow_abbrev=False,
+        help="Canonical schema v2.0 DONE.json writer (delegates to write_done_json_atomic)",
+    )
+    _add_done_writer_args(p_write_done, org_bus_mod)
+
+    p_drain = sub.add_parser(
+        "drain-recheck-queue",
+        allow_abbrev=False,
+        help="Deterministically classify and atomically archive resolved done_audit_recheck_queue.jsonl entries",
+    )
+    p_drain.add_argument("--ops-dir", dest="ops_dir", default="", help="Path to .ops directory (default: ./.ops)")
+    p_drain.add_argument("--archive", default="", help="Optional archive JSONL path")
+    p_drain.add_argument("--dry-run", dest="dry_run", action="store_true", help="Classify without mutating queue/archive")
+    p_drain.set_defaults(func=cmd_drain_recheck_queue)

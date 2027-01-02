@@ -231,7 +231,7 @@ def test_retire_outcome_hooks_persist_and_advance_auto_evolve_monotonically(
                 "outcome_verified": True,
                 "done_sentinel_found": True,
                 "done_sentinel_data": {
-                    "model": "gemini-helium-medium",
+                    "model": "test-model-medium",
                     "candidate_sha": f"sha{i}",
                 },
                 "first_pass_ci": True,

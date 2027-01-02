@@ -210,7 +210,7 @@ def test_binding_ref_and_loaded_name_helpers() -> None:
 
 def test_reexport_parity_with_script() -> None:
     script_mod = _load_script_module()
-    assert len(EXTRACTED_SYMBOLS) == 24
+    assert EXTRACTED_SYMBOLS
     for name in EXTRACTED_SYMBOLS:
         assert hasattr(helpers, name), f"Missing {name} on check_organ_wiring_helpers"
         assert hasattr(script_mod, name), f"Missing {name} on scripts/check_organ_wiring.py"

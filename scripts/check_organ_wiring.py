@@ -42,36 +42,50 @@ try:
 except ImportError:
     import _quality_gate_cli  # type: ignore[no-redef]
 
-_REPO_ROOT_STR = str(Path(__file__).resolve().parent.parent)
+_REPO_ROOT_PATH = Path(__file__).resolve().parent.parent
+_REPO_ROOT_STR = str(_REPO_ROOT_PATH)
 if _REPO_ROOT_STR not in sys.path:
     sys.path.insert(0, _REPO_ROOT_STR)
 
-from fractalpus.strangler_cells.check_organ_wiring_helpers import (
-    _collect_binding_refs,
-    _collect_loaded_names,
-    _collect_loaded_names_single,
-    _declares_cell_registration,
-    _extract_all_literal_names,  # noqa: F401
-    _extract_dynamic_hook_edges,
-    _extract_dynamic_import_literal,
-    _extract_excluded_module_names,  # noqa: F401
-    _extract_facade_getter_call_attrs,
-    _extract_facade_getters,
-    _extract_reexport_map,
-    _extract_runtime_import_bindings,
-    _is_all_assignment,
-    _is_silent_except_handler,
-    _is_test_rel_path,
-    _is_type_checking_if,
-    _iter_module_level_runtime_stmts,  # noqa: F401
-    _iter_runtime_nodes,
-    _node_references_binding,  # noqa: F401
-    _norm_path,
-    _path_to_module_id,
-    _refs_match_binding,
-    _resolve_relative_import,
-    _resolve_target_module,
-)
+try:
+    from fractalpus.strangler_cells import check_organ_wiring_helpers as _wiring_helpers
+except ImportError:
+    import importlib.util as _importlib_util
+
+    _helper_file = (
+        _REPO_ROOT_PATH / "fractalpus" / "strangler_cells" / "check_organ_wiring_helpers.py"
+    )
+    _helper_spec = _importlib_util.spec_from_file_location(
+        "fractalpus.strangler_cells.check_organ_wiring_helpers", _helper_file
+    )
+    assert _helper_spec is not None and _helper_spec.loader is not None
+    _wiring_helpers = _importlib_util.module_from_spec(_helper_spec)
+    _helper_spec.loader.exec_module(_wiring_helpers)
+
+_collect_binding_refs = _wiring_helpers._collect_binding_refs
+_collect_loaded_names = _wiring_helpers._collect_loaded_names
+_collect_loaded_names_single = _wiring_helpers._collect_loaded_names_single
+_declares_cell_registration = _wiring_helpers._declares_cell_registration
+_extract_all_literal_names = _wiring_helpers._extract_all_literal_names
+_extract_dynamic_hook_edges = _wiring_helpers._extract_dynamic_hook_edges
+_extract_dynamic_import_literal = _wiring_helpers._extract_dynamic_import_literal
+_extract_excluded_module_names = _wiring_helpers._extract_excluded_module_names
+_extract_facade_getter_call_attrs = _wiring_helpers._extract_facade_getter_call_attrs
+_extract_facade_getters = _wiring_helpers._extract_facade_getters
+_extract_reexport_map = _wiring_helpers._extract_reexport_map
+_extract_runtime_import_bindings = _wiring_helpers._extract_runtime_import_bindings
+_is_all_assignment = _wiring_helpers._is_all_assignment
+_is_silent_except_handler = _wiring_helpers._is_silent_except_handler
+_is_test_rel_path = _wiring_helpers._is_test_rel_path
+_is_type_checking_if = _wiring_helpers._is_type_checking_if
+_iter_module_level_runtime_stmts = _wiring_helpers._iter_module_level_runtime_stmts
+_iter_runtime_nodes = _wiring_helpers._iter_runtime_nodes
+_node_references_binding = _wiring_helpers._node_references_binding
+_norm_path = _wiring_helpers._norm_path
+_path_to_module_id = _wiring_helpers._path_to_module_id
+_refs_match_binding = _wiring_helpers._refs_match_binding
+_resolve_relative_import = _wiring_helpers._resolve_relative_import
+_resolve_target_module = _wiring_helpers._resolve_target_module
 
 SCHEMA_VERSION = "1.0"
 CANONICAL_PROVENANCES = frozenset({"live_execution", "dry_run", "synthetic_test"})

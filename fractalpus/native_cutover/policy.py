@@ -30,7 +30,9 @@ _REDACTED_PATH = "[REDACTED_PATH]"
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}"
 )
-_URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+_URL_CREDS_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]{0,31}://)([^/\s:@]+):([^/\s@]+)@"
+)
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:"
     r"sk-(?:or-v1-|proj-|live-|test-)?[A-Za-z0-9._-]{8,}"
@@ -45,12 +47,15 @@ _KNOWN_TOKEN_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
     r")\b"
 )
-_KV_SECRET_RE = re.compile(
-    r"(?i)\b("
+_SECRET_KEY_NAMES = (
     r"api[_-]?key|secret|password|passwd|pwd|access[_-]?token|refresh[_-]?token"
     r"|auth[_-]?token|client[_-]?secret|private[_-]?key|token|authorization"
     r"|set-cookie|cookie"
-    r")(\s*[:=]\s*)([\"']?)([^\s\"',;}]+)\3"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)(?:([\"'])(" + _SECRET_KEY_NAMES + r")\1|\b(" + _SECRET_KEY_NAMES + r"))"
+    r"(\s*[:=]\s*)"
+    r"(?:\"([^\"]*)\"|'([^']*)'|([^\s\"',;}]+))"
 )
 _WINDOWS_DRIVE_PATH_RE = re.compile(r"\b[A-Za-z]:[\\/][^\s\"'`<>|;,]+")
 _POSIX_HOME_PATH_RE = re.compile(
@@ -60,30 +65,41 @@ _LAUNCH_ROUTE_HINT_KEYS: frozenset[str] = frozenset(
     {
         "slot",
         "level",
-        "recipient",
-        "target",
-        "role",
         "coupled",
         "disjoint",
         "owned_globs",
-        "message",
-        "body",
+        "fast_spawn_eligible",
     }
 )
+# Canonical EnvelopeKind values from fractalpus-native/bus_comms/envelope.blood.
 _VALID_COMMS_KINDS: frozenset[str] = frozenset(
     {
-        "PROGRESS",
-        "DONE",
         "BLOCKED",
-        "ALERT",
-        "QUESTION",
+        "GLOB_REQUEST",
+        "CONTRACT_CHANGE",
+        "PR_READY",
+        "MERGED",
+        "DONE",
         "HANDOFF",
-        "MILESTONE",
-        "HEARTBEAT",
-        "ERROR",
-        "INFO",
+        "HEARTBEAT_ALERT",
+        "PROGRESS",
+        "DIGEST",
     }
 )
+
+
+def _normalize_enum_token(raw: str) -> str:
+    return raw.strip().upper().replace("-", "_").replace(" ", "_")
+
+
+def _replace_kv_secret(match: re.Match[str]) -> str:
+    key_quote, quoted_key, bare_key, sep, dq_val, sq_val, _bare_val = match.groups()
+    key_part = f"{key_quote}{quoted_key}{key_quote}" if quoted_key is not None else str(bare_key)
+    if dq_val is not None:
+        return f'{key_part}{sep}"{_REDACTED_SECRET}"'
+    if sq_val is not None:
+        return f"{key_part}{sep}'{_REDACTED_SECRET}'"
+    return f"{key_part}{sep}{_REDACTED_SECRET}"
 
 
 @dataclass(frozen=True)
@@ -128,12 +144,22 @@ def redact_bucket_a_stderr(
     if not cleaned:
         return ""
 
-    redacted = _URL_CREDS_RE.sub(rf"\1{_REDACTED_SECRET}@", cleaned)
-    redacted = _AUTH_HEADER_RE.sub(rf"\1 {_REDACTED_SECRET}", redacted)
+    redacted = cleaned
+    if "://" in redacted:
+        redacted = _URL_CREDS_RE.sub(rf"\1{_REDACTED_SECRET}@", redacted)
+    if " " in redacted or "\t" in redacted:
+        redacted = _AUTH_HEADER_RE.sub(rf"\1 {_REDACTED_SECRET}", redacted)
     redacted = _KNOWN_TOKEN_RE.sub(_REDACTED_SECRET, redacted)
-    redacted = _KV_SECRET_RE.sub(rf"\1\2\3{_REDACTED_SECRET}\3", redacted)
-    redacted = _WINDOWS_DRIVE_PATH_RE.sub(_REDACTED_PATH, redacted)
-    redacted = _POSIX_HOME_PATH_RE.sub(_REDACTED_PATH, redacted)
+    if ":" in redacted or "=" in redacted:
+        redacted = _KV_SECRET_RE.sub(_replace_kv_secret, redacted)
+    if ":" in redacted:
+        redacted = _WINDOWS_DRIVE_PATH_RE.sub(_REDACTED_PATH, redacted)
+    if (
+        "/Users/" in redacted
+        or "/home/" in redacted
+        or "/private/var/folders/" in redacted
+    ):
+        redacted = _POSIX_HOME_PATH_RE.sub(_REDACTED_PATH, redacted)
 
     if max_chars <= 0 or len(redacted) <= max_chars:
         return redacted
@@ -192,12 +218,11 @@ def normalize_bus_route_stdin_payload(
 
     raw_to = data.get("to")
     raw_kind = data.get("kind")
-    if (
-        isinstance(raw_to, str)
-        and raw_to.strip()
-        and isinstance(raw_kind, str)
-        and raw_kind.strip().upper() in _VALID_COMMS_KINDS
-    ):
+    # Preserve explicit valid CommsEnvelopeV1 messages byte-for-byte across all
+    # canonical kinds and channel/role addresses (e.g., #pr-ready, @cos, @l0).
+    if isinstance(raw_kind, str) and raw_kind.strip():
+        return stdin_bytes
+    if isinstance(raw_to, str) and raw_to.strip().startswith(("@", "#")):
         return stdin_bytes
 
     if not any(k in data for k in _LAUNCH_ROUTE_HINT_KEYS):
@@ -216,10 +241,11 @@ def normalize_bus_route_stdin_payload(
     )
     if not recipient_raw:
         recipient_raw = "l0"
-    to_addr = recipient_raw if recipient_raw.startswith("@") else f"@{recipient_raw}"
+    to_addr = (
+        recipient_raw if recipient_raw.startswith(("@", "#")) else f"@{recipient_raw}"
+    )
 
-    kind_raw = str(raw_kind or "PROGRESS").strip().upper()
-    kind = kind_raw if kind_raw in _VALID_COMMS_KINDS else "PROGRESS"
+    kind = "PROGRESS"
     priority = str(data.get("priority") or "NORMAL").strip().upper() or "NORMAL"
     message = str(
         data.get("message")
@@ -358,7 +384,6 @@ def classify_native_process_outcome(
     stderr: str | bytes | None = None,
 ) -> NativeProcessOutcome:
     """Classify the outcome of spawning a verified native Blood process."""
-    safe_stderr_tail = redact_bucket_a_stderr(stderr)
     if timed_out:
         return NativeProcessOutcome(
             used_native=False,
@@ -366,7 +391,7 @@ def classify_native_process_outcome(
             reason="native_timeout",
             record_cb_failure=True,
             trip_breaker=False,
-            stderr_tail=safe_stderr_tail,
+            stderr_tail=redact_bucket_a_stderr(stderr),
         )
     if os_error is not None:
         return NativeProcessOutcome(
@@ -375,7 +400,7 @@ def classify_native_process_outcome(
             reason=f"native_os_error:{os_error}" if os_error else "native_os_error",
             record_cb_failure=True,
             trip_breaker=False,
-            stderr_tail=safe_stderr_tail,
+            stderr_tail=redact_bucket_a_stderr(stderr),
         )
     if returncode is None:
         return NativeProcessOutcome(
@@ -384,7 +409,7 @@ def classify_native_process_outcome(
             reason="native_no_exit_code",
             record_cb_failure=True,
             trip_breaker=False,
-            stderr_tail=safe_stderr_tail,
+            stderr_tail=redact_bucket_a_stderr(stderr),
         )
     if returncode == EXIT_NOT_YET_LINKED:
         return NativeProcessOutcome(
@@ -393,7 +418,7 @@ def classify_native_process_outcome(
             reason="native_not_yet_linked",
             record_cb_failure=False,
             trip_breaker=False,
-            stderr_tail=safe_stderr_tail,
+            stderr_tail=redact_bucket_a_stderr(stderr),
         )
     if returncode == 0:
         return NativeProcessOutcome(
@@ -404,6 +429,7 @@ def classify_native_process_outcome(
             trip_breaker=False,
             stderr_tail="",
         )
+    safe_stderr_tail = redact_bucket_a_stderr(stderr)
     if fallback_on_nonzero:
         return NativeProcessOutcome(
             used_native=False,

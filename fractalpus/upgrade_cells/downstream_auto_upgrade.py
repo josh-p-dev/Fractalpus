@@ -1760,6 +1760,7 @@ def run_downstream_auto_upgrade(
     expected_wheel_sha256: str | None = None,
     parity_manifest_path: Path | str | None = None,
     check_parity_gate: bool = False,
+    check_depot_drift: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Execute one fail-closed downstream opt-in auto-upgrade check/apply cycle."""
@@ -2266,19 +2267,77 @@ def run_downstream_auto_upgrade(
             write_state(state_path, receipt)
         else:
             _write_dual_state(receipt)
+        if check_depot_drift:
+            receipt["depot_drift"] = check_depot_version_drift()
         return receipt
 
 
-def format_status_line(state: dict[str, Any], cfg: dict[str, Any]) -> str:
+def check_depot_version_drift(
+    *,
+    package_name: str = "smartscript-depot",
+    installed_version: str | None = None,
+    latest_version: str | None = None,
+    github_repo: str = "josh-p-dev/Smartscript-Depot",
+    api_base_url: str = "https://api.github.com",
+    timeout: float = 5.0,
+    offline: bool = False,
+    upgrade_command: str | None = None,
+) -> dict[str, Any]:
+    """Read-only helper delegating to :func:`fractalpus.depot.depot_registry.detect_depot_version_drift`."""
+    from fractalpus.depot.depot_registry import detect_depot_version_drift
+
+    return detect_depot_version_drift(
+        package_name=package_name,
+        installed_version=installed_version,
+        latest_version=latest_version,
+        github_repo=github_repo,
+        api_base_url=api_base_url,
+        timeout=timeout,
+        offline=offline,
+        upgrade_command=upgrade_command,
+    )
+
+
+def format_depot_drift_hint(drift: dict[str, Any] | None) -> str:
+    """Format a crisp one-line summary for a ``detect_depot_version_drift`` result."""
+    if not isinstance(drift, dict):
+        return ""
+    status = str(drift.get("status") or "").strip().lower()
+    if not status or status == "up_to_date":
+        return ""
+    hint = str(drift.get("upgrade_hint") or "").strip()
+    if status == "outdated":
+        inst = str(drift.get("installed_version") or "unknown")
+        latest = str(drift.get("latest_version") or "unknown")
+        if hint:
+            return f"[depot-drift] status=outdated installed={inst} latest={latest} upgrade={hint}"
+        return f"[depot-drift] status=outdated installed={inst} latest={latest}"
+    if status == "missing":
+        if hint:
+            return f"[depot-drift] status=missing install={hint}"
+        return "[depot-drift] status=missing"
+    if status == "offline":
+        return "[depot-drift] status=offline"
+    return f"[depot-drift] status={status}"
+
+
+def format_status_line(
+    state: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    depot_drift: dict[str, Any] | None = None,
+) -> str:
     enabled = "ON" if cfg.get("enabled") else "OFF"
     inst = state.get("installed_version") or get_installed_version()
     latest = state.get("latest_version") or "unknown"
     nxt = state.get("next_check_utc") or "never"
-    return (
+    base = (
         f"[auto-upgrade] enabled={enabled} channel={cfg.get('channel')} "
         f"interval={cfg.get('check_interval_minutes')}m allow_major={cfg.get('allow_major')} "
         f"installed={inst} latest={latest} next_check={nxt}"
     )
+    drift_hint = format_depot_drift_hint(depot_drift)
+    return f"{base} {drift_hint}" if drift_hint else base
 
 
 __all__ = [
@@ -2288,6 +2347,7 @@ __all__ = [
     "LOCK_FILENAME",
     "STATE_FILENAME",
     "acquire_lock",
+    "check_depot_version_drift",
     "compare_semver",
     "count_active_shifts",
     "default_repos_registry_path",
@@ -2295,6 +2355,7 @@ __all__ = [
     "default_user_state_dir",
     "default_xdg_config_path",
     "fetch_latest_github_release",
+    "format_depot_drift_hint",
     "format_status_line",
     "get_installed_version",
     "is_auto_upgrade_enabled",

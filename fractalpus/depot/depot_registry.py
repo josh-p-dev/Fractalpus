@@ -5,10 +5,14 @@ Pure Python 3.10+ stdlib only (no external dependencies).
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import re
+import urllib.error
+import urllib.request
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +25,8 @@ from fractalpus.depot.trust_score_and_revocation_bus import (
 from fractalpus.smartscripts.port_graph import PortSpec
 
 __all__ = [
+    "DEFAULT_DEPOT_GITHUB_REPO",
+    "DEFAULT_DEPOT_PACKAGE_NAME",
     "DepotManifest",
     "DepotPackEntry",
     "DepotRegistry",
@@ -28,11 +34,179 @@ __all__ = [
     "PackNotFoundError",
     "PackQuarantinedError",
     "PackRef",
+    "detect_depot_version_drift",
 ]
+
+DEFAULT_DEPOT_PACKAGE_NAME = "smartscript-depot"
+DEFAULT_DEPOT_GITHUB_REPO = "josh-p-dev/Smartscript-Depot"
 
 _IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _REF_RE = re.compile(r"^depot/([^/@]+)/([^/@]+)@(.+)$")
+_DEPOT_SEMVER_RE = re.compile(
+    r"^[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def _parse_depot_semver(raw: Any) -> tuple[int, int, int, tuple[str, ...]] | None:
+    """Parse SemVer 2.0.0 with optional leading ``v``/``V`` into a numeric tuple."""
+    if not isinstance(raw, str):
+        return None
+    match = _DEPOT_SEMVER_RE.match(raw.strip())
+    if match is None:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    pre_raw = match.group(4)
+    prerelease = tuple(pre_raw.split(".")) if pre_raw is not None else ()
+    return (major, minor, patch, prerelease)
+
+
+def _compare_depot_semver(
+    a: tuple[int, int, int, tuple[str, ...]],
+    b: tuple[int, int, int, tuple[str, ...]],
+) -> int:
+    """Compare parsed depot SemVer tuples numerically; return -1, 0, or 1."""
+    core_a, core_b = (a[0], a[1], a[2]), (b[0], b[1], b[2])
+    if core_a < core_b:
+        return -1
+    if core_a > core_b:
+        return 1
+    pre_a, pre_b = a[3], b[3]
+    if not pre_a and not pre_b:
+        return 0
+    if not pre_a:
+        return 1
+    if not pre_b:
+        return -1
+    for id_a, id_b in zip(pre_a, pre_b):
+        if id_a == id_b:
+            continue
+        a_num = id_a.isascii() and id_a.isdigit()
+        b_num = id_b.isascii() and id_b.isdigit()
+        if a_num and b_num:
+            return -1 if int(id_a) < int(id_b) else 1
+        if a_num != b_num:
+            return -1 if a_num else 1
+        return -1 if id_a < id_b else 1
+    if len(pre_a) < len(pre_b):
+        return -1
+    if len(pre_a) > len(pre_b):
+        return 1
+    return 0
+
+
+def detect_depot_version_drift(
+    *,
+    package_name: str = DEFAULT_DEPOT_PACKAGE_NAME,
+    installed_version: str | None = None,
+    latest_version: str | None = None,
+    github_repo: str = DEFAULT_DEPOT_GITHUB_REPO,
+    api_base_url: str = "https://api.github.com",
+    timeout: float = 5.0,
+    offline: bool = False,
+    upgrade_command: str | None = None,
+) -> dict[str, Any]:
+    """Detect read-only version drift for an installed ``smartscript-depot`` package.
+
+    Pure stdlib, zero silent mutations, graceful offline/network degradation.
+    """
+    checked_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base_result: dict[str, Any] = {
+        "ok": True,
+        "package": package_name,
+        "status": "up_to_date",
+        "installed_version": None,
+        "latest_version": None,
+        "drifted": False,
+        "upgrade_hint": "",
+        "checked_at_utc": checked_at_utc,
+        "github_repo": github_repo,
+        "error": "",
+    }
+
+    if installed_version is None:
+        try:
+            raw_installed: str | None = importlib.metadata.version(package_name)
+        except importlib.metadata.PackageNotFoundError:
+            base_result["status"] = "missing"
+            base_result["upgrade_hint"] = (
+                upgrade_command
+                or f"python -m pip install --upgrade git+https://github.com/{github_repo}.git"
+            )
+            if latest_version is not None:
+                base_result["latest_version"] = str(latest_version).strip().lstrip("vV") or None
+            return base_result
+    else:
+        raw_installed = str(installed_version)
+
+    norm_installed = raw_installed.strip().lstrip("vV")
+    base_result["installed_version"] = norm_installed or None
+
+    raw_latest: str
+    if latest_version is None:
+        if offline:
+            base_result["status"] = "offline"
+            base_result["error"] = "offline"
+            return base_result
+        url = f"{api_base_url.rstrip('/')}/repos/{github_repo}/releases/latest"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "fractalpus-depot-drift",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            base_result["status"] = "offline"
+            base_result["error"] = str(exc)
+            return base_result
+        tag_name = str(payload.get("tag_name") or "").strip() if isinstance(payload, Mapping) else ""
+        if not tag_name:
+            base_result["status"] = "offline"
+            base_result["error"] = "missing_tag_name"
+            return base_result
+        raw_latest = tag_name
+    else:
+        raw_latest = str(latest_version)
+
+    norm_latest = raw_latest.strip().lstrip("vV")
+    base_result["latest_version"] = norm_latest or None
+
+    parsed_installed = _parse_depot_semver(raw_installed)
+    parsed_latest = _parse_depot_semver(raw_latest)
+    if parsed_installed is None or parsed_latest is None:
+        base_result["ok"] = False
+        base_result["status"] = "invalid_version"
+        base_result["drifted"] = False
+        base_result["upgrade_hint"] = ""
+        if parsed_installed is None and parsed_latest is None:
+            base_result["error"] = "invalid_installed_and_latest_version"
+        elif parsed_installed is None:
+            base_result["error"] = "invalid_installed_version"
+        else:
+            base_result["error"] = "invalid_latest_version"
+        return base_result
+
+    if _compare_depot_semver(parsed_installed, parsed_latest) < 0:
+        base_result["status"] = "outdated"
+        base_result["drifted"] = True
+        base_result["upgrade_hint"] = (
+            upgrade_command
+            or f"python -m pip install --upgrade git+https://github.com/{github_repo}.git@v{norm_latest}"
+        )
+        return base_result
+
+    base_result["status"] = "up_to_date"
+    base_result["drifted"] = False
+    base_result["upgrade_hint"] = ""
+    return base_result
 
 
 class DepotRegistryError(Exception):

@@ -13,8 +13,9 @@ import logging
 import os
 import tempfile
 import threading
+import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,10 @@ from fractalpus.smartscripts.healer import (
     sync_health_record_fields,
 )
 from fractalpus.smartscripts.pack_loader import load_declarative_packs_in_category
+from fractalpus.smartscripts.pre_pr_reachability_cell import (
+    format_reachability_failure,
+    run_pre_pr_reachability_gate,
+)
 from fractalpus.smartscripts.runtime import (
     SmartScriptExecutionReceipt,
     SmartScriptRuntime,
@@ -922,6 +927,43 @@ def run_fleet_script(
     if effective_dry_run or "dry_run" not in effective_inputs:
         effective_inputs["dry_run"] = effective_dry_run
 
+    reachability_verdict: dict[str, Any] | None = None
+    if (
+        skill_id == "pre-pr-verify"
+        and not effective_dry_run
+        and effective_inputs.get("skip_reachability_gate") is not True
+    ):
+        gate_root = effective_inputs.get("repo_root") or "."
+        gate_base = effective_inputs.get("base_ref") or None
+        reachability_verdict = run_pre_pr_reachability_gate(
+            gate_root,
+            base_ref=str(gate_base) if gate_base else None,
+        )
+        if not reachability_verdict["ok"]:
+            msg = format_reachability_failure(reachability_verdict)
+            return SmartScriptExecutionReceipt(
+                receipt_id=f"reachability-{uuid.uuid4().hex[:12]}",
+                timestamp_utc=_utc_now_iso(),
+                skill_id=skill_id,
+                version=int(version or 1),
+                workflow_name="pre-pr-verify",
+                execution_mode="pre_pr_reachability_gate",
+                hit_or_miss="miss",
+                success=False,
+                fallback_reason=msg,
+                error_details={
+                    "error_code": "reachability_gate_failed",
+                    "message": msg,
+                    "unreachable_modules": list(reachability_verdict["unreachable_modules"]),
+                    "reachability_gate": reachability_verdict,
+                },
+                outputs={
+                    "ok": False,
+                    "reachability_gate": reachability_verdict,
+                },
+                latency_ms=float(reachability_verdict["elapsed_ms"]),
+            )
+
     repair_fn = repair_callback_fn if repair_callback_fn is not None else build_fleet_repair_callback
     h_cls = healer_cls if healer_cls is not None else SelfHealingEngine
     r_cls = runtime_cls if runtime_cls is not None else SmartScriptRuntime
@@ -939,13 +981,16 @@ def run_fleet_script(
         callable_registry=dict(callable_registry or {}),
         healer=healer,
     )
-    return runtime.run(
+    receipt = runtime.run(
         skill_id,
         effective_inputs,
         version=version,
         auto_heal=auto_heal,
         dry_run=effective_dry_run,
     )
+    if reachability_verdict is not None:
+        receipt.outputs["reachability_gate"] = reachability_verdict
+    return receipt
 
 
 def dispatch_smartscript(
@@ -958,14 +1003,51 @@ def dispatch_smartscript(
     dispatcher_cls: type[UnifiedSmartScriptDispatcher] | None = None,
 ) -> UnifiedDispatchReceipt:
     """Dispatch any compiled, declarative ``smartscript.v2``, or ``ops_pack`` skill via one contract."""
+    effective_inputs: dict[str, Any] = dict(inputs or {})
+    effective_dry_run = bool(dry_run) or (effective_inputs.get("dry_run") is True)
+
+    reachability_verdict: dict[str, Any] | None = None
+    if (
+        pack_id == "pre-pr-verify"
+        and not effective_dry_run
+        and effective_inputs.get("skip_reachability_gate") is not True
+    ):
+        gate_root = effective_inputs.get("repo_root") or "."
+        gate_base = effective_inputs.get("base_ref") or None
+        reachability_verdict = run_pre_pr_reachability_gate(
+            gate_root,
+            base_ref=str(gate_base) if gate_base else None,
+        )
+        if not reachability_verdict["ok"]:
+            msg = format_reachability_failure(reachability_verdict)
+            return UnifiedDispatchReceipt(
+                ok=False,
+                skill_id=pack_id,
+                requested_id=pack_id,
+                pack_format="compiled_skill",
+                status="failed",
+                error_code="reachability_gate_failed",
+                error=msg,
+                dry_run=False,
+                latency_ms=float(reachability_verdict["elapsed_ms"]),
+                output={
+                    "ok": False,
+                    "reachability_gate": reachability_verdict,
+                },
+            )
+
     d_cls = dispatcher_cls if dispatcher_cls is not None else UnifiedSmartScriptDispatcher
     dispatcher = d_cls(store_dir=store_dir)
-    return dispatcher.run(
+    receipt = dispatcher.run(
         pack_id,
         inputs,
         dry_run=dry_run,
         persist_receipt=persist_receipt,
     )
+    if reachability_verdict is not None:
+        merged_output = {**dict(receipt.output or {}), "reachability_gate": reachability_verdict}
+        return replace(receipt, output=merged_output)
+    return receipt
 
 
 def audit_fleet_pack_reachability(

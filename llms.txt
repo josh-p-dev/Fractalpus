@@ -1,4 +1,4 @@
-# Fractalpus (`5.21.85`)
+# Fractalpus (`5.21.86`)
 
 ## Adaptive Onboarding (Read-Only First — Consent Before Changing Anything)
 
@@ -29,7 +29,7 @@ command -v fractalpus || python3 -m fractalpus --version
 # Post-consent only (after explicit scoped approval):
 # Install the latest GitHub Release wheel (NEVER git clone for end users; NOT on PyPI)
 # Latest release page: https://github.com/josh-p-dev/Fractalpus/releases/latest
-python3 -m pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.85/fractalpus-5.21.85-py3-none-any.whl
+python3 -m pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.86/fractalpus-5.21.86-py3-none-any.whl
 
 # Sync plugin assets & initialize with the user's approved choices
 fractalpus install --mode copy
@@ -272,14 +272,14 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live `v5.21.85` Capabilities & Parity Snapshot
+## Live `v5.21.86` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.21.85` · `243` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `84` scripts · `111` native Blood crates (`fractalpus-native/`) · `13` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.21.86` · `243` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `84` scripts · `111` native Blood crates (`fractalpus-native/`) · `13` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus coupling-based 1-hop sniper fast path.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=131`, `enabled_capabilities_count=15` (verify live receipts via `fractalpus capabilities --verify-live`).
-- **`v5.21.85` Highlights (`CHANGELOG.md`):** **Emergent Human-Centered Onboarding (`Epic #9999`: `EMERG-1..4`, `#10042`):** Replaced static menu-driven onboarding with a personalized… · **SmartScripts, Epistemic Integrity & Pure-Blood S0 (`#10047`, `#10046`, `#10045`, `#10044`, `#10043`, `SING-16B #10034`, `SING-40… · **Runtime, Upgrade, Autopilot & Native-Routing Cures (`Epic #10000`: `P0-RUC-1..4`, `#10029`, `#10037`, `#10032`, `#10026`):** Cured…
+- **`v5.21.86` Highlights (`CHANGELOG.md`):** **Crucible B & Live Windows Upgrade/Install Cures (`Epic #10064`: `CRUCB-1..4`, `#10070`, `#10071`, `#10073`, `#10072`):** Cured Windows… · **Round-2 Emergent Onboarding Refinements (`Epic #10062` / `#10063` / `#10069`):** Applied 4 post-eval emergent onboarding refinements. · **Live RSI Cures & Cellular Decomposition (`Epic #10050` `SING-43`, `SING-44B`: `#10059`, `#10058`, `#10060`, `#10061`):** Cured…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
 

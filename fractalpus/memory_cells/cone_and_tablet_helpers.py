@@ -544,57 +544,13 @@ def load_compiled_scar_guards(
     *,
     include_inactive: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fail-open loader for ``.ops/rsi/compiled_scar_guards.json`` with SHA-384 provenance."""
-    if repo_root_or_path is None:
-        return []
-    raw_str = str(repo_root_or_path).strip()
-    if not raw_str:
-        return []
-    base = Path(raw_str)
-    try:
-        if base.is_dir():
-            target = base / DEFAULT_COMPILED_SCAR_GUARDS_RELPATH
-            source_label = DEFAULT_COMPILED_SCAR_GUARDS_RELPATH
-        else:
-            target = base
-            source_label = target.name or DEFAULT_COMPILED_SCAR_GUARDS_RELPATH
-        if not target.is_file():
-            return []
-        raw_text = target.read_text(encoding="utf-8-sig")
-        parsed = json.loads(raw_text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
-        return []
+    """Fail-open loader unifying all 3 ``.ops/rsi/`` scar artifact filenames with SHA-384 provenance."""
+    from fractalpus.rsi.scar_artifact_resolver import load_unified_scar_guards
 
-    if isinstance(parsed, Mapping):
-        raw_guards = parsed.get("guards")
-        if not isinstance(raw_guards, list):
-            return []
-    elif isinstance(parsed, list):
-        raw_guards = parsed
-    else:
-        return []
-
-    results: list[dict[str, Any]] = []
-    for entry in raw_guards:
-        if not isinstance(entry, Mapping):
-            continue
-        if not include_inactive and entry.get("active") is False:
-            continue
-        item = dict(entry)
-        sha384 = _normalize_sha384_or_compute(item.get("sha384"), item)
-        trust_tier = normalize_scar_trust_tier(
-            item.get("trust_tier") or ScarTrustTier.RECEIPT_VERIFIED.value
-        )
-        item["sha384"] = sha384
-        item["trust_tier"] = trust_tier
-        item["provenance"] = {
-            "source_kind": "compiled_scar_guard",
-            "source_path": source_label,
-            "sha384": sha384,
-            "trust_tier": trust_tier,
-        }
-        results.append(item)
-    return results
+    return load_unified_scar_guards(
+        repo_root_or_path,
+        include_inactive=include_inactive,
+    )
 
 
 def _canonical_cone_entry_id(entry: Mapping[str, Any]) -> str:

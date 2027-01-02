@@ -32,6 +32,11 @@ from fractalpus.rsi.pareto_evolver import (
     enforce_mutation_firewall,
     harvest_execution_traces,
 )
+from fractalpus.rsi.scar_artifact_resolver import (
+    DEFAULT_COMPILED_GUARDS_LATEST_RELPATH,
+    load_unified_scar_artifacts,
+    resolve_scar_artifact_paths,
+)
 from fractalpus.rsi_propose_cells.borax_tournament import (
     _resolve_repo_root,
     run_borax_tournament,
@@ -54,7 +59,7 @@ DEFAULT_TIMEOUT_SEC = 45.0
 
 RSI_DIR_REL_PATH = Path(".ops") / "rsi"
 LIVING_CYCLE_FILENAME = "living_cycle_latest.json"
-COMPILED_GUARDS_FILENAME = "compiled_guards_latest.json"
+COMPILED_GUARDS_FILENAME = Path(DEFAULT_COMPILED_GUARDS_LATEST_RELPATH).name
 SCARS_TRIAGED_FILENAME = "scars_triaged_latest.json"
 WAVE_BRIEF_FILENAME = "wave_brief_latest.md"
 PENDING_TOURNAMENT_FILENAME = "borax_tournament_pending.json"
@@ -381,6 +386,8 @@ def run_rsi_living_tick(
             repo_root=repo_path,
             now_utc=now_iso,
         )
+        prior_scar_paths = resolve_scar_artifact_paths(repo_path)
+        prior_scar_entries = load_unified_scar_artifacts(repo_path, include_inactive=False)
 
         plan = build_wave_plan(
             findings,
@@ -449,6 +456,9 @@ def run_rsi_living_tick(
         "guards": {
             "code_guards_count": len(code_guards),
             "wave_guards_count": len(wave_guards),
+            "resolved_prior_artifacts_count": len(prior_scar_paths),
+            "resolved_prior_scar_count": len(prior_scar_entries),
+            "resolved_prior_artifact_files": [p.name for p in prior_scar_paths],
         },
         "plan": {
             "epics_count": len(plan.get("epics") or []),

@@ -510,106 +510,10 @@ def _extract_banned_model_rules(configs: list[dict[str, Any]]) -> tuple[list[str
 
 
 def _check_compiled_scar_guards(repo_dir: Path) -> dict[str, Any]:
-    """Validate .ops/rsi/compiled_scar_guards.json health (missing | valid | corrupt)."""
-    try:
-        from fractalpus.memory_cells.cone_and_tablet_helpers import (
-            DEFAULT_COMPILED_SCAR_GUARDS_RELPATH,
-        )
+    """Validate scar artifact health across all 3 canonical ``.ops/rsi/`` filenames."""
+    from fractalpus.rsi.scar_artifact_resolver import inspect_scar_artifacts_health
 
-        relpath = DEFAULT_COMPILED_SCAR_GUARDS_RELPATH
-    except Exception:  # noqa: BLE001
-        relpath = ".ops/rsi/compiled_scar_guards.json"
-
-    target = repo_dir / relpath
-    if not target.is_file():
-        return {
-            "name": "compiled_scar_guards",
-            "status": "fail",
-            "ok": False,
-            "summary": f"missing ({relpath})",
-            "details": {"path": relpath, "state": "missing", "count": 0, "active_count": 0},
-            "remediation": f"Run 'fractalpus arena --compile-scars' to create {relpath}.",
-        }
-
-    try:
-        parsed = json.loads(target.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        return {
-            "name": "compiled_scar_guards",
-            "status": "fail",
-            "ok": False,
-            "summary": f"corrupt JSON ({relpath})",
-            "details": {
-                "path": relpath,
-                "state": "corrupt",
-                "count": 0,
-                "active_count": 0,
-                "error": str(exc),
-            },
-            "remediation": (
-                f"Delete or repair corrupt {relpath}, then run 'fractalpus arena --compile-scars'."
-            ),
-        }
-
-    if isinstance(parsed, dict):
-        raw_guards = parsed.get("guards")
-        if not isinstance(raw_guards, list):
-            return {
-                "name": "compiled_scar_guards",
-                "status": "fail",
-                "ok": False,
-                "summary": f"corrupt schema ({relpath}: expected 'guards' list)",
-                "details": {"path": relpath, "state": "corrupt", "count": 0, "active_count": 0},
-                "remediation": (
-                    f"Delete or repair corrupt {relpath}, then run 'fractalpus arena --compile-scars'."
-                ),
-            }
-    elif isinstance(parsed, list):
-        raw_guards = parsed
-    else:
-        return {
-            "name": "compiled_scar_guards",
-            "status": "fail",
-            "ok": False,
-            "summary": f"corrupt schema ({relpath}: expected JSON object or array)",
-            "details": {"path": relpath, "state": "corrupt", "count": 0, "active_count": 0},
-            "remediation": (
-                f"Delete or repair corrupt {relpath}, then run 'fractalpus arena --compile-scars'."
-            ),
-        }
-
-    invalid_entries = sum(1 for entry in raw_guards if not isinstance(entry, dict))
-    if invalid_entries > 0:
-        return {
-            "name": "compiled_scar_guards",
-            "status": "fail",
-            "ok": False,
-            "summary": f"corrupt entries ({invalid_entries} non-object item(s) in {relpath})",
-            "details": {
-                "path": relpath,
-                "state": "corrupt",
-                "count": len(raw_guards),
-                "invalid_entries": invalid_entries,
-            },
-            "remediation": (
-                f"Delete or repair corrupt {relpath}, then run 'fractalpus arena --compile-scars'."
-            ),
-        }
-
-    active_count = sum(1 for entry in raw_guards if entry.get("active") is not False)
-    return {
-        "name": "compiled_scar_guards",
-        "status": "ok",
-        "ok": True,
-        "summary": f"valid ({len(raw_guards)} guard(s), {active_count} active)",
-        "details": {
-            "path": relpath,
-            "state": "valid",
-            "count": len(raw_guards),
-            "active_count": active_count,
-        },
-        "remediation": "",
-    }
+    return inspect_scar_artifacts_health(repo_dir)
 
 
 def _build_peer_review_doctor_payload(repo_dir: Path) -> dict[str, Any]:

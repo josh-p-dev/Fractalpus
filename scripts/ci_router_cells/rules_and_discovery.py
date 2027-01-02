@@ -183,27 +183,38 @@ _NATIVE_BRIDGE_TRIGGER_PREFIXES = (
     "fractalpus/native_cutover/",
     "skills/blood/",
 )
-_NATIVE_BRIDGE_TRIGGER_EXACT = frozenset(
-    {
-        "fractalpus/native_blood_runner.py",
-        "hooks/native_hook_shim.py",
-        "scripts/dual_mode_dispatch.py",
-        ".github/workflows/blood-ci.yml",
-        ".github/workflows/ci.yml",
-        ".github/workflows/release.yml",
-        "pcp/roles/blood_worker.md",
-        "pcp/roles/registry.json",
-        "scripts/pcp_engine.py",
-        "fractalpus/bus_cells/_shared.py",
-        "tests/test_r50_native_blood_runner.py",
-        "tests/test_r53_2_unified_native_blood_binary.py",
-        "tests/test_bb6_native_security_concurrency_interop.py",
-    }
-)
 _NATIVE_BRIDGE_TEST_TARGETS = (
     "tests/test_r50_native_blood_runner.py",
     "tests/test_r53_2_unified_native_blood_binary.py",
     "tests/test_bb6_native_security_concurrency_interop.py",
+)
+_NATIVE_BRIDGE_RUNTIME_FILES = frozenset(
+    {
+        "fractalpus/native_blood_runner.py",
+        "hooks/native_hook_shim.py",
+        "scripts/dual_mode_dispatch.py",
+    }
+)
+_NATIVE_BRIDGE_WORKFLOW_FILES = frozenset(
+    {
+        ".github/workflows/blood-ci.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+    }
+)
+_NATIVE_BRIDGE_PCP_BUS_FILES = frozenset(
+    {
+        "pcp/roles/blood_worker.md",
+        "pcp/roles/registry.json",
+        "scripts/pcp_engine.py",
+        "fractalpus/bus_cells/_shared.py",
+    }
+)
+_NATIVE_BRIDGE_TRIGGER_EXACT = (
+    _NATIVE_BRIDGE_RUNTIME_FILES
+    | _NATIVE_BRIDGE_WORKFLOW_FILES
+    | _NATIVE_BRIDGE_PCP_BUS_FILES
+    | frozenset(_NATIVE_BRIDGE_TEST_TARGETS)
 )
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 SCOPED_SINGLE_SHARD_MAX_TESTS = 25
@@ -241,12 +252,16 @@ _FAST_PATH_PCP_TESTS: tuple[str, ...] = _discover_tests(
 )
 _DOCS_ASSET_PREFIXES = ("docs/", "assets/", "skills/", "pcp/", "rules/", "templates/")
 
-_PACKAGING_EXACT_FILES = frozenset(
+_PACKAGING_MANIFEST_FILES = frozenset(
     {
         "pyproject.toml",
         "MANIFEST.in",
         "plugin.json",
         "hooks.json",
+    }
+)
+_PACKAGING_RELEASE_FILES = frozenset(
+    {
         "scripts/wheel_smoke_gate.py",
         "fractalpus/_build_backend.py",
         "fractalpus/local_self_upgrade.py",
@@ -254,6 +269,7 @@ _PACKAGING_EXACT_FILES = frozenset(
         "fractalpus/__init__.py",
     }
 )
+_PACKAGING_EXACT_FILES = _PACKAGING_MANIFEST_FILES | _PACKAGING_RELEASE_FILES
 _PASSIVE_DOCS_ROOT_EXACT = frozenset(
     {
         "readme.md",

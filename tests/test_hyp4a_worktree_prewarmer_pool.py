@@ -202,14 +202,17 @@ def test_probe_ram_telemetry_returns_well_formed_dict() -> None:
 def test_command_spec_argparse_dispatch(tmp_path: Path, capsys) -> None:
     import argparse
 
-    from fractalpus.commands.worktree_pool_cmd import COMMAND_SPEC
+    from fractalpus.commands import get_command_spec
+
+    spec = get_command_spec("worktree-pool")
+    assert spec is not None
 
     repo = _init_repo(tmp_path)
     ops_dir = repo / ".ops"
 
     parser = argparse.ArgumentParser(prog="fractalpus")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    COMMAND_SPEC.register_parser(subparsers)
+    spec.register_parser(subparsers)
 
     args = parser.parse_args(
         [
@@ -222,7 +225,7 @@ def test_command_spec_argparse_dispatch(tmp_path: Path, capsys) -> None:
             "--json",
         ]
     )
-    rc = COMMAND_SPEC.handler(args)
+    rc = spec.handler(args)
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ready_count"] == 0

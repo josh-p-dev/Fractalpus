@@ -84,6 +84,15 @@ DRIFT_MISSING_TARGET_SYMBOL = "missing_target_symbol"
 DRIFT_SCHEMA_OR_SHA_DRIFT = "schema_or_sha_drift"
 DRIFT_RECOMPILE_RECEIPTS_FILENAME = "drift_recompile_receipts.jsonl"
 _DRIFT_COOLDOWN_FILENAME = ".drift_cooldown.json"
+_MAX_NON_CONVERGING_RETRIES = 2
+
+
+def _error_signature(drift_kinds: Sequence[str], error: str) -> str:
+    """Return a deterministic digest representing a drift/error failure signature."""
+    norm_kinds = ",".join(sorted({str(k).strip() for k in drift_kinds if str(k).strip()}))
+    norm_err = " ".join(str(error or "").strip().split())[:240]
+    raw = f"{norm_kinds}|{norm_err}".encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:24]
 
 
 def _tail_text(value: Any, *, limit: int = 1000) -> str:
@@ -167,38 +176,71 @@ def _save_drift_cooldown(
     drift_kinds: Sequence[str] = (),
     max_cooldown_s: float = 86400.0,
     circuit_breaker_threshold: int = 1,
-) -> None:
+    error_signature: str = "",
+    non_converging: bool = False,
+) -> dict[str, Any]:
     if cooldown_s <= 0.0 or not skill_dir.is_dir():
-        return
+        return {}
     prev = _load_drift_cooldown(skill_dir)
+    normalized_kinds = sorted(set(drift_kinds))
+    eff_error_sig = error_signature or _error_signature(normalized_kinds, error)
     same_hash = str(prev.get("content_hash") or "") == content_hash
+    prev_error_sig = str(prev.get("error_signature") or "")
+    same_error_sig = bool(eff_error_sig and prev_error_sig and prev_error_sig == eff_error_sig)
     prev_attempts = prev.get("attempt_count")
+    has_prev_attempts = (
+        isinstance(prev_attempts, int)
+        and not isinstance(prev_attempts, bool)
+        and prev_attempts >= 0
+    )
     attempt_count = (
         int(prev_attempts) + 1
-        if same_hash and isinstance(prev_attempts, int) and not isinstance(prev_attempts, bool) and prev_attempts >= 0
+        if (same_hash or same_error_sig) and has_prev_attempts
         else 1
     )
-    normalized_kinds = sorted(set(drift_kinds))
+    prev_non_conv = prev.get("non_converging_attempts")
+    has_prev_non_conv = (
+        isinstance(prev_non_conv, int)
+        and not isinstance(prev_non_conv, bool)
+        and prev_non_conv >= 0
+    )
+    non_converging_attempts = (
+        (int(prev_non_conv) + 1 if (same_hash or same_error_sig) and has_prev_non_conv else 1)
+        if non_converging
+        else (int(prev_non_conv) if same_hash and has_prev_non_conv else 0)
+    )
     effective_cooldown_s = min(
         float(max_cooldown_s),
         float(cooldown_s) * (2 ** max(0, attempt_count - 1)),
     )
-    circuit_open = (
+    bounded_threshold = min(int(circuit_breaker_threshold), _MAX_NON_CONVERGING_RETRIES)
+    missing_sym_open = (
         DRIFT_MISSING_TARGET_SYMBOL in normalized_kinds
         and attempt_count >= circuit_breaker_threshold
     )
-    circuit_reason = (
-        f"{DRIFT_MISSING_TARGET_SYMBOL} after {attempt_count} attempts"
-        if circuit_open
-        else ""
+    convergence_open = (
+        (same_error_sig and attempt_count >= _MAX_NON_CONVERGING_RETRIES)
+        or (non_converging and non_converging_attempts >= bounded_threshold)
     )
+    circuit_open = missing_sym_open or convergence_open
+    if missing_sym_open:
+        circuit_reason = f"{DRIFT_MISSING_TARGET_SYMBOL} after {attempt_count} attempts"
+    elif convergence_open:
+        circuit_reason = (
+            f"non_converging_drift ({','.join(normalized_kinds) or 'unknown'}) "
+            f"after {max(attempt_count, non_converging_attempts)} attempts"
+        )
+    else:
+        circuit_reason = ""
     payload = {
         "content_hash": content_hash,
+        "error_signature": eff_error_sig,
         "source_mtime_ns": _compute_source_mtime_ns(skill_dir),
         "last_attempt_ts": now_ts,
         "cooldown_until_ts": now_ts + effective_cooldown_s,
         "effective_cooldown_s": effective_cooldown_s,
         "attempt_count": attempt_count,
+        "non_converging_attempts": non_converging_attempts,
         "drift_kinds": normalized_kinds,
         "circuit_open": circuit_open,
         "circuit_reason": circuit_reason,
@@ -210,6 +252,7 @@ def _save_drift_cooldown(
         skill_dir / _DRIFT_COOLDOWN_FILENAME,
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
     )
+    return payload
 
 
 def _clear_drift_cooldown(skill_dir: Path) -> None:
@@ -1735,8 +1778,41 @@ def recompile_drifted_pack(
             candidate,
             post_swap_hook=post_swap_hook,
         )
+        skipped_quarantined = False
         if promoted:
-            _clear_drift_cooldown(skill_dir)
+            post_check = detect_pack_drift(
+                skill_dir,
+                repo_root=repo_root,
+                check_exit_code=False,
+            )
+            persistent_kinds = sorted(set(post_check.drift_kinds) & set(drift_kinds))
+            if persistent_kinds:
+                non_conv_err = (
+                    f"post_recompile_non_converging: drift persisted after promotion "
+                    f"({', '.join(persistent_kinds)})"
+                )
+                cd_state = _save_drift_cooldown(
+                    skill_dir,
+                    content_hash=_compute_pack_content_hash(skill_dir, persistent_kinds),
+                    error=non_conv_err,
+                    cooldown_s=cooldown,
+                    now_ts=now,
+                    stderr_tail=_tail_text(non_conv_err),
+                    drift_kinds=persistent_kinds,
+                    max_cooldown_s=max_cooldown,
+                    circuit_breaker_threshold=circuit_breaker_threshold,
+                    non_converging=True,
+                )
+                if bool(cd_state.get("circuit_open")):
+                    skipped_quarantined = True
+                    swap_err = (
+                        f"circuit_breaker_open: {cd_state.get('circuit_reason') or non_conv_err}"
+                    )
+                    promoted = False
+                else:
+                    swap_err = non_conv_err
+            else:
+                _clear_drift_cooldown(skill_dir)
         else:
             _save_drift_cooldown(
                 skill_dir,
@@ -1761,6 +1837,7 @@ def recompile_drifted_pack(
             provenance=provenance,
             error=swap_err,
             backup_dir=backup_dir,
+            skipped_quarantined=skipped_quarantined,
         )
         receipt_file = _write_drift_recompile_receipt(resolved_store, outcome)
         return RecompileOutcome(

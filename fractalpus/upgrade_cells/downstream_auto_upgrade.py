@@ -39,7 +39,10 @@ from fractalpus.upgrade_cells.post_upgrade_parity_gate import (
 )
 
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
+DEFAULT_PYTHON_PROBE_TIMEOUT: float = 5.0
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ZERO_SHA256_HEX = "0" * 64
+_STUB_VERSION_TOKEN_RE = re.compile(r"(?:^|[-_])0\.0\.0(?:[-_.]|$)")
 STATE_FILENAME = "auto_upgrade_state.json"
 ACK_FILENAME = "auto_upgrade_ack.json"
 LOCK_FILENAME = "auto_upgrade.lock"
@@ -52,7 +55,8 @@ DEFAULT_AUTO_UPGRADE_CONFIG: dict[str, Any] = {
     "verify_canary": True,
     "rollback_on_failure": True,
     "notify_on_upgrade": True,
-    "defer_on_active_shifts": False,
+    "defer_on_active_shifts": True,
+    "python_probe_timeout": DEFAULT_PYTHON_PROBE_TIMEOUT,
 }
 
 _SEMVER_RE = re.compile(
@@ -159,8 +163,17 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
             cfg[key] = raw[key]
     if "defer_on_active_shifts" in raw:
         cfg["defer_on_active_shifts"] = (
-            raw["defer_on_active_shifts"] if isinstance(raw["defer_on_active_shifts"], bool) else False
+            raw["defer_on_active_shifts"]
+            if isinstance(raw["defer_on_active_shifts"], bool)
+            else DEFAULT_AUTO_UPGRADE_CONFIG["defer_on_active_shifts"]
         )
+    if "python_probe_timeout" in raw and not isinstance(raw["python_probe_timeout"], bool):
+        try:
+            probe_t = float(raw["python_probe_timeout"])
+            if probe_t > 0:
+                cfg["python_probe_timeout"] = probe_t
+        except (TypeError, ValueError):
+            pass
     return cfg
 
 
@@ -669,14 +682,239 @@ def _normalize_manifest_filename(raw_name: str) -> str:
     return cleaned
 
 
+def _compute_file_sha256(path: Path) -> tuple[bool, str]:
+    """Stream-hash *path* returning ``(ok, hex_digest_or_error)``."""
+    if not path.is_file():
+        return False, f"file_missing:{path}"
+    hasher = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+    except OSError as exc:
+        return False, f"file_read_error:{exc}"
+    return True, hasher.hexdigest().lower()
+
+
+def is_git_tracked_file(repo_root: Path | str, target_path: Path | str) -> bool:
+    """Return True if *target_path* is tracked in git under *repo_root*."""
+    root = Path(repo_root).expanduser().resolve()
+    target = Path(target_path).expanduser().resolve()
+    try:
+        rel = target.relative_to(root)
+    except ValueError:
+        return False
+    if not (root / ".git").exists():
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", str(rel).replace("\\", "/")],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            shell=False,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def guard_untracked_write_path(repo_root: Path | str | None, target_path: Path | str) -> tuple[bool, str]:
+    """Fail-closed guard forbidding auto-upgrade mutations to git-tracked repo files."""
+    if repo_root is None:
+        return True, ""
+    if is_git_tracked_file(repo_root, target_path):
+        return False, f"git_tracked_file_mutation_forbidden:{target_path}"
+    return True, ""
+
+
+def sync_native_binary_verified(
+    src_path: Path | str,
+    dst_path: Path | str,
+    *,
+    expected_sha256: str | None = None,
+    require_executable: bool = True,
+) -> dict[str, Any]:
+    """Atomically copy a native binary and verify size, SHA-256, and executable integrity post-write."""
+    src = Path(src_path).expanduser()
+    dst = Path(dst_path).expanduser()
+    if not src.is_file():
+        return {"ok": False, "verified": False, "error": f"src_missing:{src}"}
+    try:
+        src_size = src.stat().st_size
+    except OSError as exc:
+        return {"ok": False, "verified": False, "error": f"src_stat_error:{exc}"}
+    if src_size <= 0:
+        return {"ok": False, "verified": False, "error": f"src_empty:{src}"}
+
+    src_ok, src_sha = _compute_file_sha256(src)
+    if not src_ok:
+        return {"ok": False, "verified": False, "error": src_sha}
+
+    if expected_sha256 is not None:
+        norm_expected = _normalize_sha256_hex(expected_sha256)
+        if not norm_expected:
+            return {"ok": False, "verified": False, "error": "invalid_expected_sha256"}
+        if not hmac.compare_digest(src_sha, norm_expected):
+            return {"ok": False, "verified": False, "error": f"src_sha256_mismatch:{src.name}"}
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+            while True:
+                chunk = in_fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                out_fh.write(chunk)
+            out_fh.flush()
+            try:
+                os.fsync(out_fh.fileno())
+            except OSError:
+                pass
+        if require_executable and os.name != "nt":
+            cur_mode = tmp_path.stat().st_mode
+            tmp_path.chmod(cur_mode | 0o111)
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    except OSError as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"ok": False, "verified": False, "error": f"write_failed:{exc}"}
+
+    # Verify-after-write integrity check from disk.
+    try:
+        dst_size = dst.stat().st_size
+    except OSError as exc:
+        return {"ok": False, "verified": False, "error": f"post_write_stat_error:{exc}"}
+    if dst_size != src_size:
+        return {
+            "ok": False,
+            "verified": False,
+            "error": f"post_write_size_mismatch:{dst_size}!={src_size}",
+        }
+    dst_ok, dst_sha = _compute_file_sha256(dst)
+    if not dst_ok:
+        return {"ok": False, "verified": False, "error": f"post_write_{dst_sha}"}
+    if not hmac.compare_digest(dst_sha, src_sha):
+        return {"ok": False, "verified": False, "error": f"post_write_sha256_mismatch:{dst.name}"}
+    if require_executable and os.name != "nt" and not os.access(dst, os.X_OK):
+        return {"ok": False, "verified": False, "error": f"post_write_not_executable:{dst.name}"}
+
+    return {
+        "ok": True,
+        "verified": True,
+        "src": str(src),
+        "dst": str(dst),
+        "size_bytes": dst_size,
+        "sha256": dst_sha,
+    }
+
+
+def discover_path_pythons(
+    *,
+    python_probe_timeout: float = DEFAULT_PYTHON_PROBE_TIMEOUT,
+    env_path: str | None = None,
+    include_current: bool = True,
+) -> list[dict[str, Any]]:
+    """Discover Python interpreters across the full ``PATH`` using a distinct probe timeout."""
+    timeout_s = max(0.1, float(python_probe_timeout))
+    raw_path = env_path if env_path is not None else os.environ.get("PATH", "")
+    candidate_names: tuple[str, ...] = (
+        ("python.exe", "python3.exe")
+        if os.name == "nt"
+        else ("python3", "python")
+    )
+    candidates: list[Path] = []
+    if include_current and sys.executable:
+        candidates.append(Path(sys.executable))
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned:
+            continue
+        pdir = Path(cleaned)
+        if not pdir.is_dir():
+            continue
+        for name in candidate_names:
+            cand = pdir / name
+            if cand.is_file():
+                candidates.append(cand)
+        if os.name != "nt":
+            try:
+                for child in sorted(pdir.iterdir()):
+                    if child.is_file() and re.match(r"^python3\.\d+$", child.name):
+                        candidates.append(child)
+            except OSError:
+                continue
+
+    results: list[dict[str, Any]] = []
+    seen_resolved: set[str] = set()
+    probe_code = (
+        "import sys; "
+        "print(sys.executable); "
+        "print('.'.join(str(x) for x in sys.version_info[:3]))"
+    )
+    kwargs = windows_silent_subprocess_kwargs()
+    for cand in candidates:
+        try:
+            resolved_key = os.path.normcase(os.path.normpath(str(cand.resolve())))
+        except OSError:
+            resolved_key = os.path.normcase(os.path.normpath(str(cand)))
+        if resolved_key in seen_resolved:
+            continue
+        seen_resolved.add(resolved_key)
+        try:
+            proc = subprocess.run(
+                [str(cand), "-I", "-B", "-c", probe_code],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                shell=False,
+                check=False,
+                **kwargs,
+            )
+        except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0:
+            continue
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if len(lines) < 2:
+            continue
+        exe_out, ver_out = lines[0], lines[1]
+        if not ver_out or ver_out == "0.0.0":
+            continue
+        results.append(
+            {
+                "path": str(cand),
+                "resolved_path": exe_out,
+                "version": ver_out,
+                "ok": True,
+            }
+        )
+    return results
+
+
 def _parse_checksum_manifest(text: str, wheel_name: str) -> tuple[str, str]:
     """Parse SHA256SUMS/SHA384SUMS manifest for *wheel_name*.
 
-    Returns ``(digest_hex, error)``. Fails closed on duplicate/conflicting entries.
+    Returns ``(digest_hex, error)``. Fails closed on duplicate/conflicting entries
+    and rejects ``0.0.0`` stub manifests or all-zero digests.
     """
     target = _normalize_manifest_filename(wheel_name).lower()
     if not target:
         return "", "missing_wheel_name"
+    if _STUB_VERSION_TOKEN_RE.search(target):
+        return "", f"stub_0_0_0_manifest:{wheel_name}"
     found: str | None = None
     for raw_line in str(text or "").splitlines():
         line = raw_line.strip()
@@ -687,6 +925,10 @@ def _parse_checksum_manifest(text: str, wheel_name: str) -> tuple[str, str]:
             continue
         digest_raw, fname_raw = parts[0].strip().lower(), parts[1].strip()
         fname = _normalize_manifest_filename(fname_raw).lower()
+        if _STUB_VERSION_TOKEN_RE.search(fname):
+            return "", f"stub_0_0_0_manifest:{fname}"
+        if digest_raw == _ZERO_SHA256_HEX:
+            return "", f"stub_zero_digest_manifest:{fname}"
         if fname != target:
             continue
         if not _SHA256_HEX_RE.match(digest_raw):
@@ -1248,6 +1490,16 @@ def sync_ops_lockfile_version(
     """Atomically sync ``.ops/fractalpus.lock.json`` ``installed_version`` when present."""
     root = Path(repo_root)
     lock_path = root / ".ops" / "fractalpus.lock.json"
+    allowed, guard_err = guard_untracked_write_path(root, lock_path)
+    if not allowed:
+        return {
+            "ok": False,
+            "present": lock_path.is_file(),
+            "updated": False,
+            "skipped": True,
+            "path": str(lock_path),
+            "error": guard_err,
+        }
     ver = str(installed_version or "").strip().lstrip("vV")
     norm_prev_arg = str(previous_version or "").strip().lstrip("vV") if previous_version else ""
     resolved_ref = str(ref).strip() if ref else (f"v{ver}" if ver and ver != "0.0.0" else "")
@@ -1832,14 +2084,18 @@ def run_downstream_auto_upgrade(
             receipt["active_shift_ids"] = active_ids
 
     def _write_dual_state(rec: dict[str, Any]) -> None:
-        write_state(state_path, rec)
+        allowed, _err = guard_untracked_write_path(root, state_path)
+        if allowed:
+            write_state(state_path, rec)
         dual_target = (
             Path(user_state_path)
             if user_state_path is not None
             else (default_user_state_dir() / STATE_FILENAME if state_dir is None else None)
         )
         if dual_target is not None and dual_target.resolve() != state_path.resolve():
-            write_state(dual_target, rec)
+            dual_allowed, _dual_err = guard_untracked_write_path(root, dual_target)
+            if dual_allowed:
+                write_state(dual_target, rec)
 
     def _ensure_canary_if_needed(rec: dict[str, Any]) -> None:
         if cfg.get("verify_canary", True) and rec.get("canary_ok") is not True:
@@ -2344,6 +2600,7 @@ __all__ = [
     "ACK_FILENAME",
     "DEFAULT_AUTO_UPGRADE_CONFIG",
     "DEFAULT_GITHUB_REPO",
+    "DEFAULT_PYTHON_PROBE_TIMEOUT",
     "LOCK_FILENAME",
     "STATE_FILENAME",
     "acquire_lock",
@@ -2354,12 +2611,15 @@ __all__ = [
     "default_user_config_path",
     "default_user_state_dir",
     "default_xdg_config_path",
+    "discover_path_pythons",
     "fetch_latest_github_release",
     "format_depot_drift_hint",
     "format_status_line",
     "get_installed_version",
+    "guard_untracked_write_path",
     "is_auto_upgrade_enabled",
     "is_eligible_upgrade",
+    "is_git_tracked_file",
     "is_lock_held",
     "is_self_repo",
     "parse_semver",
@@ -2371,6 +2631,7 @@ __all__ = [
     "resolve_state_path",
     "run_downstream_auto_upgrade",
     "save_auto_upgrade_config",
+    "sync_native_binary_verified",
     "sync_ops_lockfile_version",
     "verify_live_install_health",
     "verify_post_upgrade_parity_gate",

@@ -1177,7 +1177,7 @@ class OpenRouterClient:
                     None,
                 )
 
-        if self.singleflight_enabled and cache_key is not None:
+        if self.singleflight_enabled and cache_active and cache_key is not None:
             sf_key = f"{self.endpoint}|{cache_key}"
 
             def _run_leader() -> tuple[IntelResult, dict[str, Any] | None]:

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 import time
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from fractalpus.commands import CommandSpec
@@ -15,6 +17,38 @@ spawn_detached_autopilot: Any = None
 inspect_pid_lock: Any = None
 reclaim_stale_lockfile: Any = None
 windows_pythonw_executable: Any = None
+
+_NATIVE_DISPATCH_CELL: ModuleType | None = None
+
+
+def _load_native_dispatch_cell() -> ModuleType:
+    """Load ``native_dispatch_cell.py`` directly without triggering ``autopilot/__init__.py``."""
+    global _NATIVE_DISPATCH_CELL
+    if _NATIVE_DISPATCH_CELL is not None:
+        return _NATIVE_DISPATCH_CELL
+    existing = sys.modules.get("fractalpus.autopilot.native_dispatch_cell")
+    if existing is not None:
+        _NATIVE_DISPATCH_CELL = existing
+        return existing
+    cell_path = Path(__file__).resolve().parents[1] / "autopilot" / "native_dispatch_cell.py"
+    spec = importlib.util.spec_from_file_location(
+        "fractalpus.autopilot.native_dispatch_cell",
+        cell_path,
+    )
+    if spec is None or spec.loader is None:
+        from fractalpus.autopilot import native_dispatch_cell as _mod
+
+        _NATIVE_DISPATCH_CELL = _mod
+        return _mod
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(spec.name, None)
+        raise
+    _NATIVE_DISPATCH_CELL = module
+    return module
 
 
 def _resolve_repo(repo_arg: str | None) -> Path:
@@ -335,15 +369,35 @@ def cmd_autopilot_stop(args: argparse.Namespace) -> int:
 
 
 def cmd_autopilot_status(args: argparse.Namespace) -> int:
+    repo_dir = _resolve_repo(args.repo)
+    shifts_dir = getattr(args, "shifts_dir", None)
+    all_repos = bool(getattr(args, "all_repos", False))
+    as_json = bool(getattr(args, "json", False))
+
+    native_cell = _load_native_dispatch_cell()
+    native_res = native_cell.dispatch_autopilot_status_native(
+        repo_dir,
+        shifts_dir=shifts_dir,
+        all_repos=all_repos,
+    )
+    if native_res.get("used_native") is True:
+        if as_json:
+            print(json.dumps(native_res, indent=2))
+        else:
+            print(
+                f"[autopilot status] status={native_res.get('status')} pid={native_res.get('pid')} "
+                f"alive={native_res.get('alive')} hub_mode={native_res.get('hub_mode')} "
+                f"engine={native_res.get('hub_engine') or native_res.get('backend')} "
+                f"used_native=True latency_ms={native_res.get('latency_ms')}"
+            )
+        return 0
+
     from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
     from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
         inspect_honest_autopilot_status,
     )
     from fractalpus.autopilot.multi_repo_hub import inspect_hub_status
 
-    repo_dir = _resolve_repo(args.repo)
-    shifts_dir = getattr(args, "shifts_dir", None)
-    all_repos = bool(getattr(args, "all_repos", False))
     supervisor = AutopilotDaemonSupervisor(repo_dir=repo_dir, shifts_dir=shifts_dir)
     raw_result = supervisor.status()
     result = inspect_honest_autopilot_status(
@@ -385,8 +439,11 @@ def cmd_autopilot_status(args: argparse.Namespace) -> int:
         result["pid"] = hub_info.get("hub_pid")
         if str(result.get("status") or "") in {"stopped", "dead", ""}:
             result["status"] = "running"
+    result["used_native"] = False
+    result["latency_ms"] = float(native_res.get("latency_ms") or 0.0)
+    result["fallback_reason"] = native_res.get("fallback_reason")
 
-    if args.json:
+    if as_json:
         print(json.dumps(result, indent=2))
     else:
         print(
@@ -417,16 +474,39 @@ def cmd_autopilot_hub_run(args: argparse.Namespace) -> int:
 
 
 def cmd_autopilot_tick(args: argparse.Namespace) -> int:
-    from fractalpus.autopilot.daemon_supervisor import (
-        AutopilotDaemonSupervisor,
-        resolve_preset_subsystems,
-    )
-
     repo_dir = _resolve_repo(args.repo)
     raw_subsystems = _parse_subsystems_arg(getattr(args, "subsystems", None))
     preset = getattr(args, "preset", None)
     shifts_dir = getattr(args, "shifts_dir", None)
     force_merge_train = bool(getattr(args, "force_merge_train", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "json", False))
+
+    native_res: dict[str, Any] | None = None
+    if preset is None and raw_subsystems is None and not force_merge_train:
+        native_cell = _load_native_dispatch_cell()
+        native_res = native_cell.dispatch_autopilot_tick_native(
+            repo_dir,
+            dry_run=dry_run,
+            shifts_dir=shifts_dir,
+        )
+        if native_res.get("used_native") is True:
+            if as_json:
+                print(json.dumps(native_res, indent=2))
+            else:
+                mode = "DRY-RUN" if native_res.get("dry_run") else "LIVE"
+                print(
+                    f"[autopilot tick {mode}] status={native_res.get('status')} "
+                    f"used_native=True latency_ms={native_res.get('latency_ms')} "
+                    f"errors={len(native_res.get('last_errors') or [])}"
+                )
+            return 0 if not (native_res.get("last_errors") or []) else 1
+
+    from fractalpus.autopilot.daemon_supervisor import (
+        AutopilotDaemonSupervisor,
+        resolve_preset_subsystems,
+    )
+
     try:
         subsystems = resolve_preset_subsystems(preset, raw_subsystems)
         supervisor = AutopilotDaemonSupervisor(
@@ -437,13 +517,19 @@ def cmd_autopilot_tick(args: argparse.Namespace) -> int:
             force_merge_train=force_merge_train,
         )
     except ValueError as exc:
-        if args.json:
+        if as_json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:
             print(f"[autopilot tick] error: {exc}")
         return 2
-    result = supervisor.tick(dry_run=bool(args.dry_run), force_all=True)
-    if args.json:
+    result = supervisor.tick(dry_run=dry_run, force_all=True)
+    if isinstance(result, dict):
+        result["used_native"] = False
+        result["latency_ms"] = float(native_res.get("latency_ms") or 0.0) if native_res else 0.0
+        result["fallback_reason"] = (
+            native_res.get("fallback_reason") if native_res else "python_only_options"
+        )
+    if as_json:
         print(json.dumps(result, indent=2))
     else:
         mode = "DRY-RUN" if result.get("dry_run") else "LIVE"

@@ -15,6 +15,13 @@
       "kind": "readonly_context_inspection",
       "entrypoint": "fractalpus.skill_prefs.emergent_interview:inspect_project_context",
       "depends_on": [],
+      "parameters": {
+        "repo_root": {
+          "type": "string",
+          "required": true,
+          "description": "Path to the target repository root whose local context is inspected."
+        }
+      },
       "description": "Inspect local project context (.ops/ scars, telemetry, SmartScripts, CLI/upgrade version) to ground the adaptive interview."
     },
     {
@@ -94,6 +101,18 @@
       "kind": "local_draft_persistence",
       "entrypoint": "fractalpus.feedback.collector:save_feedback_draft",
       "depends_on": ["stage_3_redact_and_verify"],
+      "parameters": {
+        "repo_root": {
+          "type": "string",
+          "required": true,
+          "description": "Path to the repository root where .ops/feedback/ draft artifacts are written."
+        },
+        "draft": {
+          "type": "object",
+          "required": true,
+          "description": "Redacted feedback draft dictionary containing markdown/report payload and verification receipt."
+        }
+      },
       "description": "Persist redacted report and audit receipt locally under gitignored .ops/feedback/<timestamp>_feedback.md. Public submission is intentionally separate and gated by /submit-feedback plus verbatim typed consent."
     }
   ]

@@ -1321,3 +1321,44 @@ def select_pre_pr_impacted_tests(
         reasons[inv] = inv_reasons
     selection["selection_reasons"] = reasons
     return selection
+
+
+def check_private_repo_ci_billing(
+    repo_root: Path,
+    *,
+    visibility: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Delegate private-repo GitHub-hosted CI billing check to the doctor cell."""
+    from fractalpus.doctor_cells.private_ci_shield import (
+        scan_private_cloud_ci_billing_risk,
+    )
+
+    return scan_private_cloud_ci_billing_risk(
+        repo_root,
+        visibility=visibility,
+        env=env,
+    )
+
+
+def setup_local_ci_runner(
+    repo_root: Path,
+    *,
+    mode: str = "workflow-dispatch",
+    dry_run: bool = False,
+    force: bool = False,
+    visibility: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Wire $0 self-hosted runner / workflow_dispatch + pre-push local-CI setup."""
+    from fractalpus.doctor_cells.private_ci_shield import setup_local_runner
+
+    return setup_local_runner(
+        repo_root,
+        mode=mode,
+        dry_run=dry_run,
+        force=force,
+        visibility=visibility,
+        env=env,
+    )
+

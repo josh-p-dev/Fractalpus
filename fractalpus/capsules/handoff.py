@@ -18,6 +18,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -50,6 +51,8 @@ from fractalpus.capsules.handoff_integrity import (
 __all__ = [
     "DEFAULT_KEYRING_ENV_VAR",
     "DEFAULT_SIGNING_KEY_ENV_VAR",
+    "MAX_HANDOFF_JSON_BYTES",
+    "MAX_HANDOFF_MD_BYTES",
     "SHIFT_HANDOFF_SCHEMA_VERSION",
     "CapsuleImportReceipt",
     "CapsuleVerificationError",
@@ -63,6 +66,7 @@ __all__ = [
     "inspect_handoff_capsule",
     "is_handoff_capsule_dict",
     "load_capsule",
+    "reap_orphaned_staleness_locks",
     "resolve_signing_key",
     "save_capsule",
     "verify_capsule",
@@ -73,6 +77,43 @@ __all__ = [
 DEFAULT_SIGNING_KEY_ENV_VAR = "FRACTALPUS_CAPSULE_SIGNING_KEY"
 DEFAULT_KEYRING_ENV_VAR = "FRACTALPUS_CAPSULE_KEYRING_JSON"
 SHIFT_HANDOFF_SCHEMA_VERSION = "shift_handoff.v1"
+MAX_HANDOFF_MD_BYTES = 64 * 1024
+MAX_HANDOFF_JSON_BYTES = 128 * 1024
+
+
+def reap_orphaned_staleness_locks(
+    base_dir: str | Path,
+    *,
+    max_age_seconds: float = 300.0,
+    now_ts: float | None = None,
+) -> list[str]:
+    """Remove stale or orphaned ``.staleness.lock`` files under ``base_dir``."""
+    root = Path(base_dir)
+    if not root.is_dir():
+        return []
+    now = time.time() if now_ts is None else float(now_ts)
+    threshold = max(0.0, float(max_age_seconds))
+    removed: list[str] = []
+    candidates: set[Path] = set()
+    try:
+        for pattern in (".staleness.lock", "*.staleness.lock"):
+            for match in root.rglob(pattern):
+                if match.is_file():
+                    candidates.add(match)
+    except OSError:
+        return removed
+    for lock_path in sorted(candidates):
+        try:
+            age = now - lock_path.stat().st_mtime
+        except OSError:
+            continue
+        if age >= threshold:
+            try:
+                lock_path.unlink()
+                removed.append(str(lock_path))
+            except OSError:
+                continue
+    return removed
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_PREFIX_RE = re.compile(r"^sha256:[0-9a-f]{64}$")

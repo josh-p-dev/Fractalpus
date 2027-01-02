@@ -42,6 +42,7 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"slot_cutover_s0\""))
     assert(std.text.contains(out, "\"hygiene_scan_s0\""))
     assert(std.text.contains(out, "\"cards_index_s0\""))
+    assert(std.text.contains(out, "\"shift_card_scan_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"pending_modules\":[]"))
@@ -114,6 +115,7 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"slot_cutover_s0\""))
     assert(std.text.contains(out, "\"hygiene_scan_s0\""))
     assert(std.text.contains(out, "\"cards_index_s0\""))
+    assert(std.text.contains(out, "\"shift_card_scan_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"fallback_commands\":[]"))
@@ -794,6 +796,69 @@ test "stdio capture run_cli cards-index and retire-index health" {
                 std.sys.IoError { .. } => assert(false)
                 std.Malformed { .. } => assert(false)
             }
+        }
+    }
+}
+
+test "inject_shift_card_scan_json preserves existing fields" {
+    let base = "{\"schema_version\":\"status_view.v1\",\"exit_code\":0}"
+    let scan = "{\"ok\":true,\"engine\":\"shift_card_scan_s0\",\"total_scanned\":2}"
+    let merged = inject_shift_card_scan_json(base, scan)
+    assert(std.text.contains(merged, "\"schema_version\":\"status_view.v1\""))
+    assert(std.text.contains(merged, "\"exit_code\":0"))
+    assert(std.text.contains(merged, "\"shift_card_scan\":{\"ok\":true,\"engine\":\"shift_card_scan_s0\",\"total_scanned\":2}"))
+    assert(merged.ends_with("}"))
+}
+
+test "run_cli status json includes shift_card_scan for missing and populated dirs" {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+        let td = std.r#test.TempDir.with_prefix("cli-status-scs-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let ops_dir = std.path.join(root, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(ops_dir)?
+        write_cli_test_file(std.path.join(ops_dir, "MISSION.json"), "{\"title\":\"T\",\"status\":\"active\"}")?
+
+        let missing_sum = scan_shift_cards_summary(shifts_dir)
+        assert(missing_sum.ok)
+        assert(!missing_sum.dir_exists)
+        assert(missing_sum.total_scanned == 0u64)
+
+        std.sys.Fs.make_dir_all(shifts_dir)?
+        let bom_buf = std.bytes.Bytes.new()
+        bom_buf.push_byte(0xEFu8)
+        bom_buf.push_byte(0xBBu8)
+        bom_buf.push_byte(0xBFu8)
+        bom_buf.push_str("{\"conversation_id\":\"c1\",\"status\":\"active\"}")
+        std.sys.Fs.write_atomic(std.path.join(shifts_dir, "a_active_bom.json"), bom_buf.view_of())?
+        write_cli_test_file(std.path.join(shifts_dir, "b_retired.json"), "{\"conversation_id\":\"c2\",\"status\":\"retired\"}")?
+        write_cli_test_file(std.path.join(shifts_dir, "c_stale.json"), "{\"conversation_id\":\"c3\",\"status\":\"stale\"}")?
+        write_cli_test_file(std.path.join(shifts_dir, "d_corrupt.json"), "{truncated")?
+
+        let pop_sum = scan_shift_cards_summary(shifts_dir)
+        assert(pop_sum.ok)
+        assert(pop_sum.dir_exists)
+        assert(pop_sum.total_scanned == 4u64)
+        assert(pop_sum.active_count == 1u64)
+        assert(pop_sum.retired_count == 1u64)
+        assert(pop_sum.stale_count == 1u64)
+        assert(pop_sum.corrupt_count == 1u64)
+        assert(pop_sum.bom_stripped_count == 1u64)
+
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli(["status", "--json", "--repo-root", root.clone(), "--ops-dir", ops_dir.clone(), "--shifts-dir", shifts_dir.clone()])?
+            assert(code == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "\"schema_version\":\"status_view.v1\""))
+            assert(std.text.contains(out, "\"shift_card_scan\":"))
+            assert(std.text.contains(out, "\"engine\":\"shift_card_scan_s0\""))
+            assert(std.text.contains(out, "\"total_scanned\":4"))
+            assert(std.text.contains(out, "\"active_count\":1"))
+            assert(std.text.contains(out, "\"retired_count\":1"))
+            assert(std.text.contains(out, "\"stale_count\":1"))
+            assert(std.text.contains(out, "\"corrupt_count\":1"))
+            assert(std.text.contains(out, "\"bom_stripped_count\":1"))
         }
     }
 }

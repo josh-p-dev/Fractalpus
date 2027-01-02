@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.82] - 2027-01-02
+
+**5 Full Epics Closed (`FB-1..4 #9861`, `COMP-2 #9851`, `SING-27A/B #9817`, `SING-34A/B #9874`, `SING-35A/B #9878`), Continuous Micro-Release Cadence (`#9896`), & Singularity Strangler-Fig Wave (`SING-18C/30A-C/31A/31C/33D`)** (**38/38 consecutive published green micro-releases!**) shipping **20 merged commits** since `v5.21.81`!
+
+### Fixed & Hardened — Fleet Bug Bash (`FB-1..4 #9861`) & Native Wire-Mesh (`SING-27A/B #9817`)
+- **Upgrade, Bus & SmartScript Fleet Hardening (`FB-1 #9905`, `FB-2 #9907`, `FB-4 #9906`):** Preserved custom `shift_budgets` with `defer_on_active_shifts=True` default and hardened manifest/binary sync; cured closed-issue 300s cache, sniper pool claim, and `disk_floor_gate`; added `fleet_heal` circuit breaker, `<2s` capped handoffs, and `tablets_federated __init__`.
+- **Native Autopilot & Wire-Mesh Fast Path (`SING-27A #9913`, `SING-27B #9908`):** Cut over `autopilot status`/`tick` CLI dispatch to the native fast-path cell and added a bounded-timeout native breaker with honest telemetry in `wire_mesh.py`.
+- **Graveyard Hygiene & Memory Facade Parity (`SING-31C #9914`, `SING-18C #9919`):** Normalized ephemeral worktree scars, classified failure categories, and deduplicated scars on recall; preserved facade monkeypatch & subprocess parity in `memory_cone_cells`.
+
+### Added & Verified — Compounding Loops (`COMP-2`, `SING-34A/B`), Fleet Radar (`SING-35A/B`), MCP Lazy Tools (`SING-31A`) & Auto-Release Rail (`#9903`)
+- **Live Compounding Crucible & SmartScript Evolution (`COMP-2 #9892`, `SING-34A #9909`, `SING-34B #9911`):** Added unmocked `COMP-2` live compounding loop crucible, wired deterministic shadow-replay verification into the SmartScript crystallizer, and closed the SmartScript ROI-to-role evolution feedback loop.
+- **Fleet Radar, Ghost Hands Checkpoints, Lazy MCP Tools & Continuous Release Rail (`SING-35A #9910`, `SING-35B #9912`, `SING-31A #9915`, `#9903`):** Added living fleet bottleneck, RAM/worktree & ROI radar to HUD/status; deterministic zero-delta retry escalation and atomic session checkpoints for Ghost Hands; lazy MCP tool-group dispatcher & structured remediation hints; and the continuous micro-release cadence rail.
+- **Onboarding & Consent Clarity (`#9918`):** Clarified Fractalpus installation and consent process in `README.md`.
+
+### Refactored — Cellular Strangler-Fig Decomposition (`SING-18C`, `SING-30A/B/C`, `SING-33D`)
+- **Cell Extraction & Reachability (`SING-18C #9916 #9919`, `SING-30A #9897`, `SING-30B #9900`, `SING-30C #9902`, `SING-33D #9901`):** Strangled `memory_cone_injector.py`, `capability_discovery`, `compat_shim.py`, and `reflex_harvester` into focused cell packages and extended reachability tracing across 5 dynamic cellular registries.
+
+## [5.21.81] - 2027-01-02
+
+**Operation Singularity Wave 2 & 3 (`SING-4C/10B/11/12/15A/18B/19/20/24B/29`), Live Compounding Wiring (`WIRE-1..4 #9844`, `COMP-1`, `FB-3`), Consent-First Onboarding (`ONB-1..5 #9893`) & Podcast GPU Cure (`POD-GPU-1/2`)** (**37/37 consecutive published green micro-releases!**) shipping **34 merged commits** since `v5.21.80`!
+
+### Added & Improved — Consent-First Onboarding (`ONB-1..5`) & Live Compounding (`WIRE-1..4`, `COMP-1`, `FB-3`)
+- **Consent-First, Read-Only-First Onboarding (`ONB-1..5 #9840 #9841 #9843 #9846 #9868 #9893`):** Overhauled `README.md`, `llms.txt`, `AGENT-SETUP.md`, `FIRST-5-MINUTES.md`, `AGENT-ONBOARDING-INTERVIEW.md`, and `fractalpus start` / skills UX with 1-click consent-first, read-only-first agent onboarding and zero raw internal syntax leaks.
+- **Live Compounding & Telemetry Wiring (`WIRE-1..4 #9845 #9847 #9848 #9849`, `COMP-1 #9852`, `FB-3 #9864`):** Repo-stack squad guard & live retire outcome hooks, live S0/S1/S2 SmartScript telemetry & baseline reconciliation, native routing `--model` cutover & overdrive floor + post-wave crystallization, private-repo cloud CI billing shield & local runner setup, live `COMPOUNDING_VITALITY` gate, and unstuck Thompson bandit + unified `models show`.
+- **Podcast GPU & Grounded Context (`POD-GPU-1/2 #9784 #9785`):** Honest `None` `gpu_available` reporting with `deep_import=True`, automatic grounded repo context gathering, and `probe-tts --fast`.
+
+### Accelerated & Exorcised — Operation Singularity Wave 2/3 (`SING-4C..29`)
+- **Sub-5s Launch, 40ms Native Status & Fast Cold Imports (`SING-15A #9763`, `SING-19B/C #9810 #9811`, `SING-29A/B #9823 #9827`, `SING-12A/B/C #9778 #9781 #9782`):** Pure-Blood `shift_card_scan_s0` wired into `fractalpus-native status --json`, parallel cached `gh_binding` & concurrent finalize in `launch-one`, graveyard stat+TTL guard caching, zero eager I/O in `fractalpus/__init__.py`, and broken circular import chains via PEP 562 lazy facades.
+- **Monolith Strangler-Fig & Dead-Code Exorcism (`SING-4C #9736`, `SING-11A/B #9768 #9771`, `SING-18B #9804`, `SING-20B/C #9806 #9809`, `scar_cells #9773`):** Strangled `ssdepot_client.py`, `fleet_ops.py`, `causal_replay.py`, and `scar_compiler.py` into clean cell packages; removed unreachable sovereign bridges, `incident_postmortem_synthesizer`, and 6 zero-caller `board_cells`/`bus_cells` orphans (`-5,554+` LOC).
+- **Native Reliability & Hygiene (`SING-10B #9762 #9842`, `SING-24A/B #9796 #9797`, `doctor #9808`):** Preserved redacted stderr tail & `binary_sha256` on native fallback, wired `native-hygiene` into `pre-pr-verify`, fixed `depot verify` version resolution, and bounded `doctor` pip debris scanning with parallel dual-CLI probes.
+
 ## [5.21.80] - 2027-01-02
 
 **P0 `AUTO-HANDOFF-CURE #9742` (4/4), Operation Singularity Wave 1 (`SING-2/3/4/5/6/7/10A/15B`), Real-RSI `5/6/7/8`, P0 Security `RSI-8A` & Pure-Blood `cards_index_s0` (`HYP-2`)** (**36/36 consecutive published green micro-releases!**) shipping **43 merged commits** since `v5.21.79` (removing **22,500+ dead LOC**)!

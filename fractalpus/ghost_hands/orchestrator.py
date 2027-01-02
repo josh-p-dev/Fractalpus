@@ -16,6 +16,7 @@ with zero static/invented seat, tab, or worker caps.
 from __future__ import annotations
 
 import concurrent.futures
+import importlib
 import math
 import os
 import time
@@ -23,19 +24,18 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from fractalpus.ghost_hands import (
-    browser_farm,
-    closed_loop_agent,
-    mosaic_recorder,
-    multi_seat_spine,
-    orchestrator_determinism_verifier,
-    perception,
-    safety_walls,
-    seat_runtime,
-    world_state,
-)
+if TYPE_CHECKING:
+    from fractalpus.ghost_hands import (
+        browser_farm,
+        closed_loop_agent,
+        mosaic_recorder,
+        multi_seat_spine,
+        orchestrator_determinism_verifier,
+        safety_walls,
+        seat_runtime,
+    )
 
 __all__ = [
     "GhostHandsOrchestrator",
@@ -47,10 +47,50 @@ __all__ = [
     "status",
 ]
 
-# Canon Law 1: single source of truth delegated to orchestrator_determinism_verifier.
-_FORBIDDEN_HOLLOWING_ACTIONS = orchestrator_determinism_verifier.FORBIDDEN_HOLLOWING_ACTIONS
-_FORBIDDEN_HOLLOWING_FLAGS = orchestrator_determinism_verifier.FORBIDDEN_HOLLOWING_FLAGS
-_HOLLOWING_MODE_KEYS = orchestrator_determinism_verifier.HOLLOWING_MODE_KEYS
+_LAZY_SIBLING_MODULES: frozenset[str] = frozenset(
+    {
+        "browser_farm",
+        "closed_loop_agent",
+        "mosaic_recorder",
+        "multi_seat_spine",
+        "orchestrator_determinism_verifier",
+        "perception",
+        "safety_walls",
+        "seat_runtime",
+        "world_state",
+    }
+)
+_LAZY_VERIFIER_CONSTANTS: dict[str, str] = {
+    "_FORBIDDEN_HOLLOWING_ACTIONS": "FORBIDDEN_HOLLOWING_ACTIONS",
+    "_FORBIDDEN_HOLLOWING_FLAGS": "FORBIDDEN_HOLLOWING_FLAGS",
+    "_HOLLOWING_MODE_KEYS": "HOLLOWING_MODE_KEYS",
+}
+
+
+def _gh_mod(name: str) -> Any:
+    """Resolve a sibling ghost_hands module lazily, honoring monkeypatches on this module."""
+    existing = globals().get(name)
+    if existing is not None:
+        return existing
+    mod = importlib.import_module(f"fractalpus.ghost_hands.{name}")
+    globals()[name] = mod
+    return mod
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_SIBLING_MODULES:
+        return _gh_mod(name)
+    if name in _LAZY_VERIFIER_CONSTANTS:
+        val = getattr(_gh_mod("orchestrator_determinism_verifier"), _LAZY_VERIFIER_CONSTANTS[name])
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(
+        set(globals()) | set(__all__) | _LAZY_SIBLING_MODULES | set(_LAZY_VERIFIER_CONSTANTS)
+    )
 
 
 def _check_canon_law1_hardware_action(
@@ -63,7 +103,8 @@ def _check_canon_law1_hardware_action(
     surface: str = "desktop",
 ) -> str | None:
     """Return a refusal reason if a task requests a forbidden hollowing shortcut."""
-    step = orchestrator_determinism_verifier.OrchestratorStepRecord(
+    verifier = _gh_mod("orchestrator_determinism_verifier")
+    step = verifier.OrchestratorStepRecord(
         step_index=step_index,
         seat_id="",
         agent_id="",
@@ -73,7 +114,7 @@ def _check_canon_law1_hardware_action(
         surface=surface,
         metadata=metadata,
     )
-    violations = orchestrator_determinism_verifier.detect_step_bypass_violations(step)
+    violations = verifier.detect_step_bypass_violations(step)
     if violations:
         return violations[0].message
     return None
@@ -148,8 +189,8 @@ def compute_headroom_budget(
 
     Returns a budget dictionary with zero hardcoded ceiling constants.
     """
-    sh = seat_headroom if seat_headroom is not None else seat_runtime.probe_system_headroom()
-    bh = browser_headroom if browser_headroom is not None else browser_farm.probe_browser_headroom()
+    sh = seat_headroom if seat_headroom is not None else _gh_mod("seat_runtime").probe_system_headroom()
+    bh = browser_headroom if browser_headroom is not None else _gh_mod("browser_farm").probe_browser_headroom()
 
     safe_per_agent = _require_finite_number(ram_per_agent_mb, "ram_per_agent_mb", positive=True)
     safe_reserve = _require_finite_number(free_ram_reserve_mb, "free_ram_reserve_mb", positive=False)
@@ -190,22 +231,22 @@ class GhostHandsOrchestrator:
     ) -> None:
         self.config = config or OrchestratorConfig()
         self.repo_root = Path(self.config.repo_root)
-        self.safety_gate = safety_walls.SafetyWallGate(
+        self.safety_gate = _gh_mod("safety_walls").SafetyWallGate(
             repo_root=self.repo_root,
             consent_state_path=self.config.consent_state_path,
             allowlisted_origins=self.config.allowlisted_origins,
             extra_local_hosts=self.config.extra_local_hosts,
         )
-        self.seat_manager = seat_runtime.SeatRuntimeManager()
-        self.world_state = world_state.WorldStateFabric(
+        self.seat_manager = _gh_mod("seat_runtime").SeatRuntimeManager()
+        self.world_state = _gh_mod("world_state").WorldStateFabric(
             storage_dir=self.config.world_state_storage_dir or self.config.world_state_db_path,
             repo_root=self.repo_root,
         )
-        self.browser_farm = browser_farm.BrowserFarm(
+        self.browser_farm = _gh_mod("browser_farm").BrowserFarm(
             repo_root=self.repo_root,
         )
-        self.mosaic_config = mosaic_recorder.MosaicConfig()
-        self.spine = spine if spine is not None else multi_seat_spine.MultiSeatSpine()
+        self.mosaic_config = _gh_mod("mosaic_recorder").MosaicConfig()
+        self.spine = spine if spine is not None else _gh_mod("multi_seat_spine").MultiSeatSpine()
 
     def status(self) -> dict[str, Any]:
         """Return live orchestrator health, module wiring, and headroom budget."""
@@ -231,8 +272,8 @@ class GhostHandsOrchestrator:
             "active_seats": self.seat_manager.list_seats(),
             "headroom_budget": budget,
             "safety": self.safety_gate.summary(),
-            "perception_status": perception.dispatch_perception("status"),
-            "mosaic_status": mosaic_recorder.dispatch_mosaic_recorder("status"),
+            "perception_status": _gh_mod("perception").dispatch_perception("status"),
+            "mosaic_status": _gh_mod("mosaic_recorder").dispatch_mosaic_recorder("status"),
         }
 
     def get_seat_pause_state(self, seat_id: str) -> safety_walls.SeatPauseState | None:
@@ -385,7 +426,11 @@ class GhostHandsOrchestrator:
                 )
                 continue
 
-            spec = closed_loop_agent.InputActionSpec(
+            _cla = _gh_mod("closed_loop_agent")
+            _perc = _gh_mod("perception")
+            _mosaic = _gh_mod("mosaic_recorder")
+            _sw = _gh_mod("safety_walls")
+            spec = _cla.InputActionSpec(
                 intent=intent or action_type,
                 action_type=action_type,
                 text=str(raw_task["text"]) if raw_task.get("text") is not None else None,
@@ -400,14 +445,14 @@ class GhostHandsOrchestrator:
             )
             obs = raw_task.get("observation")
             post_obs = raw_task.get("post_observation")
-            obs_frame = obs if isinstance(obs, closed_loop_agent.ObservationFrame) else None
-            post_frame = post_obs if isinstance(post_obs, closed_loop_agent.ObservationFrame) else None
+            obs_frame = obs if isinstance(obs, _cla.ObservationFrame) else None
+            post_frame = post_obs if isinstance(post_obs, _cla.ObservationFrame) else None
             try:
-                agent = closed_loop_agent.ClosedLoopAgent(
+                agent = _cla.ClosedLoopAgent(
                     world_state=self.world_state,
                     agent_id=agent_id,
                     seat_runtime=self.seat_manager,
-                    perception=perception,
+                    perception=_perc,
                     observer=observer_factory(agent_id) if observer_factory is not None else None,
                     actuator=actuator_factory(agent_id) if actuator_factory is not None else None,
                 )
@@ -441,7 +486,7 @@ class GhostHandsOrchestrator:
             )
             if frame_png:
                 seat_frames.append(
-                    mosaic_recorder.SeatFrameInput(
+                    _mosaic.SeatFrameInput(
                         seat_id=seat_id,
                         label=spec.intent[:24],
                         png_bytes=frame_png,
@@ -456,7 +501,7 @@ class GhostHandsOrchestrator:
             if step_res.paused:
                 paused += 1
                 seat_halted = True
-                halt_tier = safety_walls.ActionTier.TIER_B_HUMAN_CONFIRM.value
+                halt_tier = _sw.ActionTier.TIER_B_HUMAN_CONFIRM.value
                 halt_rule_id = "SEAT_PAUSED"
                 halt_reason = str(entry.get("reason") or f"Seat '{seat_id}' paused.")
                 self.safety_gate.pause_seat(
@@ -465,7 +510,7 @@ class GhostHandsOrchestrator:
                     hard_wall_id=step_res.wall_triggered or "",
                     tier=halt_tier,
                     rule_id=halt_rule_id,
-                    action_fingerprint=safety_walls.compute_action_fingerprint(
+                    action_fingerprint=_sw.compute_action_fingerprint(
                         seat_id,
                         spec.intent,
                         target,
@@ -501,6 +546,9 @@ class GhostHandsOrchestrator:
             ram_per_agent_mb=self.config.ram_per_agent_mb,
             free_ram_reserve_mb=self.config.free_ram_reserve_mb,
         )
+        _verifier = _gh_mod("orchestrator_determinism_verifier")
+        _sw = _gh_mod("safety_walls")
+        _mosaic = _gh_mod("mosaic_recorder")
         seat_groups: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
         step_records: list[orchestrator_determinism_verifier.OrchestratorStepRecord] = []
         for idx, raw_task in enumerate(tasks):
@@ -510,7 +558,7 @@ class GhostHandsOrchestrator:
             seat_id = str(raw_task.get("seat_id") or agent_id)
             raw_metadata = raw_task.get("metadata")
             step_records.append(
-                orchestrator_determinism_verifier.OrchestratorStepRecord(
+                _verifier.OrchestratorStepRecord(
                     step_index=idx,
                     seat_id=seat_id,
                     agent_id=agent_id,
@@ -528,7 +576,7 @@ class GhostHandsOrchestrator:
 
         determinism_receipt: orchestrator_determinism_verifier.OrchestratorDeterminismReceipt | None = None
         if step_records:
-            determinism_receipt = orchestrator_determinism_verifier.verify_orchestrator_determinism(
+            determinism_receipt = _verifier.verify_orchestrator_determinism(
                 step_records,
                 baseline_sha384=baseline_sha384,
             )
@@ -581,11 +629,11 @@ class GhostHandsOrchestrator:
         results = [results_by_idx[idx] for idx in range(len(tasks))]
 
         if self.config.enable_mosaic_recording and output_path is not None:
-            safe_out = safety_walls.validate_private_capture_path(
+            safe_out = _sw.validate_private_capture_path(
                 output_path,
                 repo_root=self.repo_root,
             )
-            rec = mosaic_recorder.MosaicRecorder(
+            rec = _mosaic.MosaicRecorder(
                 config=self.mosaic_config,
                 repo_root=self.repo_root,
             )

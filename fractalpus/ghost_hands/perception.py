@@ -100,10 +100,12 @@ __all__ = [
     "capture_normalized_frame",
     "compute_pixel_delta",
     "decode_png",
+    "detect_focus_loss_signal",
     "dispatch_perception",
     "encode_png",
     "extract_readonly_ax_elements",
     "ground_with_hosted_jev",
+    "is_zero_pixel_delta",
     "lookup_reusable_grounding",
     "main",
     "pack_grounding_elements",
@@ -729,6 +731,41 @@ def compute_pixel_delta(before_png: bytes, after_png: bytes) -> PixelDeltaResult
         before_sha256=before_sha,
         after_sha256=after_sha,
     )
+
+
+def is_zero_pixel_delta(
+    before_png: bytes,
+    after_png: bytes,
+    *,
+    min_changed_ratio: float = 0.0,
+) -> tuple[bool, float]:
+    """Return ``(is_zero_or_below_threshold, changed_ratio)`` using real pixel diff."""
+    delta = compute_pixel_delta(before_png, after_png)
+    ratio = float(delta.changed_ratio)
+    threshold = max(0.0, float(min_changed_ratio))
+    is_zero = ratio <= 0.0 if threshold <= 0.0 else ratio < threshold
+    return is_zero, ratio
+
+
+def detect_focus_loss_signal(
+    uia_snapshot: dict[str, Any] | None = None,
+    *,
+    expected_hwnd: int | None = None,
+    observed_hwnd: int | None = None,
+    expected_title: str = "",
+    observed_title: str = "",
+) -> tuple[bool, str]:
+    """Read-only heuristic detecting transient window focus loss."""
+    snap = uia_snapshot or {}
+    if snap.get("focus_lost") is True or snap.get("is_focused") is False:
+        return True, "uia_reports_focus_lost"
+    if expected_hwnd is not None and observed_hwnd is not None and observed_hwnd != expected_hwnd:
+        return True, f"hwnd_mismatch:{observed_hwnd}!={expected_hwnd}"
+    exp = expected_title.strip().lower()
+    obs = observed_title.strip().lower()
+    if exp and obs and exp not in obs:
+        return True, f"window_title_mismatch:{observed_title}"
+    return False, "focused"
 
 
 def _resize_pixels_pillow(

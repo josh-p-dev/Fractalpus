@@ -1,0 +1,81 @@
+"""Strangler-fig cell package for `fractalpus.causal_replay` (SING-18B #9804)."""
+
+from __future__ import annotations
+
+from fractalpus.causal_replay_cells.blame_ledger import (
+    _HEX_ADDR_RE,
+    _LINE_NUM_RE,
+    CAUSAL_BLAME_LEDGER_FILENAME,
+    CAUSAL_BLAME_SCHEMA_VERSION,
+    _normalize_signature_fragment,
+    _run_self_test,
+    append_causal_blame_record,
+    build_retire_causal_blame_record,
+    compute_failure_signature,
+    load_causal_blame_records,
+)
+from fractalpus.causal_replay_cells.scm_and_ope import (
+    CausalSCM,
+    DoublyRobustOPE,
+    OPEResult,
+    VouchAuditReceipt,
+    VouchContract,
+    _normalize_routing_trace,
+    evaluate_routing_policy_dr_ope,
+)
+from fractalpus.causal_replay_cells.squad_synergy import (
+    _GENERALIST_ARM_LABELS,
+    _VALID_MEMBER_STATUSES,
+    _VALID_SQUAD_RECOMMENDATIONS,
+    SquadMemberAttributionV1,
+    SquadSynergyAttributionV1,
+    attribute_squad_synergy,
+)
+from fractalpus.causal_replay_cells.wave_attribution import (
+    _DEFAULT_CUSTOM_PRIOR_WEIGHT,
+    _DEFAULT_PRIOR_WEIGHTS,
+    _EPSILON,
+    _VALID_RSI_ACTIONS,
+    WaveAttributionEntry,
+    WaveCausalAttributionReport,
+    _build_rsi_recommendation,
+    _direction_from_shapley,
+    attribute_wave_cohort,
+    attribute_wave_outcome,
+)
+
+__all__ = [
+    "CAUSAL_BLAME_LEDGER_FILENAME",
+    "CAUSAL_BLAME_SCHEMA_VERSION",
+    "_DEFAULT_CUSTOM_PRIOR_WEIGHT",
+    "_DEFAULT_PRIOR_WEIGHTS",
+    "_EPSILON",
+    "_GENERALIST_ARM_LABELS",
+    "_HEX_ADDR_RE",
+    "_LINE_NUM_RE",
+    "_VALID_MEMBER_STATUSES",
+    "_VALID_RSI_ACTIONS",
+    "_VALID_SQUAD_RECOMMENDATIONS",
+    "CausalSCM",
+    "DoublyRobustOPE",
+    "OPEResult",
+    "SquadMemberAttributionV1",
+    "SquadSynergyAttributionV1",
+    "VouchAuditReceipt",
+    "VouchContract",
+    "WaveAttributionEntry",
+    "WaveCausalAttributionReport",
+    "_build_rsi_recommendation",
+    "_direction_from_shapley",
+    "_normalize_routing_trace",
+    "_normalize_signature_fragment",
+    "_run_self_test",
+    "append_causal_blame_record",
+    "attribute_squad_synergy",
+    "attribute_wave_cohort",
+    "attribute_wave_outcome",
+    "build_retire_causal_blame_record",
+    "compute_failure_signature",
+    "evaluate_routing_policy_dr_ope",
+    "load_causal_blame_records",
+]

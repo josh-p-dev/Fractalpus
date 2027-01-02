@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -18,6 +19,7 @@ from fractalpus.podcast.voice_preview import (
     list_kokoro_voices,
 )
 from fractalpus.smartscripts.pack_loader import load_declarative_pack
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "DEFAULT_PODCAST_VOICE_POOL",
@@ -55,6 +57,100 @@ _SOURCE_RANK: dict[str, int] = {
     "repo": 2,
     "explicit": 3,
 }
+
+_SKIP_TOP_LEVEL_NAMES: frozenset[str] = frozenset({".git", "__pycache__", "node_modules"})
+_README_EXCERPT_CHARS = 4000
+_PYPROJECT_EXCERPT_CHARS = 2500
+_GIT_LOG_LIMIT = 15
+_GIT_LOG_TIMEOUT_SECONDS = 10.0
+
+
+def _read_bounded_excerpt(path: Path, limit: int) -> str:
+    """Read up to ``limit`` UTF-8 characters from ``path`` if it is a readable file."""
+    if not path.is_file():
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not text:
+        return ""
+    return text[:limit].rstrip()
+
+
+def _collect_git_log_oneline(root: Path, *, limit: int = _GIT_LOG_LIMIT) -> str:
+    """Return bounded ``git log -n <limit> --oneline`` output for ``root``, or ``""``."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "log", "-n", str(int(limit)), "--oneline"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_GIT_LOG_TIMEOUT_SECONDS,
+            shell=False,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _gather_repo_context(repo_root: Path | str, *, scope: str) -> str:
+    """Gather bounded, grounded repository context for ``whole_repo`` or ``recent_changes``."""
+    root = Path(repo_root)
+    norm_scope = scope.strip().lower()
+    if not root.is_dir():
+        return ""
+
+    if norm_scope == "recent_changes":
+        try:
+            from fractalpus.humanizer.longform_podcast_portal import (
+                build_recent_changes_dossier,
+            )
+
+            dossier = build_recent_changes_dossier(root)
+            if dossier and dossier.strip():
+                return dossier.strip()
+        except (OSError, RuntimeError, ValueError, ImportError, subprocess.SubprocessError):
+            dossier = ""
+        git_log = _collect_git_log_oneline(root)
+        return f"## Recent Git Commits\n\n{git_log}" if git_log else ""
+
+    if norm_scope != "whole_repo":
+        return ""
+
+    sections: list[str] = []
+
+    readme_excerpt = _read_bounded_excerpt(root / "README.md", _README_EXCERPT_CHARS)
+    if readme_excerpt:
+        sections.append(f"## README.md\n\n{readme_excerpt}")
+
+    pyproject_excerpt = _read_bounded_excerpt(root / "pyproject.toml", _PYPROJECT_EXCERPT_CHARS)
+    if pyproject_excerpt:
+        sections.append(f"## pyproject.toml\n\n```toml\n{pyproject_excerpt}\n```")
+
+    try:
+        entries = sorted(
+            entry.name + ("/" if entry.is_dir() else "")
+            for entry in root.iterdir()
+            if not entry.name.startswith(".") and entry.name not in _SKIP_TOP_LEVEL_NAMES
+        )
+    except OSError:
+        entries = []
+    if entries:
+        layout_lines = "\n".join(f"- {name}" for name in entries)
+        sections.append(f"## Top-Level Layout\n\n{layout_lines}")
+
+    git_log = _collect_git_log_oneline(root)
+    if git_log:
+        sections.append(f"## Recent Git Commits\n\n{git_log}")
+
+    return "\n\n".join(sections).strip()
 
 
 def _sha256_file(path: Path) -> str | None:
@@ -345,6 +441,16 @@ def run_podcast_studio(
         else None
     )
 
+    norm_scope = eff_scope.strip().lower()
+    if source_text.strip():
+        source_origin = "explicit"
+    elif norm_scope == "whole_repo":
+        source_origin = "auto_whole_repo"
+    elif norm_scope == "recent_changes":
+        source_origin = "auto_recent_changes"
+    else:
+        source_origin = "none"
+
     effective_config = {
         "topic": topic,
         "out_dir": str(out_dir),
@@ -365,6 +471,7 @@ def run_podcast_studio(
         "speed": speed,
         "render": bool(render and eff_tts != "script_only"),
         "deterministic": bool(deterministic),
+        "source_origin": source_origin,
     }
 
     if dry_run:
@@ -372,6 +479,7 @@ def run_podcast_studio(
             "ok": True,
             "dry_run": True,
             "smartscript_id": "podcast-studio",
+            "source_origin": source_origin,
             "effective_config": effective_config,
             "plan": plan,
             "stages": stages,
@@ -404,12 +512,15 @@ def run_podcast_studio(
     eff_source_text = source_text
     if stages_1_to_3_active:
         from fractalpus.humanizer.longform_podcast_portal import (
-            build_recent_changes_dossier,
             produce_longform_podcast,
         )
 
-        if eff_scope.strip().lower() == "recent_changes" and not source_text.strip():
-            eff_source_text = build_recent_changes_dossier(repo_root)
+        if not source_text.strip() and norm_scope in ("whole_repo", "recent_changes"):
+            eff_source_text = _gather_repo_context(repo_root, scope=norm_scope)
+            if not eff_source_text.strip():
+                raise ValueError("Empty source_text")
+        elif not source_text.strip():
+            eff_source_text = ""
 
         st_t0 = time.perf_counter()
         portal_receipt = produce_longform_podcast(
@@ -456,6 +567,7 @@ def run_podcast_studio(
                 "error": err,
                 "dry_run": False,
                 "smartscript_id": "podcast-studio",
+                "source_origin": source_origin,
                 "effective_config": effective_config,
                 "plan": plan,
                 "stages": stages,
@@ -534,6 +646,7 @@ def run_podcast_studio(
                 "error": err,
                 "dry_run": False,
                 "smartscript_id": "podcast-studio",
+                "source_origin": source_origin,
                 "effective_config": effective_config,
                 "plan": plan,
                 "stages": stages,
@@ -657,6 +770,7 @@ def run_podcast_studio(
         "ok": ok,
         "dry_run": False,
         "smartscript_id": "podcast-studio",
+        "source_origin": source_origin,
         "effective_config": effective_config,
         "plan": plan,
         "stages": stages,

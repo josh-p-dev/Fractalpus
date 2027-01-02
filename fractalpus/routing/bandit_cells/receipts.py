@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,10 @@ from fractalpus.routing.bandit_cells.economy_models import (
     _locked_append_jsonl,
     _sha256_canonical,
 )
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 @dataclass(frozen=True)
@@ -30,17 +35,21 @@ class RoutingDecisionReceiptV1:
     selected: dict[str, Any] = field(default_factory=dict)
     reason_codes: list[str] = field(default_factory=list)
     peer_sniper_enabled: bool = False
+    timestamp_utc: str = ""
 
     def __post_init__(self) -> None:
         if not self.peer_sniper_enabled:
             sel = dict(self.selected) if isinstance(self.selected, Mapping) else {}
             sel.setdefault("external_peer_sniper", False)
             object.__setattr__(self, "selected", sel)
+        if not str(self.timestamp_utc or "").strip():
+            object.__setattr__(self, "timestamp_utc", _utc_now_iso())
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "receipt_id": self.receipt_id,
+            "timestamp_utc": self.timestamp_utc,
             "policy_version": self.policy_version,
             "policy_mode": self.policy_mode,
             "conversation_id": self.conversation_id,
@@ -88,12 +97,19 @@ class TierOutcomeLedgerEntryV1:
     cost_per_merged_pr_usd: float = 0.0
     context_vector: tuple[float, ...] = ()
     reward_scalar: float = 0.0
+    outcome_verified: bool = False
+    timestamp_utc: str = ""
+
+    def __post_init__(self) -> None:
+        if not str(self.timestamp_utc or "").strip():
+            object.__setattr__(self, "timestamp_utc", _utc_now_iso())
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "entry_id": self.entry_id,
             "receipt_id": self.receipt_id,
+            "timestamp_utc": self.timestamp_utc,
             "conversation_id": self.conversation_id,
             "budget_reservation_id": self.budget_reservation_id,
             "pr_number": self.pr_number,
@@ -117,6 +133,7 @@ class TierOutcomeLedgerEntryV1:
             "cost_per_merged_pr_usd": float(self.cost_per_merged_pr_usd),
             "context_vector": [float(v) for v in self.context_vector],
             "reward_scalar": float(self.reward_scalar),
+            "outcome_verified": bool(self.outcome_verified),
         }
 
     def content_sha256(self) -> str:

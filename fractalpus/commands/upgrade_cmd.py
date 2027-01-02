@@ -611,11 +611,20 @@ def _run_local_main_sync_upgrade(
     repo_root: Path,
     plugins_dir: Path,
     home_dir: Path,
+    force_while_active: bool | None = None,
 ) -> dict[str, Any]:
     from fractalpus.upgrade_cells import run_local_main_with_full_sync
 
+    effective_args = args
+    if force_while_active is not None:
+        effective_args = argparse.Namespace(**vars(args))
+        effective_args.force_while_active = bool(force_while_active)
+    elif not hasattr(args, "force_while_active"):
+        effective_args = argparse.Namespace(**vars(args))
+        effective_args.force_while_active = False
+
     return run_local_main_with_full_sync(
-        args,
+        effective_args,
         upgrade_runner=upgrade_runner,
         repo_root=repo_root,
         plugins_dir=plugins_dir,
@@ -1215,6 +1224,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         resolved_home = _resolve_home_dir(args)
         local_args = argparse.Namespace(**vars(args))
         local_args.plugins_dir = str(resolved_plugins)
+        local_args.force_while_active = bool(getattr(args, "force_while_active", False))
         if getattr(args, "home_dir", None) and not getattr(args, "rebuild_native", False):
             # Prevent local_self_upgrade from auto-rebuilding native binaries into
             # the real user's binary dir when --home-dir overrides the sandbox.
@@ -1365,6 +1375,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 local_main_args.auto_upgrade = False
                 local_main_args.latest = False
                 local_main_args.check = False
+                local_main_args.force_while_active = bool(getattr(effective_args, "force_while_active", False))
                 lm_json = bool(getattr(local_main_args, "json", False))
                 if lm_json:
                     with contextlib.redirect_stdout(io.StringIO()), _upgrade_stage_progress("local_main_sync", as_json=lm_json):
@@ -1687,6 +1698,12 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         "--force",
         action="store_true",
         help="Force pip reinstall (--force-reinstall --no-deps) during --from-github even if commit SHA is unchanged.",
+    )
+    g_safety.add_argument(
+        "--force-while-active",
+        action="store_true",
+        default=False,
+        help="Proceed with upgrade even when active bus shifts are detected (logs forced_while_active receipt).",
     )
     g_safety.add_argument(
         "--verify-live-release",

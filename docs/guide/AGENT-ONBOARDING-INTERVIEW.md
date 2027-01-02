@@ -1,117 +1,204 @@
-# Fractalpus — Agent Onboarding & Lifecycle Interview Router
+# Fractalpus — Consent-First, Read-Only-First Agent Onboarding Runbook
 
-> **Purpose:** This is the canonical **thin, DRY, bidirectional router** for any AI agent (Antigravity, Codex, Claude Code, Cursor, or custom harness) helping a user install, configure, tune, or upgrade Fractalpus.
-> **Generator of Emergent Behavior, NOT a Cookie-Cutter Menu:** Both **this onboarding interview** and the **Session Zero L0 handoff** are **generators of emergent behavior**, never fixed boilerplate. **Never recite canned prompts or cookie-cutter menus.** Dynamically generate every prompt, recommendation, and Session Zero campaign idea from the **live repo context** (greenfield vs. mature, tech stack, open issues/TODOs, test/CI health, git state) and the **user's preferences and goals**.
-> **Golden Rule:** **Never duplicate feature descriptions.** Route on-demand to the canonical docs: [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md), [`PEER-REVIEWERS.md`](../reference/PEER-REVIEWERS.md), [`JEV-SETUP.md`](JEV-SETUP.md), [`AGENT-SETUP.md`](../AGENT-SETUP.md), [`UPGRADE-AND-MIGRATION.md`](../reference/UPGRADE-AND-MIGRATION.md), [`../CHANGELOG.md`](../../CHANGELOG.md), and [`../fractalpus.config.json`](../../fractalpus.config.json).
-
----
-
-## Phase 0 — Auto-Inspect First (Don't Ask What You Can Detect)
-
-**Before asking the user a single question**, inspect their environment and repository silently so you only ask about genuine preferences:
-
-1. **OS & Shell:** Windows (PowerShell 5.1+ vs 7+) vs POSIX (macOS/Linux).
-2. **Python & `pip`:** `python --version` / `python3 --version` (require 3.10+) and `pip` availability.
-3. **Git State:** `git remote get-url origin` (public vs private visibility, personal vs org GitHub account), and whether `main` is unborn (`git rev-parse --verify HEAD`).
-4. **GitHub CLI (`gh`):** `gh auth status` (authenticated account, repo/project scopes).
-5. **Installed Peer CLIs & Intelligence Keys:** Check `claude --version`, `codex --version`, and run `fractalpus keys status` to inspect BOTH `OPENROUTER_API_KEY` and `JEV_API_KEY` (boolean/source status only — never print or log secret values).
-6. **Stack Profile & Live Organism State:** Run `<3s` repo profiling (`fractalpus stack-profile --summary`), `fractalpus status`, and `fractalpus doctor --json` (plus check `.ops/fractalpus.json`, `.ops/fractalpus.lock.json`, and `fractalpus --version`).
+> **Canonical entry point for ANY coding agent** helping a user explore, evaluate, install, or configure Fractalpus — built natively as an **Antigravity plugin**, designed to pair with cross-family **peer reviewers (Codex / Claude Code)**, and adaptable to **Cursor, Windsurf, and Gemini CLI**.
+>
+> **Golden Rules (STRICT ORDER — Phase 0 -> Phase 1 -> Phase 2):**
+> - **Phase 0 is 100% READ-ONLY.** Zero installs, zero file writes, zero repo mutations.
+> - **Phase 1 requires a HARD EXPLICIT CONSENT GATE.** Explain what Fractalpus is in plain English, tailor it to *this* user's repo, interview the user, show the exact GitHub Release install plan, and **STOP & WAIT for explicit user consent** before installing anything or modifying any files on their PC.
+> - **NEVER run any `fractalpus` setup/install subcommand before Phase 0 check AND Phase 1 consent.**
+> - **NEVER `git clone` Fractalpus for end-user installation.**
+> - **NEVER attempt a bare PyPI package-name install** — Fractalpus ships as a **GitHub Release wheel** at [`https://github.com/josh-p-dev/Fractalpus/releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) (Python `>= 3.10`, zero third-party runtime dependencies).
+> - **Never duplicate reference docs.** Route on demand to [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md), [`AGENT-SETUP.md`](../AGENT-SETUP.md), [`JEV-SETUP.md`](JEV-SETUP.md), [`PEER-REVIEWERS.md`](../reference/PEER-REVIEWERS.md), [`UPGRADE-AND-MIGRATION.md`](../reference/UPGRADE-AND-MIGRATION.md), and [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ---
 
-## `v5.0.0+` Sovereign Yin-Yang Native-First Defaults (Orient Briefly, Don't Lecture)
+## Phase 0 — 100% Read-Only Discovery (Zero Installs, Zero File Writes)
 
-- **Native Blood S0 Hooks (`<5ms`):** `fractalpus-native` executes lifecycle hooks directly in native Blood (`<5ms` hot path, zero third-party deps).
-- **4-System Yin-Yang Intelligence Stack:** Unites `Blood S0` (deterministic `<5ms` substrate) + `Jev S1` (`jev-1.16.0` hosted reflex) + `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via OpenRouter) + `Frontier L0–L4 Swarm` (coordinated multi-agent execution).
-- **Push-First Comms v2:** Zero per-agent `bus watch` polling — children push via `send_message` / `fractalpus bus send` (`@l0`, `@cos`, `@parent`, `#pr-ready`), backed by durable `.ops/bus_inbox/` and ONE singleton `autopilot` heartbeat watchdog.
-- **Ghost Hands `Ghost Hands v4` Default-ON + Hard Privacy Rail:** Tier-A runs autonomous isolated browser/desktop actuation; Tier-B auto-pauses for explicit human confirmation on payments, external posts/messages, destructive actions, or login/MFA/CAPTCHA walls; real captures stay strictly local outside git.
-- **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** Exposes `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper` across harnesses.
-- **Unified Living CLI:** 15 crisp domain verbs (`fractalpus --help`: `init`, `status`, `doctor`, `bus`, `board`, `ship`, `hands`, `memory`, `evolve`, `autopilot`, `config`, `eval`, `architect`, `exorcise`, `upgrade`) plus `--all` for backward-compatible legacy commands.
+**Do this FIRST before explaining, interviewing, installing, or modifying anything.** Every command in Phase 0 is strictly read-only. Never write files, never run `pip install`, and never run `fractalpus init`, `fractalpus install`, `fractalpus start`, or `fractalpus doctor` during Phase 0.
 
----
+1. Read [`llms.txt`](../../llms.txt) and this document (`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`).
+2. Inspect the user's current repository structure (languages, test runners, git status/branch, `AGENTS.md` / existing config) **without changing a single file**.
+3. Detect the user's OS, shell, Python version, host agent harness, optional peer reviewers (`codex`, `claude`), and whether `fractalpus` is already installed:
 
-## Phase 1 — Day-1 Branching Interview
-
-Present a brief summary of what Phase 0 detected, then offer **3 clear paths**:
-- **A) Quick Recommended Setup** *(defaults to flagship `L0 = Orchestrator · Carbon High` tiering, `[HIGHLY RECOMMENDED]` Yin-Yang keys, auto-detected GitHub board, and safe `.ops/` hygiene)*
-- **B) Customize Setup** *(walk through the 4 decisions below)*
-- **C) Explore Capabilities** *(point to [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md) and [`../fractalpus.config.json`](../../fractalpus.config.json) before committing)*
-
-### Decision 1: Flagship Model Tiering & Auto-Transmission (`fractalpus config`)
-Interview the user about their preferred **gearing ratio & budget**, and explain clearly how Fractalpus pairs the flagship **`L0 = Gemini Neon (XHigh)`** (`gemini-4-neon-xhigh` / `Orchestrator (Neon)`) executive tier with high-throughput Neon/Helium workers. **`#unlimited` parallelism** (`topology.max_parallel_*: null` across all tiers), `sniper_max_files: 20`, and **Auto-Transmission** (`gear_state.auto_transmission: true`, default `"cruise"`, range `"eco"`..`"overdrive"`) are ON by default and configured via `fractalpus config models|gear|preset`:
-- `L0 = gemini-4-neon-xhigh` (`Gemini Neon (XHigh)` — recommended flagship executive orchestrator)
-- `L1 = gemini-4-neon-high`
-- `L2 = gemini-4-neon-medium`
-- `L3 = gemini-helium-high`
-- `L3 subagent / worker / subagent = gemini-helium-medium`
-
-Offer these options:
-- **Flagship Default (Recommended — Rev 80 Helium-First Lean `cruise`):** `L0=gemini-4-neon-xhigh` (`Gemini Neon (XHigh)`), `L1=gemini-helium-high` (ceiling `gemini-4-neon-high`), `L2=gemini-helium-medium` (ceiling `gemini-4-neon-medium`), `L3=gemini-helium-medium` (ceiling `gemini-4-neon-low`), `L3 subagent / worker / subagent=gemini-helium-low` (ceiling `gemini-helium-medium`), Auto-Transmission `cruise`, `#unlimited` parallelism, `sniper_max_files: 20`.
-- **High-Throughput / Value:** Maximum worker parallelism at lower token cost (`fractalpus config gear eco` or `fractalpus config preset`).
-- **Overdrive / Frontier Research:** Frontier-heavy reasoning for complex architecture/research (`fractalpus config gear high` / `overdrive`).
-- **Custom:** User-specified tier slugs and gearing ratio via `fractalpus config models` / `.ops/fractalpus.json` (see [`AGENT-SETUP.md`](../AGENT-SETUP.md)).
-
-### Decision 2: 4-System Yin-Yang Intelligence Keys — `[HIGHLY RECOMMENDED]`
-Present **OpenRouter (`deepseek/deepseek-v4.1-flash-1214`) + Jev (`jev-1.16.0`)** together as a first-class **`[HIGHLY RECOMMENDED]`** onboarding step right after Model Tiering:
-
+### macOS / Linux (POSIX — read-only)
 ```bash
-fractalpus keys set --both --prompt --whitelist-recommended --verify-live
+command -v fractalpus || python3 -m fractalpus --version
+python3 --version        # requires Python 3.10+
+git --version
+gh auth status 2>/dev/null || true
+command -v claude codex || true
 ```
 
-- **Cross-OS Echo-Free Safety:** Uses Python's `getpass.getpass()`, so macOS `zsh`, Linux `bash`, and Windows `PowerShell` users never hit shell `read -s` syntax differences or echo secrets into chat/history.
-- **Automatic Orchestration:** Once configured, **Fractalpus automatically decides where, when, and how to invoke them** across hooks, SmartScripts, Auto-Composer, 1,000-mind Squads (`HyperSquadRunner`), log compaction, routing, and sleep distillation.
-- **Offline Fail-Open:** If skipped or offline, Fractalpus degrades cleanly with **zero-crash offline fail-open fallback** to deterministic local heuristics.
-- **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional); only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [`JEV-SETUP.md`](JEV-SETUP.md) for precedence, 59-provider auto-routing, and verification details.
+### Windows (PowerShell — read-only)
+```powershell
+Get-Command fractalpus -ErrorAction SilentlyContinue
+python -m fractalpus --version
+python --version         # requires Python 3.10+
+git --version
+gh auth status 2>$null
+Get-Command claude, codex -ErrorAction SilentlyContinue
+```
 
-### Decision 3: Cross-Family Second-Opinion Peer Review (Optional)
-If Phase 0 detected `claude` or `codex` CLIs (or the user has those subscriptions), offer a **low-pressure pitch**:
-- 1-pass cap, minimal usage, and multiplies fast Antigravity models with an independent second opinion.
-- Link to [`PEER-REVIEWERS.md`](../reference/PEER-REVIEWERS.md) for setup and configuration.
-
-### Decision 4: Edge Cases & Repo Hygiene
-Handle automatically based on Phase 0 findings, and link to [`AGENT-SETUP.md`](../AGENT-SETUP.md) for details:
-- **Private vs. Public Repos:** `.ops/`, `.ops/*key*`, and `.ops/.*key*` gitignore protection, `fractalpus oss-shield`, and zero-secret safety.
-- **GitHub Issues / Project v2:** Bind `github.repo` when `gh` is authenticated; otherwise default to local-first.
-- **Unborn `main`:** Pass `--bootstrap-main` if `HEAD` does not exist yet.
-- **Windows:** Configure `safe.directory` if needed, use `--mode copy` for plugin install, and enforce UTF-8 without BOM.
+- **Record findings in memory only** (do not write `.ops/` or any repo files yet).
+- **Proceed immediately to Phase 1.** Do NOT install anything yet — even if `fractalpus` is missing!
 
 ---
 
-## How Downstream Agents Use Fractalpus's Full Power
+## Phase 1 — Plain-English Orientation, Interactive Interview & Hard Explicit Consent Gate
 
-1. **4-System Yin-Yang Stack:** Combine `Blood S0` (`<5ms` `fractalpus-native`), `Jev S1` (`jev-1.16.0` 3-outcome `act/escalate/hold` Legible Net & `fractalpus jev-craft`), `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via `fractalpus intel`, SmartScripts `embedded_s2`, `fractalpus compose` Auto-Composer, and `HyperSquadRunner` 100–1,000 parallel micro-minds), and `Frontier L0–L4 Swarm` (`fractalpus bus launch --manifest` & 1-hop `fractalpus bus launch-sniper`).
-2. **Ghost Hands (`Ghost Hands v4`):** Run `fractalpus hands` / `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
-3. **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** Expose `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper` to any MCP-compatible harness.
-4. **Shift-Left Quality, Speculative Coding Races & Media:** Use `fractalpus verify-falsify`, `fractalpus bon-mav race`, `fractalpus humanizer` (investigative zero-slop narrative), and `fractalpus podcast` (dual-voice zero-slop EBU R128 Kokoro audio).
+**Do NOT install or modify anything during Phase 1.** Walk the user through onboarding as a helpful partner:
+
+### 1.1 Explain What Fractalpus Is (Plain English, Tailored to THIS Repo)
+- **What it is:** A self-evolving, multi-tier autonomous engineering organism (*Octopus fractalis agenticus*) that **builds itself continuously** through closed-loop RSI, isolated git worktrees, and CI gates — and **can build any project you point it at**.
+- **How it fits their tools:**
+  - Works **natively as an Antigravity plugin** (hooks, rules, skills, context recovery, and multi-tier worktree coordination).
+  - Pairs cleanly with **cross-family peer reviewers (Codex / Claude Code)** for optional independent PR review and red-teaming (never required offline).
+  - Adapts smoothly to whatever coding agent the user is currently running (**Cursor, Windsurf, Gemini CLI**, etc.) via `AGENTS.md`, rules, and the zero-dependency `fractalpus mcp` server.
+- **How it helps *this* specific project:** Summarize what Phase 0 found in 3–5 short lines (repo stack, OS, Python version, harness, whether `fractalpus` is already installed, `gh` / `codex` / `claude` status) and give **2–3 concrete ways Fractalpus could help this exact repository**.
+
+### 1.2 Run a Short Interactive Interview (4 Plain-English Decisions)
+Offer sensible defaults so beginners can just say *"recommended"*:
+
+1. **Goals & where Fractalpus should work:**
+   - **Current repo** (recommended if already inside a project folder)
+   - **A brand-new project** (scaffold from scratch)
+   - **Multiple repos** (register later via `fractalpus fleet`)
+2. **Comfort / autonomy level & model gearing (Auto-Transmission):**
+   - **Careful (`careful` / `eco`):** Conservative pacing, asks often, lower token cost.
+   - **Balanced (`balanced` / `cruise`, recommended):** Plans first, isolated feature branches, auto-shifts between fast workers and stronger reasoning leads. Parallelism is bounded only by disjoint file ownership and real backpressure.
+   - **High (`high` / `high`):** Autonomous branch -> test -> PR -> review loops with safety rails intact.
+   - **Ultra-Aggro (`ultra-aggro` / `overdrive`):** Maximum parallel throughput across disjoint worktrees.
+   - Custom per-tier models can be tuned anytime later via `fractalpus config models|gear|preset`.
+3. **Optional cross-family peer reviewers & GitHub board:**
+   - **Peer review (optional):** If `codex` or `claude` was detected, ask whether to enable optional 1-pass cross-family PR review ([`PEER-REVIEWERS.md`](../reference/PEER-REVIEWERS.md)).
+   - **GitHub Issues / Epics:** If `gh` is authenticated, offer to bind `github.repo` for transparent issue/PR tracking; otherwise stay local-first.
+4. **Optional API keys (`OPENROUTER_API_KEY` + `JEV_API_KEY`):**
+   - Strictly optional for smart routing, fast triage, and semantic checks.
+   - **Hosted-API honesty:** `jev-1.16.0` is an **optional hosted HTTPS API** (`https://api.typesafe.ai`). Skipping keys or working offline degrades cleanly to deterministic local heuristics with zero crashes. Only local deterministic tiers (UIA / DXGI / DOM / SmartScripts) run locally at `$0`.
+   - Never ask the user to paste secrets into chat — if they opt in during Phase 2, run the echo-free prompt `fractalpus keys set --both --prompt --whitelist-recommended --verify-live` (see [`JEV-SETUP.md`](JEV-SETUP.md)).
+
+### 1.3 Show the Exact Install Plan & HARD STOP for Explicit Consent
+Before executing ANY install command or modifying ANY file on the user's PC, show the user:
+- The **exact GitHub Release wheel source** (`https://github.com/josh-p-dev/Fractalpus/releases/latest` — **never** `git clone`, **never** a bare PyPI install).
+- The **exact commands** you plan to run (install wheel, `fractalpus install --mode copy`, harness integration, `fractalpus init --auto`, `fractalpus doctor --fix`).
+- The **exact files/directories** that will be created or updated (e.g., Python site-packages, plugin directory, `.ops/`, `AGENTS.md`, harness MCP/rules config).
+
+> **Hard Consent Gate:** End your Phase 1 message by asking for explicit approval (for example: *"Ready for me to run this install plan and configure your workspace, or would you like to change anything first?"*) and **STOP & WAIT for the user's explicit consent** before running any Phase 2 command.
 
 ---
 
-## Phase 2 — Agentic Execution & Verification
+## Phase 2 — Consent-Gated Install & Guided Setup (ONLY After Explicit Consent)
 
-Once the user confirms their path, execute end-to-end without making them copy-paste boilerplate:
-1. `pip install` (or upgrade) Fractalpus and sync the plugin (`fractalpus install --mode copy` on Windows).
-2. Run `fractalpus init --auto` and apply any `fractalpus config models|gear|preset` or `.ops/fractalpus.json` overrides (plus peer-reviewer enablement if chosen).
-3. Verify and self-heal with `fractalpus doctor --fix`, `fractalpus doctor --json`, and `fractalpus capabilities --verify-live`.
-4. Report a **crisp 5-line ready-to-roll summary** (installed version, active preset/models, board binding, doctor status, and next command).
+**Only execute Phase 2 after the user has explicitly approved the Phase 1 plan.**
 
-### Final Step: "Session Zero" Handoff to First Official Pinned L0
+### 2.1 Install Official GitHub Release Wheel (NEVER `git clone` for Users)
 
-Once `fractalpus doctor --json` and `fractalpus capabilities --verify-live` pass:
-1. **Spawn the first official pinned L0** (`fractalpus bus launch-one --level L0 ...`) with a **Session Zero (D&D-style campaign kickoff)** brief carrying the user's newly configured preferences (preset/models, board binding, peer-reviewers/Jev choices, and repo hygiene).
-2. **Open with requirements gathering:** That first L0 opens with a warm, open-ended **Session Zero** before launching any campaign — e.g., *"Your Fractalpus organization is ready! Welcome to Session Zero — what would you like us to build or tackle first? We can hunt bugs in your repo, run an architecture overhaul, build a new feature or app from scratch, or anything else you have in mind. Let's establish your goal, priorities, and guardrails before kicking off Campaign 1."*
-3. **Hand off & retire:** Once the pinned L0 is live, tell the user to switch to their new pinned `[L0]` chat and cleanly retire the onboarding chat (`fractalpus bus retire --archive` or equivalent).
+Install the latest **GitHub Release** wheel from [`https://github.com/josh-p-dev/Fractalpus/releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) (Python `>= 3.10`, zero third-party runtime dependencies).
+
+> **Hard rule:** Do **NOT** run `git clone` for end-user installation, and do **NOT** run a bare PyPI package-name install.
+
+#### macOS / Linux (with `gh` CLI)
+```bash
+WHEEL_DIR="$(mktemp -d)"
+gh release download --repo josh-p-dev/Fractalpus --pattern 'fractalpus-*.whl' --dir "$WHEEL_DIR" --clobber
+python3 -m pip install --upgrade "$WHEEL_DIR"/fractalpus-*.whl
+rm -rf "$WHEEL_DIR"
+```
+
+#### macOS / Linux (direct HTTPS — no `gh` required)
+```bash
+WHEEL_URL="$(curl -fsSL https://api.github.com/repos/josh-p-dev/Fractalpus/releases/latest \
+  | python3 -c 'import json,sys; print(next(a["browser_download_url"] for a in json.load(sys.stdin)["assets"] if a["name"].endswith(".whl")))')"
+python3 -m pip install --upgrade "$WHEEL_URL"
+```
+
+#### Windows PowerShell (with `gh` CLI)
+```powershell
+$wheelDir = Join-Path $env:TEMP "fractalpus-wheel"
+New-Item -ItemType Directory -Force -Path $wheelDir | Out-Null
+gh release download --repo josh-p-dev/Fractalpus --pattern 'fractalpus-*.whl' --dir $wheelDir --clobber
+$wheel = Get-ChildItem -Path $wheelDir -Filter 'fractalpus-*.whl' | Select-Object -First 1 -ExpandProperty FullName
+python -m pip install --upgrade $wheel
+Remove-Item -Recurse -Force $wheelDir
+```
+
+#### Windows PowerShell (direct HTTPS — no `gh` required)
+```powershell
+$release = Invoke-RestMethod 'https://api.github.com/repos/josh-p-dev/Fractalpus/releases/latest'
+$wheelUrl = ($release.assets | Where-Object { $_.name -like '*.whl' } | Select-Object -First 1).browser_download_url
+python -m pip install --upgrade $wheelUrl
+```
+
+#### Post-Install Sanity Check (All OSes)
+```bash
+fractalpus --version
+fractalpus install --mode copy
+```
+
+Use `--mode copy` by default on Windows (and anywhere symlink privileges may be restricted). If `fractalpus` is not found on `PATH` right after installing, run `python -m fractalpus --version` (or `python3 -m fractalpus --version`) and add the Python Scripts/bin directory to `PATH` (or invoke via `python -m fractalpus`).
+
+### 2.2 Harness Adaptation Matrix (All 6 Supported Harnesses)
+
+Wire integration for the detected harness directly — do **not** ask the user to manually copy boilerplate you can configure safely after consent:
+
+| Harness | Primary Integration Mode | Key Files / Config | Recommended Setup Steps |
+| :--- | :--- | :--- | :--- |
+| **Antigravity** | **Native Plugin Mode** | Plugin dir (hooks, rules, skills, PCP) + repo `AGENTS.md` | Run `fractalpus install --mode copy` and `fractalpus init --auto`. Hooks (`hooks.json`), skills, and context recovery load automatically. Start work via `/fractalpus <goal>` or `fractalpus bus launch-one --level L0`. |
+| **Claude Code** | **CLI + MCP + Repo Instructions** | `AGENTS.md` (+ `CLAUDE.md` pointer), `.mcp.json` | Run `fractalpus init --auto`, register the stdlib MCP server (`fractalpus mcp`) in Claude Code's MCP config, and use `fractalpus doctor --fix`. Optional: enable 1-pass cross-family PR review via `claude` CLI ([`PEER-REVIEWERS.md`](../reference/PEER-REVIEWERS.md)). |
+| **Codex** | **CLI + Cross-Harness Hook Bridge + MCP** | `.codex/hooks.json`, `AGENTS.md`, Codex MCP config | Run `fractalpus init --auto --codex-hooks` to install the stdlib cross-harness hook bridge, register `fractalpus mcp` in Codex MCP settings, and verify with `fractalpus doctor --fix`. |
+| **Cursor** | **Workspace Rules + MCP + CLI** | `AGENTS.md` / `.cursor/rules/`, `.cursor/mcp.json` | Run `fractalpus init --auto`, point Cursor workspace rules at `AGENTS.md`, add `fractalpus mcp` to `.cursor/mcp.json` (command: `fractalpus`, args: `["mcp"]`), and verify with `fractalpus doctor --repo .`. |
+| **Windsurf** | **Workspace Rules + MCP + CLI** | `AGENTS.md` / `.windsurfrules`, Windsurf MCP config | Run `fractalpus init --auto`, reference `AGENTS.md` from Windsurf workspace rules, register `fractalpus mcp` in Windsurf's MCP config (command: `fractalpus`, args: `["mcp"]`), and verify with `fractalpus doctor --repo .`. |
+| **Gemini CLI** | **CLI + MCP + Repo Instructions** | `AGENTS.md` (+ `GEMINI.md` pointer), `~/.gemini/settings.json` | Run `fractalpus init --auto`, reference `AGENTS.md` from `GEMINI.md`, register `fractalpus mcp` in Gemini CLI's `mcpServers` settings, and verify with `fractalpus doctor --repo .`. |
+
+**MCP note:** `fractalpus mcp` is a zero-dependency, pure-stdlib Living-Organism MCP server exposing Fractalpus intelligence, memory, quality, and wave tools across harnesses (see `fractalpus mcp --help` and [`AGENT-SETUP.md`](../AGENT-SETUP.md)).
+
+### 2.3 Initialize Repo & Verify Health
+
+Apply the user's Phase 1 interview choices and verify:
+
+```bash
+fractalpus init --auto                        # add --codex-hooks for Codex, --bootstrap-main if unborn HEAD
+fractalpus config gear cruise                 # or eco | high | overdrive
+fractalpus doctor --fix                       # self-heal common config/path/hygiene issues
+fractalpus doctor --json                      # confirm machine-readable health
+fractalpus capabilities --verify-live         # confirm active capabilities & live receipts
+```
+
+Report a crisp **5-line Ready-to-Roll Summary**:
+- Installed version & install mode (`copy` / etc.)
+- Active harness integration (`Antigravity` / `Claude Code` / `Codex` / `Cursor` / `Windsurf` / `Gemini CLI`)
+- Selected profile (`eco` / `cruise` / `high` / `overdrive`) & optional keys/peer-reviewer status (boolean only — never print secrets)
+- Repo & GitHub board binding
+- `fractalpus doctor` health status
 
 ---
 
-## Phase 3 — Day-2+ Bidirectional Lifecycle Playbook (6 Weeks Later!)
+## Phase 3 — What to Ask Next (Beginner & Power-User Handoff)
 
-When a returning user asks an ongoing operational question, route directly using this table:
+Tailor your suggestions to the user's actual repo and comfort level:
 
-| User Request | Agent Action & Canonical Target |
+### For Beginners (Plain-English First Wins)
+- *"Inspect this repo, explain how it's structured in plain English, and suggest the safest first improvement."*
+- *"Find the top 3 bugs or flaky tests here, fix them with tests, and show me the proof."*
+- *"Build a small app/feature from scratch — ask me a couple of quick questions first, then implement and verify it."*
+
+### For Power Users (Full Organism Leverage)
+- *"Plan an issue-backed Epic with disjoint sub-issues and fan out parallel builders on isolated worktrees."*
+- *"Wire `fractalpus mcp` across my harnesses, enable closed-loop RSI telemetry (`fractalpus rsi`), and review the merge train (`fractalpus train`)."*
+- *"Run desktop or browser verification via Ghost Hands (`fractalpus hands`) with safety pauses before any login, payment, or external post."*
+
+### Antigravity Session Zero Handoff
+On Antigravity, once `fractalpus doctor --json` passes, spawn the first official pinned `[L0]` project lead (`fractalpus bus launch-one --level L0 ...`) with the user's preferences, let it open a brief Session Zero kickoff (*"Your Fractalpus organization is ready — what would you like to build or tackle first?"*), and retire the onboarding chat cleanly (`fractalpus bus retire --archive`).
+
+---
+
+## Phase 4 — Day-2+ Lifecycle & Upgrades
+
+| User Question | Agent Action & Canonical Doc |
 | :--- | :--- |
-| *"What new features have been added since I installed this?"* | Compare installed version (`.ops/fractalpus.lock.json` / `fractalpus status`) against [`../CHANGELOG.md`](../../CHANGELOG.md) + [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md). |
-| *"Tune my models, gear, or spend without sacrificing quality"* | Inspect `.ops/fractalpus.json` + routing telemetry (`fractalpus status` / `fractalpus config models\|gear\|preset`); adjust gear (`eco`..`overdrive`) or tier slugs cleanly. |
-| *"Refresh my repo stack profile or pre-PR checks"* | Run `fractalpus stack-profile --summary` (or `--pre-pr-plan`) to re-detect languages, frameworks, and verification commands. |
-| *"Why does my executive keep rotating?"* | Inspect `shift_budgets` in `.ops/fractalpus.json` (and [`../fractalpus.config.json`](../../fractalpus.config.json)) + `hooks/shift_staleness_guard.py`; explain trigger thresholds and tune cleanly. |
-| *"What capabilities am I not taking advantage of?"* | Run `fractalpus capabilities --verify-live`, diff against `.ops/fractalpus.json`, and offer 1-click enablement with links to [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md). |
-| *"Upgrade me and preserve my preferences"* | Follow [`UPGRADE-AND-MIGRATION.md`](../reference/UPGRADE-AND-MIGRATION.md) (`fractalpus upgrade --from-github` + `fractalpus doctor --fix`). |
+| *"What's new since I installed Fractalpus?"* | Compare `fractalpus status` against [`CHANGELOG.md`](../../CHANGELOG.md) and [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md). |
+| *"Upgrade me without losing my settings"* | Run `fractalpus upgrade --from-github --latest` and `fractalpus doctor --fix` (see [`UPGRADE-AND-MIGRATION.md`](../reference/UPGRADE-AND-MIGRATION.md)). |
+| *"Tune my speed, models, or spend"* | Inspect `.ops/fractalpus.json` and run `fractalpus config gear <eco\|cruise\|high\|overdrive>` or `fractalpus config models`. |
+| *"Refresh my repo stack profile or checks"* | Run `fractalpus stack-profile --summary` or `fractalpus stack-profile --pre-pr-plan`. |
+| *"What capabilities am I not using yet?"* | Run `fractalpus capabilities --verify-live` and link relevant sections of [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md). |
+| *"Check my intelligence keys safely"* | Run `fractalpus keys status` (boolean/source status only — never print secret values). |

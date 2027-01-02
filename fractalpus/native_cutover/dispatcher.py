@@ -50,8 +50,11 @@ from fractalpus.native_cutover.policy import (
     NATIVE_BIN_ENV,
     classify_native_dispatch_effect,
     classify_native_process_outcome,
+    compute_binary_sha256_safe,
     evaluate_native_dispatch_gate,
     is_native_blood_disabled,
+    normalize_bus_route_stdin_payload,
+    redact_bucket_a_stderr,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -173,6 +176,7 @@ def emit_native_dispatch_ledger(
     python_baseline_ms: float | None = None,
     binary_sha256: str = "",
     fallback_reason: str = "",
+    stderr_tail: str = "",
     execution_id: str | None = None,
     extra_details: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -188,6 +192,7 @@ def emit_native_dispatch_ledger(
     cap_id = f"native_blood.{norm_key}"
     now_iso = datetime.now(timezone.utc).isoformat()
     eff_fallback_reason = "" if is_native else (str(fallback_reason or "").strip() or "fallback_to_python")
+    safe_stderr_tail = "" if is_native else redact_bucket_a_stderr(stderr_tail)
     base = {
         "target": domain,
         "crate": norm_key,
@@ -197,6 +202,7 @@ def emit_native_dispatch_ledger(
         "fallback_used": not is_native,
         "fallback_reason": eff_fallback_reason,
         "degraded_reason": eff_fallback_reason,
+        "stderr_tail": safe_stderr_tail,
         "binary_sha256": str(binary_sha256 or ""),
     }
     outcome = {**base, "python_baseline_ms": round(baseline_ms, 3), "saved_ms": saved_ms}
@@ -206,9 +212,12 @@ def emit_native_dispatch_ledger(
         outcome["elapsed_ms"] = round(elapsed_val, 3)
         outcome["fallback_reason"] = eff_fallback_reason
         outcome["degraded_reason"] = eff_fallback_reason
+        outcome["stderr_tail"] = safe_stderr_tail
     if extra_details:
         outcome.update(dict(extra_details))
     outcome["used_native"] = is_native
+    if not is_native:
+        outcome["stderr_tail"] = redact_bucket_a_stderr(outcome.get("stderr_tail", safe_stderr_tail))
 
     def _rec(eid: str, pid: str | None, stg: str, det: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -266,6 +275,7 @@ class DispatchResult:
     binary_path: str | None = None
     binary_sha256: str | None = None
     fallback_used: bool = False
+    stderr_tail: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this dispatch result to a JSON-compatible dictionary."""
@@ -276,6 +286,7 @@ class DispatchResult:
             "domain": self.domain,
             "reason": self.reason,
             "fallback_reason": "" if self.used_native else self.reason,
+            "stderr_tail": "" if self.used_native else self.stderr_tail,
             "elapsed_ms": round(self.elapsed_ms, 3),
             "binary_path": self.binary_path,
             "binary_sha256": self.binary_sha256,
@@ -613,18 +624,23 @@ class NativeHotPathDispatcher:
         t0: float,
         binary_path: str | None = None,
         binary_sha256: str = "",
+        stderr_tail: str = "",
         python_baseline_ms: float | None = None,
         trip_breaker: bool = False,
         record_cb_failure: bool = False,
         probe_acquired: bool = False,
     ) -> DispatchResult:
+        eff_sha = (binary_sha256 or "").strip().lower() or compute_binary_sha256_safe(
+            binary_path
+        )
+        safe_stderr_tail = redact_bucket_a_stderr(stderr_tail)
         if trip_breaker:
             self.breaker.trip_open(
-                domain, reason, artifact_fingerprint=binary_sha256
+                domain, reason, artifact_fingerprint=eff_sha
             )
         elif record_cb_failure or probe_acquired:
             self.breaker.record_failure(
-                domain, reason, artifact_fingerprint=binary_sha256
+                domain, reason, artifact_fingerprint=eff_sha
             )
 
         value = fallback_fn()
@@ -636,8 +652,9 @@ class NativeHotPathDispatcher:
             used_native=False,
             elapsed_ms=elapsed_ms,
             python_baseline_ms=python_baseline_ms,
-            binary_sha256=binary_sha256,
+            binary_sha256=eff_sha,
             fallback_reason=reason,
+            stderr_tail=safe_stderr_tail,
         )
         fallback_action, fallback_effective = classify_native_dispatch_effect(
             used_native=False,
@@ -651,6 +668,8 @@ class NativeHotPathDispatcher:
             "domain": domain,
             "used_native": False,
             "fallback_reason": reason,
+            "binary_sha256": eff_sha,
+            "stderr_tail": safe_stderr_tail,
         }
         if reason == "env_opt_out":
             fallback_detail["outcome"] = "noop"
@@ -673,8 +692,9 @@ class NativeHotPathDispatcher:
             reason=reason,
             elapsed_ms=elapsed_ms,
             binary_path=binary_path,
-            binary_sha256=binary_sha256 or None,
+            binary_sha256=eff_sha or None,
             fallback_used=True,
+            stderr_tail=safe_stderr_tail,
         )
 
     def dispatch(
@@ -924,21 +944,28 @@ class NativeHotPathDispatcher:
                 probe_completed = True
                 return res
 
+            eff_stdin = normalize_bus_route_stdin_payload(
+                domain,
+                subcommand_argv,
+                stdin_bytes,
+            )
             proc: subprocess.CompletedProcess[bytes] | None = None
             timed_out = False
+            timeout_stderr: str | bytes | None = None
             os_error_msg: str | None = None
             try:
                 proc = subprocess.run(
                     argv,
-                    input=stdin_bytes,
+                    input=eff_stdin,
                     capture_output=True,
                     timeout=effective_timeout,
                     check=False,
                     cwd=str(self.repo_root),
                     **windows_silent_subprocess_kwargs(),
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 timed_out = True
+                timeout_stderr = exc.stderr
             except OSError as exc:
                 os_error_msg = str(exc)
 
@@ -947,6 +974,7 @@ class NativeHotPathDispatcher:
                 timed_out=timed_out,
                 os_error=os_error_msg,
                 fallback_on_nonzero=True,
+                stderr=proc.stderr if proc is not None else timeout_stderr,
             )
             if proc_outcome.should_fallback or proc is None:
                 res = self._run_fallback(
@@ -956,6 +984,7 @@ class NativeHotPathDispatcher:
                     t0=t0,
                     binary_path=str(exe),
                     binary_sha256=actual_sha256,
+                    stderr_tail=proc_outcome.stderr_tail,
                     python_baseline_ms=python_baseline_ms,
                     trip_breaker=proc_outcome.trip_breaker,
                     record_cb_failure=proc_outcome.record_cb_failure,
@@ -963,6 +992,14 @@ class NativeHotPathDispatcher:
                 )
                 probe_completed = True
                 return res
+
+            proc_stderr_tail_cache: str | None = None
+
+            def _lazy_stderr_tail() -> str:
+                nonlocal proc_stderr_tail_cache
+                if proc_stderr_tail_cache is None:
+                    proc_stderr_tail_cache = redact_bucket_a_stderr(proc.stderr)
+                return proc_stderr_tail_cache
 
             try:
                 stdout_text = proc.stdout.decode("utf-8")
@@ -974,6 +1011,7 @@ class NativeHotPathDispatcher:
                     t0=t0,
                     binary_path=str(exe),
                     binary_sha256=actual_sha256,
+                    stderr_tail=_lazy_stderr_tail(),
                     python_baseline_ms=python_baseline_ms,
                     record_cb_failure=True,
                     probe_acquired=probe_acquired,
@@ -989,6 +1027,7 @@ class NativeHotPathDispatcher:
                     t0=t0,
                     binary_path=str(exe),
                     binary_sha256=actual_sha256,
+                    stderr_tail=_lazy_stderr_tail(),
                     python_baseline_ms=python_baseline_ms,
                     record_cb_failure=True,
                     probe_acquired=probe_acquired,
@@ -1010,6 +1049,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1025,6 +1065,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1040,6 +1081,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1055,6 +1097,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1072,6 +1115,7 @@ class NativeHotPathDispatcher:
                         t0=t0,
                         binary_path=str(exe),
                         binary_sha256=actual_sha256,
+                        stderr_tail=_lazy_stderr_tail(),
                         python_baseline_ms=python_baseline_ms,
                         record_cb_failure=True,
                         probe_acquired=probe_acquired,
@@ -1315,9 +1359,14 @@ def dispatch_front_door_cli(
         binary_sha256: str = "",
         returncode: int | None = None,
         stdout: str = "",
-        stderr: str = "",
+        stderr: str | bytes | None = "",
     ) -> dict[str, Any]:
         _FRONT_DOOR_COUNTS["fallback"] += 1
+        eff_sha = (binary_sha256 or "").strip().lower() or compute_binary_sha256_safe(
+            binary_path
+        )
+        safe_stderr_tail = redact_bucket_a_stderr(stderr)
+        safe_stderr = redact_bucket_a_stderr(stderr, max_chars=0)
         value = fallback_fn() if callable(fallback_fn) else None
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         emit_native_dispatch_ledger(
@@ -1326,8 +1375,9 @@ def dispatch_front_door_cli(
             phase="front_door",
             used_native=False,
             elapsed_ms=elapsed_ms,
-            binary_sha256=binary_sha256,
+            binary_sha256=eff_sha,
             fallback_reason=reason,
+            stderr_tail=safe_stderr_tail,
         )
         return {
             "used_native": False,
@@ -1338,10 +1388,11 @@ def dispatch_front_door_cli(
             "fallback_reason": reason,
             "returncode": returncode,
             "stdout": stdout,
-            "stderr": stderr,
+            "stderr": safe_stderr,
+            "stderr_tail": safe_stderr_tail,
             "value": value,
             "binary_path": binary_path,
-            "binary_sha256": binary_sha256 or None,
+            "binary_sha256": eff_sha or None,
             "elapsed_ms": round(elapsed_ms, 3),
             "telemetry": compute_python_fallback_ratio(eff_ledger),
         }
@@ -1398,8 +1449,14 @@ def dispatch_front_door_cli(
             cwd=str(eff_repo),
             **windows_silent_subprocess_kwargs(),
         )
-    except subprocess.TimeoutExpired:
-        return _finish_fallback(domain, "native_timeout", binary_path=str(exe), binary_sha256=sha)
+    except subprocess.TimeoutExpired as exc:
+        return _finish_fallback(
+            domain,
+            "native_timeout",
+            binary_path=str(exe),
+            binary_sha256=sha,
+            stderr=exc.stderr,
+        )
     except OSError as exc:
         return _finish_fallback(
             domain, f"native_os_error:{exc}", binary_path=str(exe), binary_sha256=sha

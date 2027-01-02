@@ -1,12 +1,9 @@
 """Fractalpus Python package — collision-free namespace and self-contained wheel."""
 from __future__ import annotations
 
-import importlib
-import json
 import os
-import re
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 __all__ = [
     "__version__",
@@ -64,10 +61,16 @@ _PUBLIC_API_EXPORTS = frozenset(
 )
 
 
+if TYPE_CHECKING:
+    __version__: str
+
+
 def _read_version_from_plugin_json(path: str) -> str | None:
     if not os.path.isfile(path):
         return None
     try:
+        import json
+
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         ver = data.get("version")
@@ -104,6 +107,8 @@ def _read_version_from_pyproject(path: str) -> str | None:
             in_project = stripped == "[project]"
             continue
         if in_project:
+            import re
+
             m = re.match(r'^version\s*=\s*["\']([^"\']+)["\']\s*$', stripped)
             if m:
                 return m.group(1).strip()
@@ -136,9 +141,6 @@ def _resolve_version() -> str:
         return _importlib_metadata.version("fractalpus")
     except Exception:
         return "0.0.0"
-
-
-__version__: str = _resolve_version()
 
 
 def _maybe_install_pythonw_silent_popen_guard(
@@ -214,18 +216,28 @@ _maybe_install_pythonw_silent_popen_guard()
 
 
 def __getattr__(name: str) -> Any:
+    if name == "__version__":
+        val = _resolve_version()
+        globals()["__version__"] = val
+        return val
     if name in _PATHS_EXPORTS:
+        import importlib
+
         paths_mod = importlib.import_module(f"{__name__}._paths")
         val = getattr(paths_mod, name)
         globals()[name] = val
         return val
     if name in _LAZY_SUBMODULES:
+        import importlib
+
         fullname = f"{__name__}.{name}"
         importlib.import_module(fullname)
         mod = sys.modules[fullname]
         globals()[name] = mod
         return mod
     if name in _PUBLIC_API_EXPORTS:
+        import importlib
+
         pub_mod = importlib.import_module(f"{__name__}.public_api")
         val = getattr(pub_mod, name)
         globals()[name] = val

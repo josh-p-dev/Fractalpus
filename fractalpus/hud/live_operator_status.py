@@ -24,6 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json, atomic_write_text
+from fractalpus.hud.bottleneck_radar import (
+    build_fleet_bottleneck_radar,
+    render_fleet_bottleneck_radar_lines,
+)
 from fractalpus.hud.executive_swarm_digest import build_executive_swarm_digest
 from fractalpus.hud.sidebar_tentacle_hud import load_sidebar_tentacle_hud
 from fractalpus.hud.velocity_headroom_cockpit import (
@@ -394,6 +398,7 @@ class LiveOperatorStatusV1:
     degraded_organs: dict[str, Any] = field(default_factory=dict)
     releases: dict[str, Any] = field(default_factory=dict)
     velocity_headroom: dict[str, Any] = field(default_factory=dict)
+    bottleneck_radar: dict[str, Any] = field(default_factory=dict)
     redaction_counts: dict[str, int] = field(default_factory=dict)
     schema_version: str = "LiveOperatorStatusV1"
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -409,6 +414,7 @@ class LiveOperatorStatusV1:
             "degraded_organs": dict(self.degraded_organs),
             "releases": dict(self.releases),
             "velocity_headroom": dict(self.velocity_headroom),
+            "bottleneck_radar": dict(self.bottleneck_radar),
             "redaction_counts": dict(self.redaction_counts),
         }
 
@@ -473,6 +479,13 @@ def build_live_operator_status(
         use_ansi=False,
         known_usernames=known_usernames,
     )
+    radar = build_fleet_bottleneck_radar(
+        root,
+        now=ref_now,
+        degraded_live_count=int(degraded.get("live_count", 0)),
+        known_usernames=known_usernames,
+    )
+    _merge_redactions(redaction_counts, radar.redaction_counts)
 
     return LiveOperatorStatusV1(
         headline=headline,
@@ -481,6 +494,7 @@ def build_live_operator_status(
         degraded_organs=degraded,
         releases=releases_section,
         velocity_headroom=velocity_headroom,
+        bottleneck_radar=radar.to_dict(),
         redaction_counts=redaction_counts,
         timestamp_utc=ref_now.isoformat(),
     )
@@ -513,6 +527,9 @@ def format_live_operator_status_lines(status: LiveOperatorStatusV1 | Mapping[str
         lines.append(
             f"  Headroom: {vh_status} | CPU={vh_cpu} | velocity={vh_rate}"
         )
+    radar = data.get("bottleneck_radar") if isinstance(data.get("bottleneck_radar"), Mapping) else {}
+    if radar:
+        lines.extend(render_fleet_bottleneck_radar_lines(radar))
     return lines
 
 

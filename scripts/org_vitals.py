@@ -20,6 +20,60 @@ from pathlib import Path
 from typing import Any
 
 _LOCAL_LOAD_LOCK = threading.RLock()
+_STATIC_CACHE_LOCK = threading.Lock()
+_GUARD_CACHE_TTL_SECONDS = 60.0
+
+
+def _static_vital_cache_io() -> tuple[Callable[[str], dict[str, Any]], Callable[[str, dict[str, Any]], None]]:
+    """Return disk-cache load/save functions without triggering doctor_cells package discovery."""
+    common_mod = sys.modules.get("fractalpus.doctor_cells._common")
+    if common_mod is None:
+        common_path = (
+            Path(__file__).resolve().parent.parent / "fractalpus" / "doctor_cells" / "_common.py"
+        )
+        if not common_path.is_file():
+            try:
+                import importlib
+
+                common_mod = importlib.import_module("fractalpus.doctor_cells._common")
+            except ImportError:
+                common_mod = None
+    if common_mod is not None:
+        loader = getattr(common_mod, "_load_disk_cache", None)
+        saver = getattr(common_mod, "_save_disk_cache", None)
+        if callable(loader) and callable(saver):
+            return loader, saver
+
+    import tempfile
+
+    def _cache_path(name: str) -> Path:
+        safe = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in name)
+        base = os.environ.get("FRACTALPUS_TMP_DIR", "").strip() or tempfile.gettempdir()
+        return Path(base) / f"fractalpus-doctor-cache-{safe}.json"
+
+    def _load(name: str) -> dict[str, Any]:
+        path = _cache_path(name)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _save(name: str, payload: dict[str, Any]) -> None:
+        path = _cache_path(name)
+        with _STATIC_CACHE_LOCK:
+            tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+                os.replace(tmp, path)
+            except Exception:  # noqa: BLE001
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
+    return _load, _save
 
 
 def _ensure_local_fractalpus_package(repo_root: Path) -> None:
@@ -271,11 +325,15 @@ def _cached_static_vital(
     compute: Callable[[], dict[str, Any]],
     inputs: Callable[[], list[Path] | None],
     root: Path,
+    *,
+    stat_inputs: Callable[[], list[Path]] | None = None,
+    ttl_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Reuse completed diagnostics only while all their inputs are unchanged."""
+    """Reuse completed diagnostics only while all their inputs and TTL bucket are unchanged."""
     import hashlib
+    import time
 
-    from fractalpus.doctor_cells._common import _load_disk_cache, _save_disk_cache
+    _load_disk_cache, _save_disk_cache = _static_vital_cache_io()
 
     def fingerprint() -> str | None:
         try:
@@ -283,9 +341,21 @@ def _cached_static_vital(
             if paths is None:
                 return None
             digest = hashlib.sha256(str(root.resolve()).encode())
+            if ttl_seconds is not None and ttl_seconds > 0:
+                bucket = int(time.time() // ttl_seconds)
+                digest.update(f"ttl:{ttl_seconds}:{bucket}".encode())
             for path in [Path(__file__), *sorted(paths)]:
                 digest.update(os.fsencode(path))
                 digest.update(hashlib.sha256(path.read_bytes()).digest())
+            if stat_inputs is not None:
+                for spath in sorted(stat_inputs()):
+                    digest.update(b"\x00stat:")
+                    digest.update(os.fsencode(spath))
+                    try:
+                        st = spath.stat()
+                        digest.update(f":{st.st_mtime_ns}:{st.st_size}".encode())
+                    except FileNotFoundError:
+                        digest.update(b":missing")
             return digest.hexdigest()
         except OSError:
             return None
@@ -344,6 +414,7 @@ def run_fast_vitals(
     check_timings_ms: dict[str, float] = {}
 
     timeout_s = float(os.environ.get("FRACTALPUS_VITALS_FAST_TIMEOUT_S", "4.0"))
+    state_lock = threading.Lock()
     results: dict[str, Any] = {}
     errors: dict[str, BaseException] = {}
     starts: dict[str, float] = {}
@@ -351,19 +422,27 @@ def run_fast_vitals(
 
     def _launch(name: str, fn: Any) -> None:
         ts = time.perf_counter()
-        starts[name] = ts
+        with state_lock:
+            starts[name] = ts
 
         def _target() -> None:
             try:
-                results[name] = fn()
+                val = fn()
             except BaseException as exc:  # noqa: BLE001
-                errors[name] = exc
+                with state_lock:
+                    errors[name] = exc
+            else:
+                with state_lock:
+                    results[name] = val
             finally:
-                check_timings_ms[name] = round((time.perf_counter() - ts) * 1000.0, 3)
+                elapsed = round((time.perf_counter() - ts) * 1000.0, 3)
+                with state_lock:
+                    check_timings_ms[name] = elapsed
 
         t = threading.Thread(target=_target, daemon=True)
         t.start()
-        threads[name] = t
+        with state_lock:
+            threads[name] = t
 
     deadline = time.monotonic() + timeout_s
     _launch("observer", lambda: reconcile_observer_events(ops_dir=ops_dir))
@@ -388,8 +467,7 @@ def run_fast_vitals(
     source = Path(__file__).resolve().parent.parent
 
     def guard_inputs() -> list[Path] | None:
-        # A graveyard scar can expire without a file write. Always recompute then.
-        if (ops_dir / "graveyard.jsonl").exists() or not root.is_dir():
+        if not root.is_dir():
             return None
         return [
             source / "fractalpus/vitals/checks_core.py",
@@ -398,6 +476,9 @@ def run_fast_vitals(
             source / "scripts/rsi_propose.py",
             source / "scripts/ci_router.py",
         ]
+
+    def guard_stat_inputs() -> list[Path]:
+        return [ops_dir / "graveyard.jsonl"]
 
     def hook_inputs() -> list[Path] | None:
         # Installed plugins use a separate resolution path. Inspect those live.
@@ -412,7 +493,12 @@ def run_fast_vitals(
     _launch(
         "compiled_code_guards",
         lambda: _cached_static_vital(
-            "guards", lambda: _check_compiled_code_guards(root), guard_inputs, root,
+            "guards",
+            lambda: _check_compiled_code_guards(root),
+            guard_inputs,
+            root,
+            stat_inputs=guard_stat_inputs,
+            ttl_seconds=_GUARD_CACHE_TTL_SECONDS,
         ),
     )
     _launch("gh_outcomes", lambda: _check_gh_outcomes(root, ops_dir, cul_cfg))
@@ -439,45 +525,60 @@ def run_fast_vitals(
         lambda: check_registry_worktree_hygiene(root, fast_local_only=fast_local_only),
     )
 
-    # Only these two probes depend on the topology result.
-    _t_topo = time.perf_counter()
-    topo_check, topo_alarms = check_topology_parallelism(
-        repo_root=root,
-        ops_dir=ops_dir,
-        shifts_dir=shifts_dir,
-        runs_dir=runs_dir,
-    )
-    check_timings_ms["topology_parallelism"] = round((time.perf_counter() - _t_topo) * 1000.0, 3)
-    alarms.extend(topo_alarms)
-    cold_day1_repo = _is_cold_day1_repo(root, ops_dir, topo_check)
-    ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
+    # Run topology parallelism concurrently and chain its two dependent probes.
+    def _run_topology_and_dependents() -> tuple[dict[str, Any], list[dict[str, str]]]:
+        topo_res, topo_al = check_topology_parallelism(
+            repo_root=root,
+            ops_dir=ops_dir,
+            shifts_dir=shifts_dir,
+            runs_dir=runs_dir,
+        )
+        if time.monotonic() >= deadline:
+            return topo_res, topo_al
+        cold_day1_repo = _is_cold_day1_repo(root, ops_dir, topo_res)
+        ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
+        _launch(
+            "jev_live",
+            lambda: _check_jev_live(
+                ops_dir,
+                jev_cfg,
+                active_gear,
+                cold_day1_repo=cold_day1_repo,
+                ephemeral_worktree=ephemeral_worktree,
+            ),
+        )
+        _launch(
+            "astra_coverage",
+            lambda: inspect_astra_coverage(
+                root,
+                ops_dir,
+                active_gear=active_gear,
+                overlay=overlay,
+                cold_day1_repo=cold_day1_repo,
+            ),
+        )
+        return topo_res, topo_al
 
-    _launch(
-        "jev_live",
-        lambda: _check_jev_live(
-            ops_dir,
-            jev_cfg,
-            active_gear,
-            cold_day1_repo=cold_day1_repo,
-            ephemeral_worktree=ephemeral_worktree,
-        ),
-    )
-    _launch(
-        "astra_coverage",
-        lambda: inspect_astra_coverage(
-            root,
-            ops_dir,
-            active_gear=active_gear,
-            overlay=overlay,
-            cold_day1_repo=cold_day1_repo,
-        ),
-    )
+    _launch("topology_parallelism", _run_topology_and_dependents)
 
-    for name, t in threads.items():
-        rem = max(0.0, deadline - time.monotonic())
-        t.join(timeout=rem)
-        if name not in check_timings_ms and name in starts:
-            check_timings_ms[name] = round((time.perf_counter() - starts[name]) * 1000.0, 3)
+    joined: set[str] = set()
+    while True:
+        with state_lock:
+            pending = [(name, t) for name, t in threads.items() if name not in joined]
+        if not pending:
+            break
+        for name, t in pending:
+            rem = max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
+            joined.add(name)
+            with state_lock:
+                if name not in check_timings_ms and name in starts:
+                    check_timings_ms[name] = round((time.perf_counter() - starts[name]) * 1000.0, 3)
+
+    with state_lock:
+        results_snap = dict(results)
+        errors_snap = dict(errors)
+        timings_snap = dict(check_timings_ms)
 
     def _error_check(name: str, exc: BaseException) -> dict[str, Any]:
         return {
@@ -508,24 +609,54 @@ def run_fast_vitals(
         }
 
     def _unpack_pair(name: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
-        if name in results:
-            return results[name]
-        if name in errors:
-            fallback = _error_check(name, errors[name])
+        if name in results_snap:
+            return results_snap[name]
+        if name in errors_snap:
+            fallback = _error_check(name, errors_snap[name])
             return fallback, list(fallback["alarms"])
         fallback = _timeout_check(name)
         return fallback, list(fallback["alarms"])
 
     def _unpack_dict(name: str) -> dict[str, Any]:
-        if name in results:
-            return results[name]
-        if name in errors:
-            return _error_check(name, errors[name])
+        if name in results_snap:
+            return results_snap[name]
+        if name in errors_snap:
+            return _error_check(name, errors_snap[name])
         return _timeout_check(name)
 
+    def _unpack_topology_dependent(name: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
+        if name in results_snap or name in errors_snap:
+            return _unpack_pair(name)
+        if "topology_parallelism" in errors_snap:
+            topo_exc = errors_snap["topology_parallelism"]
+            fallback: dict[str, Any] = {
+                "status": "skipped",
+                "ok": False,
+                "reason": "dependency_failed",
+                "dependency": "topology_parallelism",
+                "error": (
+                    f"Skipped {name}: dependency topology_parallelism failed "
+                    f"({type(topo_exc).__name__}: {topo_exc})"
+                ),
+                "alarms": [
+                    {
+                        "code": "VITALS_DEPENDENCY_FAILED",
+                        "severity": "warning",
+                        "detail": (
+                            f"Vitals check '{name}' skipped because dependency "
+                            f"'topology_parallelism' failed ({type(topo_exc).__name__}: {topo_exc})."
+                        ),
+                    }
+                ],
+            }
+            return fallback, list(fallback["alarms"])
+        return _unpack_pair(name)
+
+    topo_check, topo_alarms = _unpack_pair("topology_parallelism")
+    alarms.extend(topo_alarms)
     config_keys_check, config_keys_alarms = _unpack_pair("config_keys")
     alarms.extend(config_keys_alarms)
-    jev_live_check, jev_live_alarms = _unpack_pair("jev_live")
+    jev_live_check, jev_live_alarms = _unpack_topology_dependent("jev_live")
     alarms.extend(jev_live_alarms)
     showcase_check: dict[str, Any] = {"status": "skipped", "reason": "fast_local_only"}
     backlog_check, backlog_alarms = _unpack_pair("backlog_queue")
@@ -535,7 +666,7 @@ def run_fast_vitals(
     compiled_guards_check = _unpack_dict("compiled_code_guards")
     alarms.extend(compiled_guards_check.get("alarms", []))
     gh_check, gh_alarms = _unpack_pair("gh_outcomes")
-    if "gh_outcomes" not in results:
+    if "gh_outcomes" not in results_snap:
         gh_check.setdefault("gh_outcomes_count", 0)
         gh_check.setdefault("gh_task_success_rate", None)
         gh_check.setdefault("gh_action_latency_ms_p50", None)
@@ -556,18 +687,18 @@ def run_fast_vitals(
     alarms.extend(organ_activation_alarms)
     hygiene_check = _unpack_dict("registry_worktree_hygiene")
     alarms.extend(hygiene_check.get("alarms", []))
-    astra_coverage_check, astra_coverage_alarms = _unpack_pair("astra_coverage")
+    astra_coverage_check, astra_coverage_alarms = _unpack_topology_dependent("astra_coverage")
     alarms.extend(astra_coverage_alarms)
-    if "observer" in results:
-        observer = results["observer"]
-    elif "observer" in errors:
+    if "observer" in results_snap:
+        observer = results_snap["observer"]
+    elif "observer" in errors_snap:
         observer = {
             "health_state": "telemetry_unknown",
             "missed_count": 0,
             "causal_chain": [],
             "traffic_counts": {},
             "status": "error",
-            "error": f"{type(errors['observer']).__name__}: {errors['observer']}",
+            "error": f"{type(errors_snap['observer']).__name__}: {errors_snap['observer']}",
         }
     else:
         observer = {
@@ -655,7 +786,7 @@ def run_fast_vitals(
         "traffic_counts": observer["traffic_counts"],
         "observer": observer,
         "intervention_ledger_count": len(HUMAN_INTERVENTION_LEDGER),
-        "check_timings_ms": check_timings_ms,
+        "check_timings_ms": timings_snap,
         "elapsed_ms": elapsed_ms,
         "fast_local_only": True,
     }

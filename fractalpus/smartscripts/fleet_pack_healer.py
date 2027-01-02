@@ -55,6 +55,7 @@ from fractalpus.smartscripts.recorder import atomic_append_jsonl
 
 _FLEET_RECOMPILE_COOLDOWN_SEC = 300.0
 _FLEET_RECOMPILE_STATE_FILENAME = "fleet_recompile_guard.json"
+_MAX_NON_CONVERGING_RETRIES = 2
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -71,6 +72,39 @@ def _report_content_hash(report: Any) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _load_guard_state(store_dir: Path) -> dict[str, dict[str, Any]]:
+    guard_path = store_dir / _FLEET_RECOMPILE_STATE_FILENAME
+    if not guard_path.is_file():
+        return {}
+    try:
+        loaded = json.loads(guard_path.read_text(encoding="utf-8", errors="replace"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_guard_state(store_dir: Path, state: dict[str, dict[str, Any]]) -> None:
+    try:
+        store_dir.mkdir(parents=True, exist_ok=True)
+        (store_dir / _FLEET_RECOMPILE_STATE_FILENAME).write_text(
+            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        _LOGGER.warning("Failed to persist fleet recompile guard state: %s", exc)
+
+
+def _is_pack_circuit_open(store_dir: Path, skill_id: str) -> bool:
+    cd_path = store_dir / skill_id / ".drift_cooldown.json"
+    if not cd_path.is_file():
+        return False
+    try:
+        loaded = json.loads(cd_path.read_text(encoding="utf-8", errors="replace"))
+        return isinstance(loaded, dict) and bool(loaded.get("circuit_open"))
+    except (OSError, ValueError):
+        return False
+
+
 def _filter_drifted_packs_with_guard(
     drifted_packs: Sequence[Any],
     store_dir: Path,
@@ -78,7 +112,7 @@ def _filter_drifted_packs_with_guard(
     cooldown_sec: float = _FLEET_RECOMPILE_COOLDOWN_SEC,
     now_ts: float | None = None,
 ) -> tuple[list[Any], list[str]]:
-    """Skip virtual ``fleet.*`` targets or unchanged packs within cooldown window."""
+    """Skip virtual ``fleet.*`` targets, quarantined packs, or unchanged packs within cooldown."""
     raw_now = time.time() if now_ts is None else now_ts
     if isinstance(raw_now, bool) or not isinstance(raw_now, (int, float)) or not math.isfinite(float(raw_now)):
         now = time.time()
@@ -93,15 +127,7 @@ def _filter_drifted_packs_with_guard(
         effective_cooldown = _FLEET_RECOMPILE_COOLDOWN_SEC
     else:
         effective_cooldown = float(cooldown_sec)
-    guard_path = store_dir / _FLEET_RECOMPILE_STATE_FILENAME
-    state: dict[str, dict[str, Any]] = {}
-    if guard_path.is_file():
-        try:
-            loaded = json.loads(guard_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(loaded, dict):
-                state = loaded
-        except (OSError, ValueError):
-            state = {}
+    state = _load_guard_state(store_dir)
 
     allowed: list[Any] = []
     skipped: list[str] = []
@@ -110,9 +136,15 @@ def _filter_drifted_packs_with_guard(
         if _is_virtual_fleet_target(sid):
             skipped.append(sid)
             continue
+        if _is_pack_circuit_open(store_dir, sid):
+            skipped.append(sid)
+            continue
         chash = _report_content_hash(report)
         prev = state.get(sid) if isinstance(state.get(sid), dict) else None
         if prev is not None and prev.get("content_hash") == chash:
+            if bool(prev.get("quarantined")):
+                skipped.append(sid)
+                continue
             last_ts = prev.get("last_ts")
             if (
                 not isinstance(last_ts, bool)
@@ -122,16 +154,64 @@ def _filter_drifted_packs_with_guard(
             ):
                 skipped.append(sid)
                 continue
-        state[sid] = {"content_hash": chash, "last_ts": now}
+        prev_attempts = 0
+        if prev is not None and prev.get("content_hash") == chash:
+            raw_att = prev.get("non_converging_attempts")
+            if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att >= 0:
+                prev_attempts = raw_att
+        state[sid] = {
+            "content_hash": chash,
+            "last_ts": now,
+            "non_converging_attempts": prev_attempts,
+            "quarantined": False,
+        }
         allowed.append(report)
 
     if allowed:
-        try:
-            store_dir.mkdir(parents=True, exist_ok=True)
-            guard_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        except OSError as exc:
-            _LOGGER.warning("Failed to persist fleet recompile guard state: %s", exc)
+        _save_guard_state(store_dir, state)
     return allowed, skipped
+
+
+def _record_recompile_convergence(
+    store_dir: Path,
+    outcomes: Sequence[Any],
+    *,
+    drifted_after_ids: set[str],
+    max_retries: int = _MAX_NON_CONVERGING_RETRIES,
+) -> list[str]:
+    """Update guard state after recompile outcomes and return newly quarantined skill_ids."""
+    state = _load_guard_state(store_dir)
+    newly_quarantined: list[str] = []
+    changed = False
+    for rc_outcome in outcomes:
+        sid = str(getattr(rc_outcome, "skill_id", "") or "")
+        if not sid:
+            continue
+        entry = dict(state.get(sid)) if isinstance(state.get(sid), dict) else {}
+        promoted = bool(getattr(rc_outcome, "promoted", False))
+        quarantined_by_recompiler = bool(getattr(rc_outcome, "skipped_quarantined", False))
+        still_drifted = sid in drifted_after_ids
+        if promoted and not still_drifted:
+            if sid in state:
+                state.pop(sid, None)
+                changed = True
+            continue
+        raw_att = entry.get("non_converging_attempts")
+        attempts = (
+            raw_att + 1
+            if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att >= 0
+            else 1
+        )
+        entry["non_converging_attempts"] = attempts
+        entry["last_error"] = str(getattr(rc_outcome, "error", "") or "")[:300]
+        if quarantined_by_recompiler or attempts >= max_retries:
+            entry["quarantined"] = True
+            newly_quarantined.append(sid)
+        state[sid] = entry
+        changed = True
+    if changed:
+        _save_guard_state(store_dir, state)
+    return newly_quarantined
 
 __all__ = [
     "FLEET_HEAL_RECEIPTS_FILENAME",
@@ -789,6 +869,15 @@ def heal_fleet_smartscripts(
                 recompiled.append(rc_outcome.skill_id)
             elif not dry_run:
                 recompile_failed.append(rc_outcome.skill_id)
+        if not dry_run and raw_recompile_outcomes:
+            post_drifted_ids = {
+                r.skill_id for r in scan_drifted_packs(resolved_store, repo_root=resolved_repo)
+            }
+            _record_recompile_convergence(
+                resolved_store,
+                raw_recompile_outcomes,
+                drifted_after_ids=post_drifted_ids,
+            )
 
     degraded_after = detect_degraded_smartscripts(resolved_store)
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)

@@ -18,6 +18,7 @@ import ctypes
 import ipaddress
 import os
 import re
+import shutil
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ from fractalpus.humanizer.mission_control_narrator import redact_mission_text
 __all__ = [
     "VelocityHeadroomSnapshot",
     "compute_velocity_headroom_snapshot",
+    "probe_disk_and_worktree_headroom",
     "render_velocity_headroom_panel",
 ]
 
@@ -198,6 +200,99 @@ def _probe_os_headroom() -> dict[str, Any]:
         "memory_available_mb": avail_mb,
         "memory_source": mem_source,
         "headroom_status": headroom_status,
+    }
+
+
+def _resolve_git_worktrees_dir(repo_root: Path) -> Path | None:
+    """Resolve the ``worktrees`` directory for a repo or linked worktree."""
+    dot_git = repo_root / ".git"
+    if dot_git.is_dir():
+        return dot_git / "worktrees"
+    if dot_git.is_file():
+        try:
+            content = dot_git.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if content.startswith("gitdir:"):
+            gitdir_raw = content[len("gitdir:"):].strip()
+            gitdir = Path(gitdir_raw)
+            if not gitdir.is_absolute():
+                gitdir = (repo_root / gitdir).resolve()
+            commondir_file = gitdir / "commondir"
+            if commondir_file.is_file():
+                try:
+                    common_raw = commondir_file.read_text(encoding="utf-8").strip()
+                    common_dir = Path(common_raw)
+                    if not common_dir.is_absolute():
+                        common_dir = (gitdir / common_dir).resolve()
+                    return common_dir / "worktrees"
+                except (OSError, UnicodeDecodeError):
+                    return None
+            if gitdir.parent.name == "worktrees":
+                return gitdir.parent
+    return None
+
+
+def probe_disk_and_worktree_headroom(repo_root: Path | str) -> dict[str, Any]:
+    """Probe real disk space headroom and linked git worktree count.
+
+    Honesty Ladder: returns ``None`` / ``"unavailable"`` when the OS or ``.git``
+    metadata cannot be read; never fabricates figures or caps concurrency.
+    """
+    root = Path(repo_root)
+    disk_total_gb: float | None = None
+    disk_free_gb: float | None = None
+    disk_free_pct: float | None = None
+    disk_status = "unavailable"
+    disk_source = "unavailable"
+
+    probe_target = root if root.exists() else root.parent
+    if probe_target.exists():
+        try:
+            usage = shutil.disk_usage(probe_target)
+            gib = 1024.0 * 1024.0 * 1024.0
+            if usage.total > 0:
+                disk_total_gb = round(usage.total / gib, 1)
+                disk_free_gb = round(usage.free / gib, 1)
+                disk_free_pct = round((usage.free / usage.total) * 100.0, 1)
+                disk_source = "shutil_disk_usage"
+                if disk_free_pct >= 15.0:
+                    disk_status = "healthy"
+                elif disk_free_pct >= 5.0:
+                    disk_status = "elevated"
+                else:
+                    disk_status = "constrained"
+        except OSError:
+            pass
+
+    worktree_count: int | None = None
+    worktree_source = "unavailable"
+    worktree_status = "unavailable"
+    wt_dir = _resolve_git_worktrees_dir(root)
+    if wt_dir is not None:
+        try:
+            if wt_dir.is_dir():
+                linked = sum(1 for entry in wt_dir.iterdir() if entry.is_dir())
+            else:
+                linked = 0
+            worktree_count = 1 + linked
+            worktree_source = "git_worktrees_dir"
+            if worktree_count >= 15:
+                worktree_status = "high"
+            else:
+                worktree_status = "normal"
+        except OSError:
+            pass
+
+    return {
+        "disk_total_gb": disk_total_gb,
+        "disk_free_gb": disk_free_gb,
+        "disk_free_pct": disk_free_pct,
+        "disk_source": disk_source,
+        "disk_status": disk_status,
+        "worktree_count": worktree_count,
+        "worktree_source": worktree_source,
+        "worktree_status": worktree_status,
     }
 
 

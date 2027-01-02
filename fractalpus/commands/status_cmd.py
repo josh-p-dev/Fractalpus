@@ -165,6 +165,7 @@ def build_status_triage_overlay(
                 "total_records": 0,
             },
             "operator_status": operator_status,
+            "bottleneck_radar": operator_status.get("bottleneck_radar", {}),
         }
 
     from fractalpus.feedback.deep_synthesizer import _synthesize_degraded_organs
@@ -181,6 +182,7 @@ def build_status_triage_overlay(
             "total_records": int(degraded.get("total_records", 0)),
         },
         "operator_status": operator_status,
+        "bottleneck_radar": operator_status.get("bottleneck_radar", {}),
     }
 
 
@@ -306,6 +308,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         payload["scar_sniper_proposals"] = overlay["scar_sniper_proposals"]
         payload["degraded_organs_count"] = overlay["degraded_organs_count"]
         payload["operator_status"] = overlay["operator_status"]
+        payload["bottleneck_radar"] = overlay.get("bottleneck_radar", {})
         print(json.dumps(payload, indent=2))
         return 0
 

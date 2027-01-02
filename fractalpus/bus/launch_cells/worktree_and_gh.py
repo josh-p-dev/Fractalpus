@@ -112,6 +112,32 @@ def _provision_sniper_worktree(
         dest_path = top_level.parent / f"{top_level.name}-wt-sniper-{safe_slot}-{suffix}"
         branch_name = f"sniper/{safe_slot}-{suffix}"
 
+    # Fast path: claim a pre-warmed worktree from the speculative pool before falling back to full checkout.
+    try:
+        from fractalpus.bus.speculative_worktree_prewarmer import claim_prewarmed_slot
+
+        claimed = claim_prewarmed_slot(
+            top_level,
+            branch=branch_name,
+            target_slot=str(slot or "sniper"),
+            base_ref=resolved_base,
+            run_cmd=run_cmd,
+        )
+    except (ImportError, OSError, RuntimeError, ValueError):
+        claimed = None
+    if isinstance(claimed, dict) and str(claimed.get("worktree_path") or "").strip():
+        return {
+            "worktree_path": str(claimed["worktree_path"]),
+            "branch": str(claimed.get("branch") or branch_name),
+            "base_ref": str(claimed.get("base_ref") or resolved_base),
+            "repo_root": str(top_level),
+            "slot": str(slot or "sniper"),
+            "auto_provisioned": True,
+            "prewarmed": True,
+            "slot_id": str(claimed.get("slot_id") or ""),
+            "shell_exports": {"powershell": "", "bash": ""},
+        }
+
     wt_rc, _, _ = _run_git_for_sniper(
         ["git", "-C", str(top_level), "worktree", "add", "-B", branch_name, str(dest_path), resolved_base],
         run_cmd=run_cmd,

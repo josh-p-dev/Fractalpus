@@ -1,0 +1,61 @@
+"""Public package init for surviving federated tablet schema & scrubber modules."""
+
+from __future__ import annotations
+
+from .schema import (
+    CANONICAL_PROVENANCES,
+    CAPSULE_KIND,
+    DOMAIN_PACK_KINDS,
+    MAX_TABLET_BYTES,
+    SIGNATURE_SCHEMES,
+    TABLET_SCHEMA_VERSION,
+    DomainPackTablet,
+    SignedTabletCapsule,
+    TabletBudgetError,
+    TabletExportReceipt,
+    TabletImportReceipt,
+    TabletSchemaError,
+    canonical_json_bytes,
+    canonical_json_str,
+    compute_capsule_id,
+    compute_tablet_id,
+    parse_iso_utc,
+    utc_now_iso,
+    validate_tablet_budget,
+)
+from .scrubber import (
+    TabletHygieneError,
+    TabletHygieneReport,
+    TabletHygieneViolation,
+    assert_tablet_clean,
+    scan_tablet_hygiene,
+    scrub_tablet_payload,
+)
+
+__all__ = [
+    "CANONICAL_PROVENANCES",
+    "CAPSULE_KIND",
+    "DOMAIN_PACK_KINDS",
+    "MAX_TABLET_BYTES",
+    "SIGNATURE_SCHEMES",
+    "TABLET_SCHEMA_VERSION",
+    "DomainPackTablet",
+    "SignedTabletCapsule",
+    "TabletBudgetError",
+    "TabletExportReceipt",
+    "TabletHygieneError",
+    "TabletHygieneReport",
+    "TabletHygieneViolation",
+    "TabletImportReceipt",
+    "TabletSchemaError",
+    "assert_tablet_clean",
+    "canonical_json_bytes",
+    "canonical_json_str",
+    "compute_capsule_id",
+    "compute_tablet_id",
+    "parse_iso_utc",
+    "scan_tablet_hygiene",
+    "scrub_tablet_payload",
+    "utc_now_iso",
+    "validate_tablet_budget",
+]

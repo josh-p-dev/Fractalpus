@@ -50,10 +50,131 @@ from .store import SpecializationStore
 __all__ = [
     "_build_member_delta",
     "_deduplicate_disjoint_member_globs",
+    "detect_repo_stack_markers",
     "evolve_and_select_squad",
     "inject_squad_into_manifest",
+    "is_squad_compatible_with_repo",
     "record_squad_outcome",
 ]
+
+
+_STACK_GUARD_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".ops",
+    ".worktrees",
+    "node_modules",
+    "__pycache__",
+    "target",
+    "dist",
+    "build",
+    ".venv",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+})
+
+
+def detect_repo_stack_markers(repo_root: Path | str | None) -> dict[str, bool]:
+    """Inspect real on-disk repo markers for strict stack-compatibility guards.
+
+    Returns a dict of stack marker booleans. Skips build/cache/worktree
+    directories (including ``.worktrees`` and ``*.egg-info``) so nested repos
+    or generated metadata never pollute stack detection.
+    """
+    markers = {
+        "godot": False,
+        "blood": False,
+        "cloudflare": False,
+        "python": False,
+        "rust": False,
+        "typescript": False,
+        "go": False,
+    }
+    if repo_root is None:
+        return markers
+    root = Path(repo_root)
+    if not root.is_dir():
+        return markers
+
+    godot_manifests = frozenset({"project.godot", "export_presets.cfg"})
+    godot_exts = frozenset({".gd", ".tscn", ".tres", ".gdshader"})
+    blood_manifests = frozenset({"package.blood", "blood.toml"})
+    cf_manifests = frozenset({"wrangler.toml", "wrangler.json", "wrangler.jsonc"})
+
+    for _dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in _STACK_GUARD_SKIP_DIRS and not d.endswith(".egg-info")
+        ]
+        for fname in filenames:
+            fl = fname.lower()
+            if fl in godot_manifests:
+                markers["godot"] = True
+            elif fl in blood_manifests:
+                markers["blood"] = True
+            elif fl in cf_manifests:
+                markers["cloudflare"] = True
+            elif fl in ("pyproject.toml", "setup.py", "pytest.ini"):
+                markers["python"] = True
+            elif fl == "cargo.toml":
+                markers["rust"] = True
+            elif fl in ("tsconfig.json", "package.json"):
+                markers["typescript"] = True
+            elif fl == "go.mod":
+                markers["go"] = True
+
+            dot = fl.rfind(".")
+            if dot != -1:
+                ext = fl[dot:]
+                if ext in godot_exts:
+                    markers["godot"] = True
+                elif ext == ".blood":
+                    markers["blood"] = True
+                elif ext in (".py", ".pyi"):
+                    markers["python"] = True
+                elif ext == ".rs":
+                    markers["rust"] = True
+                elif ext in (".ts", ".tsx", ".mts", ".cts"):
+                    markers["typescript"] = True
+                elif ext == ".go":
+                    markers["go"] = True
+
+        if markers["godot"] and markers["blood"] and markers["cloudflare"]:
+            break
+    return markers
+
+
+def is_squad_compatible_with_repo(
+    squad_id: str,
+    repo_root: Path | str | None,
+    *,
+    markers: Mapping[str, bool] | None = None,
+) -> bool:
+    """Return False when a stack-locked squad lacks its required on-disk markers.
+
+    Only enforces hard blocks when ``repo_root`` exists as a directory (or
+    ``markers`` is explicitly supplied), so marker-less callers do not break.
+    """
+    sid = str(squad_id or "").strip().lower().replace("_", "-")
+    if not sid:
+        return True
+    required_key: str | None = None
+    if sid in ("godot-gdscript-squad", "squad-godot-gdscript", "squad-godot") or "godot" in sid or "gdscript" in sid:
+        required_key = "godot"
+    elif sid in ("blood-native-squad", "squad-blood-native", "squad-blood") or sid.startswith("blood-"):
+        required_key = "blood"
+    elif sid in ("cloudflare-workers-squad", "squad-cloudflare-workers") or "cloudflare" in sid:
+        required_key = "cloudflare"
+
+    if required_key is None:
+        return True
+
+    if markers is not None:
+        return bool(markers.get(required_key, False))
+    if repo_root is None or not Path(repo_root).is_dir():
+        return True
+    return bool(detect_repo_stack_markers(repo_root).get(required_key, False))
 
 
 _VERTICAL_MEMBER_ROLES: frozenset[str] = frozenset({
@@ -196,9 +317,18 @@ def evolve_and_select_squad(
 
     promote_shadow_records_to_active(store, persist=persist, repo_root=repo_root)
     existing_squads = store.load_squads_jsonl()
+    _repo_markers = (
+        detect_repo_stack_markers(repo_root)
+        if repo_root is not None and Path(repo_root).is_dir()
+        else None
+    )
     matching_idx: int | None = None
     for idx, sq in enumerate(existing_squads):
         if sq.state == "RETIRED":
+            continue
+        if _repo_markers is not None and not is_squad_compatible_with_repo(
+            sq.squad_id, repo_root, markers=_repo_markers
+        ):
             continue
         if sq.domain_signature == dom_sig:
             matching_idx = idx

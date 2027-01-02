@@ -454,6 +454,71 @@ def _emit_publish_broadcast(broadcast_path: Path, event: dict[str, Any]) -> bool
         return False
 
 
+def _emit_crystallization_ledger_event(ledger_path: Path, event: dict[str, Any]) -> bool:
+    """Fail-open atomic JSONL append of a canonical ``smartscript_crystallized`` event."""
+    try:
+        from fractalpus.smartscripts.recorder import atomic_append_jsonl
+
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_append_jsonl(ledger_path, event)
+        return True
+    except (OSError, ValueError, TypeError, ImportError):
+        return False
+
+
+def _count_distinct_sessions(raw_entries: Sequence[Any]) -> tuple[bool, int]:
+    """Return ``(has_session_metadata, distinct_session_count)`` for trace entries."""
+    sessions: set[str] = set()
+    has_meta = False
+    for entry in raw_entries:
+        if not isinstance(entry, Mapping):
+            continue
+        for key in ("session_id", "conversation_id", "lane", "worker_id"):
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip():
+                has_meta = True
+                sessions.add(val.strip())
+                break
+    return has_meta, len(sessions)
+
+
+def _check_sequence_cycle_free(
+    skill_id: str,
+    best_seq: tuple[tuple[str, ...], ...],
+    store_dir: Path,
+) -> tuple[bool, str]:
+    """Verify the candidate SmartScript has no direct self-loop or mutual/N-node composition cycle."""
+    for argv in best_seq:
+        for tok in argv:
+            if tok == skill_id:
+                return False, f"self_loop_reference:{skill_id}"
+
+    compositions_dir = store_dir / "compositions"
+    if compositions_dir.is_dir():
+        from fractalpus.smartscripts.composition_dag_hygiene import (
+            detect_cycles_involving_node,
+            extract_sequence_edges,
+            would_introduce_cycle,
+        )
+
+        # Reject if skill_id already participates in any directed cycle in compositions/.
+        existing_cycles = detect_cycles_involving_node(compositions_dir, skill_id)
+        if existing_cycles:
+            return False, f"composition_cycle:{existing_cycles[0]}"
+
+        # Reject if any candidate edge would introduce a 2-node or N-node cycle.
+        candidate_edges = extract_sequence_edges(skill_id, best_seq)
+        if candidate_edges:
+            candidate_manifest = {
+                "id": skill_id,
+                "edges": [{"source": s, "target": d} for s, d in candidate_edges],
+            }
+            has_cycle, new_cycles = would_introduce_cycle(compositions_dir, candidate_manifest)
+            if has_cycle:
+                return False, f"composition_cycle:{new_cycles[0]}"
+    return True, "ok"
+
+
 _PUBLISH_LOCKS_GUARD = threading.Lock()
 _PUBLISH_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 
@@ -556,6 +621,8 @@ def auto_compile_and_publish_to_primary_root(
     min_occurrences: int = 3,
     skill_id: str | None = None,
     broadcast_path: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+    min_distinct_sessions: int = 2,
     run_shadow_verify: bool = True,
 ) -> dict[str, Any]:
     """Count repeated shell sequences and draft/verify/publish into primary root SmartScripts store."""
@@ -564,11 +631,13 @@ def auto_compile_and_publish_to_primary_root(
 
     raw_entries = sequences if sequences is not None else (trajectories or ())
     counts: dict[tuple[tuple[str, ...], ...], int] = {}
+    entries_by_seq: dict[tuple[tuple[str, ...], ...], list[Any]] = {}
     for entry in raw_entries:
         normalized = _normalize_shell_sequence(entry)
         if normalized is None:
             continue
         counts[normalized] = counts.get(normalized, 0) + 1
+        entries_by_seq.setdefault(normalized, []).append(entry)
 
     primary_root = _resolve_primary_repo_root(repo_root)
     store_dir = primary_root / ".ops" / "smartscripts"
@@ -576,6 +645,11 @@ def auto_compile_and_publish_to_primary_root(
         Path(broadcast_path)
         if broadcast_path is not None
         else (primary_root / ".ops" / "bus" / "broadcasts.jsonl")
+    )
+    resolved_ledger_path = (
+        Path(ledger_path)
+        if ledger_path is not None
+        else (primary_root / ".ops" / "capability_ledger.jsonl")
     )
 
     if not counts:
@@ -593,6 +667,8 @@ def auto_compile_and_publish_to_primary_root(
             "shadow_verify": None,
             "broadcast_path": str(resolved_broadcast_path),
             "broadcast_emitted": False,
+            "ledger_path": str(resolved_ledger_path),
+            "ledger_emitted": False,
         }
 
     # Deterministic tie-break: highest count first, then canonical JSON representation.
@@ -620,6 +696,51 @@ def auto_compile_and_publish_to_primary_root(
             "shadow_verify": None,
             "broadcast_path": str(resolved_broadcast_path),
             "broadcast_emitted": False,
+            "ledger_path": str(resolved_ledger_path),
+            "ledger_emitted": False,
+        }
+
+    has_session_meta, distinct_sessions = _count_distinct_sessions(entries_by_seq.get(best_seq, ()))
+    if has_session_meta and distinct_sessions < max(1, int(min_distinct_sessions)):
+        return {
+            "published": False,
+            "reason": "insufficient_distinct_sessions",
+            "skill_id": resolved_skill_id,
+            "occurrences": int(best_count),
+            "distinct_sessions": int(distinct_sessions),
+            "min_distinct_sessions": int(min_distinct_sessions),
+            "min_occurrences": int(min_occurrences),
+            "primary_repo_root": str(primary_root),
+            "store_dir": str(store_dir),
+            "manifest_path": None,
+            "script_path": None,
+            "active_path": None,
+            "shadow_verify": None,
+            "broadcast_path": str(resolved_broadcast_path),
+            "broadcast_emitted": False,
+            "ledger_path": str(resolved_ledger_path),
+            "ledger_emitted": False,
+        }
+
+    dag_ok, dag_reason = _check_sequence_cycle_free(resolved_skill_id, best_seq, store_dir)
+    if not dag_ok:
+        return {
+            "published": False,
+            "reason": "cycle_detected",
+            "error": dag_reason,
+            "skill_id": resolved_skill_id,
+            "occurrences": int(best_count),
+            "min_occurrences": int(min_occurrences),
+            "primary_repo_root": str(primary_root),
+            "store_dir": str(store_dir),
+            "manifest_path": None,
+            "script_path": None,
+            "active_path": None,
+            "shadow_verify": None,
+            "broadcast_path": str(resolved_broadcast_path),
+            "broadcast_emitted": False,
+            "ledger_path": str(resolved_ledger_path),
+            "ledger_emitted": False,
         }
 
     steps: list[SmartScriptStep] = []
@@ -766,6 +887,26 @@ def auto_compile_and_publish_to_primary_root(
         "ts_utc": _utc_now_iso(),
     }
     broadcast_emitted = _emit_publish_broadcast(resolved_broadcast_path, broadcast_event)
+    ledger_event = {
+        "event": "smartscript_crystallized",
+        "newly_crystallized": True,
+        "smartscript_name": resolved_skill_id,
+        "capability_id": resolved_skill_id,
+        "organ": resolved_skill_id,
+        "state": "verified",
+        "kind": "smartscript",
+        "gear": "S0",
+        "provenance": "live_execution",
+        "timestamp_utc": _utc_now_iso(),
+        "occurrences": int(best_count),
+        "version": int(version),
+        "primary_repo_root": str(primary_root),
+        "store_dir": str(store_dir),
+        "manifest_path": str(manifest_path),
+        "script_path": str(script_path),
+        "shadow_verified": bool(shadow_verify_result and shadow_verify_result.get("verified")),
+    }
+    ledger_emitted = _emit_crystallization_ledger_event(resolved_ledger_path, ledger_event)
 
     return {
         "published": True,
@@ -781,6 +922,8 @@ def auto_compile_and_publish_to_primary_root(
         "shadow_verify": shadow_verify_result,
         "broadcast_path": str(resolved_broadcast_path),
         "broadcast_emitted": broadcast_emitted,
+        "ledger_path": str(resolved_ledger_path),
+        "ledger_emitted": ledger_emitted,
     }
 
 

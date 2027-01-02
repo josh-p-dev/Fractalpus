@@ -1,7 +1,7 @@
 {
   "skill_id": "pre-pr-verify",
   "workflow_name": "Fleet Pre-PR Verify",
-  "description": "Run oss_shield_check, impacted pytest (including test_no_sys_path_mutations.py, test_no_bare_scripts_import.py, and test_packaging_and_hygiene.py), check_public_hygiene, borax_stub_audit --strict, anti_theater_guard --strict, immutable_rails --self-check, and git diff --stat in parallel at $0 tokens, emitting a SHA-bound receipt on pass.",
+  "description": "Run native-hygiene (SHA-256-verified native hygiene-scan with pure-Python Bucket-A fallback), oss_shield_check, impacted pytest (including test_no_sys_path_mutations.py, test_no_bare_scripts_import.py, and test_packaging_and_hygiene.py), check_public_hygiene, borax_stub_audit --strict, anti_theater_guard --strict, immutable_rails --self-check, and git diff --stat in parallel at $0 tokens, emitting a SHA-bound receipt on pass.",
   "category": "verification",
   "mutating": false,
   "input_schema": [
@@ -17,6 +17,16 @@
   "steps": [
     {
       "step_index": 0,
+      "step_kind": "shell",
+      "modality": "cli",
+      "action": "native-hygiene",
+      "params": {
+        "argv": ["fractalpus", "native-hygiene", "--path", "{{repo_root}}", "--json"]
+      },
+      "optional": true
+    },
+    {
+      "step_index": 1,
       "step_kind": "python_callable",
       "modality": "cli",
       "action": "fleet.pre_pr.run_checks",

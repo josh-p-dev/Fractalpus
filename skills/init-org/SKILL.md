@@ -4,16 +4,28 @@ description: Set up Fractalpus in any repository with a quick repo-grounded 3-qu
 disable-slash-command: true
 ---
 
-# `init-org` — Repository Setup
+# init-org — Repository Setup
 
 ## Delegate-By-Level (Fractalpus-Native)
 - **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run setup-and-heal`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
 
-> **Hidden legacy skill:** Use [setup](slashCommand;setup) instead. Kept for hook and agent references.
+> **Hidden legacy skill:** Prefer the `setup` skill instead. Kept for hook and agent references.
 
 Initialize Fractalpus in the current repository with a clean `git status`, a chosen autonomy profile, per-feature toggles, and safe local-only capture defaults.
 
-**Works out of the box at `$0`:** All local orchestration and deterministic tools run with zero API keys required. If you want optional hosted vision or extra model routing later, you can run [setup](slashCommand;setup) anytime.
+**Why Fractalpus stands out (for beginners & power users):** It builds itself continuously with real tests and safety checks, and can build any project you point it at. Beginners can start in plain English offline at `$0` with zero API keys; power users can enable parallel workstreams, background automation, and optional cloud routing.
+
+**Works out of the box at `$0`:** All local orchestration and deterministic tools run with zero API keys required. If you want optional hosted vision or extra model routing later, you can run `fractalpus keys status` or open [setup](slashCommand;setup) anytime.
+
+## 0. If Fractalpus Isn't Installed Yet (Any Agent Harness)
+
+1. Check install state first:
+   ```bash
+   fractalpus --version
+   ```
+2. If not installed yet, install from **GitHub Releases** (`https://github.com/josh-p-dev/Fractalpus/releases/latest`) for your OS (Windows, macOS, or Linux). **Never** tell users to run `git clone` and **never** use broken PyPI install commands for Fractalpus.
+3. Adapt cleanly to your host coding harness (Antigravity, Claude Code, Codex, Cursor, Windsurf, or Gemini CLI) and walk through setup interactively **with** the user in warm, plain English — no dense internal jargon.
+4. Once installed, run `fractalpus start` for a friendly, offline `$0` readiness tour.
 
 ## 1. Quick Repo Check & 3-Question Interview
 
@@ -22,7 +34,7 @@ Inspect the repository's live stack (Python, Rust, TypeScript, Godot, etc.), git
 Then ask **one** crisp, repo-grounded 3-question `ask_question` interview (skip any question the user already answered in their prompt):
 
 1. **Autonomy Profile:** Pick `balanced` *(recommended default)*, `careful` *(conservative 2-slot parallelism)*, `high` *(adds background autopilot)*, or `ultra-aggro` *(full overdrive)*.
-2. **Feature Toggles:** Confirm repo-relevant toggles — for example, [ghost-hands](slashCommand;ghost-hands) browser/desktop automation, background autopilot, or airgap privacy mode.
+2. **Feature Toggles:** Confirm repo-relevant toggles — for example, browser/desktop automation (`ghost-hands`), background autopilot, or airgap privacy mode.
 3. **Repo Extras:** Confirm whether to auto-profile the detected stack (`--auto`), install Codex hooks (`--codex-hooks`), or apply custom parallelism limits.
 
 > *Agent execution:* Ground and render this interview with `fractalpus.skill_prefs.emergent_interview` (`inspect_project_context` -> `generate_emergent_interview` -> `render_ask_question_payload` -> `build_parameterized_execution_spec` via `ask_question`).
@@ -92,11 +104,12 @@ fractalpus doctor --fix
 
 *(Hosted Jev `jev-1.16.0` is an optional paid API; all local deterministic tools run offline at `$0`.)*
 
-## 1-Tap Contextual Handoffs
-Offer only the next steps relevant to the initialized repository:
+## 1-Tap Contextual Handoffs (Harness-Adaptive)
+
+Offer only the next steps relevant to the initialized repository. In Antigravity you can share clickable links below; in Claude Code, Codex, Cursor, Windsurf, Gemini CLI, or a terminal, share the matching plain CLI command instead:
 - [fractalpus](slashCommand;fractalpus) — Launch a dedicated pinned `[L0]` project lead now that the repo is initialized.
-- [setup](slashCommand;setup) — Optional: configure OpenRouter and hosted Jev (`jev-1.16.0`) API keys echo-free.
+- [setup](slashCommand;setup) — Optional: configure OpenRouter and hosted Jev (`jev-1.16.0`) API keys echo-free (`fractalpus keys status`).
 - [plan](slashCommand;plan) — Recover original project goals from local prompt history if this is a brownfield repo.
 - [exorcise](slashCommand;exorcise) — Audit prior agent rules (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`) and dead scaffolding before large refactors.
-- [swarm-status](slashCommand;swarm-status) — Inspect live repository, `.ops/` state, and health checks.
+- [swarm-status](slashCommand;swarm-status) — Inspect live repository, `.ops/` state, and health checks (`fractalpus status`).
 - [guide](slashCommand;guide) — Explore all available Fractalpus skills and workflows.

@@ -391,6 +391,13 @@ def emit_capability_ledger_event(
     execution_id: str | None = None,
     parent_event_id: str | None = None,
     provenance: str = PROVENANCE_LIVE,
+    gear: str | None = None,
+    pareto_token_uplift: float | None = None,
+    pareto_usd_uplift: float | None = None,
+    baseline_ms: float | None = None,
+    missed_smartscript: bool | None = None,
+    newly_crystallized: bool | None = None,
+    event: str | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically append a capability ledger event to ``ledger_path``."""
     if not isinstance(capability_id, str) or not capability_id.strip():
@@ -419,6 +426,22 @@ def emit_capability_ledger_event(
         "provenance": str(provenance),
         "detail": safe_detail,
     }
+    if gear is not None:
+        norm_gear = str(gear).strip().upper()
+        if norm_gear in {"S0", "S1", "S2"}:
+            record["gear"] = norm_gear
+    if pareto_token_uplift is not None and not isinstance(pareto_token_uplift, bool):
+        record["pareto_token_uplift"] = round(float(pareto_token_uplift), 3)
+    if pareto_usd_uplift is not None and not isinstance(pareto_usd_uplift, bool):
+        record["pareto_usd_uplift"] = round(float(pareto_usd_uplift), 6)
+    if baseline_ms is not None and not isinstance(baseline_ms, bool):
+        record["baseline_ms"] = round(max(0.0, float(baseline_ms)), 2)
+    if missed_smartscript is not None:
+        record["missed_smartscript"] = bool(missed_smartscript)
+    if newly_crystallized is not None:
+        record["newly_crystallized"] = bool(newly_crystallized)
+    if event is not None and str(event).strip():
+        record["event"] = _redact_text(str(event).strip())
     atomic_append_jsonl(ledger_path, record)
     return record
 

@@ -286,13 +286,42 @@ def _is_num(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
+# Exact legacy shipped defaults eligible for migration to 75%/85% Context-First.
+# Never use broad `<=` ceilings: genuine custom user overrides (e.g. red_steps=900,
+# pcp_rotation_compactions=1) must remain untouched.
+_LEGACY_EXACT_SHIFT_BUDGET_DEFAULTS: dict[str, tuple[float, ...]] = {
+    "yellow_context_pct": (0.32, 0.40),
+    "red_context_pct": (0.40, 0.50),
+    "yellow_turns": (15.0, 150.0),
+    "red_turns": (48.0, 175.0, 240.0, 250.0),
+    "yellow_steps": (160.0, 900.0),
+    "red_steps": (280.0, 1050.0),
+    "yellow_transcript_mb": (1.5, 2.0),
+    "red_transcript_mb": (2.5, 4.0),
+    "red_compactions": (1.0, 4.0),
+    "max_pcp_chars": (8192.0, 16384.0),
+    "max_current_chars": (4096.0, 8192.0),
+    "max_single_pin_chars": (800.0,),
+    "max_pins_block_chars": (3200.0,),
+}
+
+_LEGACY_EXACT_BY_LEVEL_DEFAULTS: dict[str, tuple[tuple[float, ...], int]] = {
+    "yellow_turns": ((15.0, 150.0), 600),
+    "red_turns": ((48.0, 175.0, 240.0, 250.0), 800),
+    "yellow_steps": ((160.0, 900.0), 3500),
+    "red_steps": ((280.0, 1050.0), 4500),
+}
+
+
 def _apply_shift_budget_75_85_migration(
     working: dict[str, Any],
     changes: list[str],
 ) -> bool:
-    """Idempotently migrate legacy shift_budgets & coordinator globs to 75%/85% Context-First.
+    """Idempotently migrate exact legacy shift_budgets & coordinator globs to 75%/85% Context-First.
 
-    Preserves any genuine custom user overrides outside known legacy defaults.
+    Preserves any genuine custom user overrides outside exact known legacy defaults,
+    and respects ``_pinned: true`` opt-out on ``shift_budgets``, ``by_level.<LVL>``,
+    and ``topology``.
     """
     mutated = False
     sb_obj = working.get("shift_budgets")
@@ -300,63 +329,60 @@ def _apply_shift_budget_75_85_migration(
         sb_obj = {}
         working["shift_budgets"] = sb_obj
 
-    for key, new_val in _CANONICAL_SHIFT_BUDGET_75_85.items():
-        if key not in sb_obj:
-            sb_obj[key] = new_val
-            changes.append(f"added:shift_budgets.{key}")
-            mutated = True
+    if sb_obj.get("_pinned") is True:
+        changes.append("skipped:shift_budgets:pinned")
+    else:
+        for key, new_val in _CANONICAL_SHIFT_BUDGET_75_85.items():
+            if key not in sb_obj:
+                sb_obj[key] = new_val
+                changes.append(f"added:shift_budgets.{key}")
+                mutated = True
 
-    _legacy_ceilings: list[tuple[str, float]] = [
-        ("yellow_context_pct", 0.40),
-        ("red_context_pct", 0.50),
-        ("yellow_turns", 150.0),
-        ("red_turns", 250.0),
-        ("yellow_steps", 900.0),
-        ("red_steps", 1050.0),
-        ("yellow_transcript_mb", 2.0),
-        ("red_transcript_mb", 4.0),
-        ("pcp_rotation_compactions", 1.0),
-        ("red_compactions", 1.0),
-        ("max_pcp_chars", 16384.0),
-        ("max_current_chars", 8192.0),
-        ("max_single_pin_chars", 800.0),
-        ("max_pins_block_chars", 3200.0),
-    ]
-    for key, ceiling in _legacy_ceilings:
-        old_val = sb_obj.get(key)
-        new_val = _CANONICAL_SHIFT_BUDGET_75_85[key]
-        if _is_num(old_val) and float(old_val) <= ceiling and old_val != new_val:
-            sb_obj[key] = new_val
-            changes.append(f"updated:shift_budgets.{key}:{old_val}->{new_val}")
-            mutated = True
+        for key, legacy_vals in _LEGACY_EXACT_SHIFT_BUDGET_DEFAULTS.items():
+            old_val = sb_obj.get(key)
+            new_val = _CANONICAL_SHIFT_BUDGET_75_85[key]
+            if (
+                _is_num(old_val)
+                and any(float(old_val) == legacy for legacy in legacy_vals)
+                and old_val != new_val
+            ):
+                sb_obj[key] = new_val
+                changes.append(f"updated:shift_budgets.{key}:{old_val}->{new_val}")
+                mutated = True
 
-    by_level = sb_obj.get("by_level")
-    if isinstance(by_level, dict):
-        _lvl_ceilings = (
-            ("yellow_turns", 150.0, 600),
-            ("red_turns", 250.0, 800),
-            ("yellow_steps", 900.0, 3500),
-            ("red_steps", 1050.0, 4500),
-        )
-        for lvl, tier_cfg in list(by_level.items()):
-            if not isinstance(tier_cfg, dict):
-                continue
-            for key, ceiling, new_val in _lvl_ceilings:
-                old_val = tier_cfg.get(key)
-                if _is_num(old_val) and float(old_val) <= ceiling:
-                    tier_cfg[key] = new_val
-                    changes.append(f"updated:shift_budgets.by_level.{lvl}.{key}:{old_val}->{new_val}")
-                    mutated = True
+        by_level = sb_obj.get("by_level")
+        if isinstance(by_level, dict):
+            for lvl, tier_cfg in list(by_level.items()):
+                if not isinstance(tier_cfg, dict):
+                    continue
+                if tier_cfg.get("_pinned") is True:
+                    changes.append(f"skipped:shift_budgets.by_level.{lvl}:pinned")
+                    continue
+                for key, (legacy_vals, new_val) in _LEGACY_EXACT_BY_LEVEL_DEFAULTS.items():
+                    old_val = tier_cfg.get(key)
+                    if (
+                        _is_num(old_val)
+                        and any(float(old_val) == legacy for legacy in legacy_vals)
+                        and old_val != new_val
+                    ):
+                        tier_cfg[key] = new_val
+                        changes.append(
+                            f"updated:shift_budgets.by_level.{lvl}.{key}:{old_val}->{new_val}"
+                        )
+                        mutated = True
 
     topo_obj = working.get("topology")
     if isinstance(topo_obj, dict):
-        globs = topo_obj.get("allowed_coordinator_edit_globs")
-        if isinstance(globs, list):
-            for req_glob in _REQUIRED_COORDINATOR_EDIT_GLOBS:
-                if req_glob not in globs:
-                    globs.append(req_glob)
-                    changes.append(f"added:topology.allowed_coordinator_edit_globs:{req_glob}")
-                    mutated = True
+        if topo_obj.get("_pinned") is True:
+            changes.append("skipped:topology:pinned")
+        else:
+            globs = topo_obj.get("allowed_coordinator_edit_globs")
+            if isinstance(globs, list):
+                for req_glob in _REQUIRED_COORDINATOR_EDIT_GLOBS:
+                    if req_glob not in globs:
+                        globs.append(req_glob)
+                        changes.append(f"added:topology.allowed_coordinator_edit_globs:{req_glob}")
+                        mutated = True
 
     return mutated
 

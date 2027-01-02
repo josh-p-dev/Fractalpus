@@ -317,4 +317,4 @@ def test_reap_orphans_executes_single_git_worktree_list_pass(tmp_path: pathlib.P
 
     assert res["ok"] is True
     assert wt_list_calls == 1, f"expected 1 git worktree list pass, got {wt_list_calls}"
-    assert len(res["skipped_dirty_worktree"]) == 5
+    assert set(res["skipped_dirty_worktree"]) == set(live_states)

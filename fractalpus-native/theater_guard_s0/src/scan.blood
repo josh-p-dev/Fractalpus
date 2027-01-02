@@ -820,12 +820,18 @@ priv fn check_test_source(lines: [str], rel_path: str, include_tests: bool, mut 
     }
 }
 
-pub fn scan_source_bytes(rel_path: str, data: [u8], is_test: bool, include_tests: bool) -> Vec<TheaterFinding> {
+@derive(Copy)
+pub struct ScanOptions {
+    pub is_test: bool,
+    pub include_tests: bool,
+}
+
+pub fn scan_source_bytes(rel_path: str, data: [u8], opts: ScanOptions) -> Vec<TheaterFinding> {
     let findings: Vec<TheaterFinding> = []
     let text = bytes_to_lossy_str(data)
     let lines = split_lines(text)
-    if is_test {
-        check_test_source(lines.view_of(), rel_path, include_tests, mut findings)
+    if opts.is_test {
+        check_test_source(lines.view_of(), rel_path, opts.include_tests, mut findings)
     } else {
         check_prod_source(lines.view_of(), rel_path, mut findings)
     }
@@ -904,7 +910,7 @@ pub fn scan_repo(repo_root: str, explicit_paths: [str], include_tests: bool) -> 
             }
             if exists {
                 let raw_list: Vec<(str, str)> = []
-                walk_py_files(abs, d.clone(), false, mut raw_list)
+                walk_py_files(abs, d, false, mut raw_list)
                 for j in 0u64..raw_list.len() {
                     let (rel, full) = raw_list[j]
                     if !is_test_rel_path(rel) {
@@ -961,7 +967,7 @@ pub fn scan_repo(repo_root: str, explicit_paths: [str], include_tests: bool) -> 
             .Some(bytes) => {
                 scanned += 1u64
                 let is_t = is_test_rel_path(rel)
-                let f = scan_source_bytes(rel, bytes.view_of(), is_t, include_tests)
+                let f = scan_source_bytes(rel, bytes.view_of(), ScanOptions { is_test: is_t, include_tests: include_tests })
                 for k in 0u64..f.len() {
                     all_findings.push(f[k].clone())
                 }
@@ -982,16 +988,16 @@ pub fn scan_repo(repo_root: str, explicit_paths: [str], include_tests: bool) -> 
 
 pub fn smoke_check() -> bool {
     let clean = std.bytes.of_str("def add(a, b):\n    return a + b\n")
-    if !scan_source_bytes("scripts/clean.py", clean.view_of(), false, false).is_empty() {
+    if !scan_source_bytes("scripts/clean.py", clean.view_of(), ScanOptions { is_test: false, include_tests: false }).is_empty() {
         return false
     }
     let bad = std.bytes.of_str("def f():\n    s = spec_from_file_location('m', 'p')\n    sys.modules['m'] = mod\n")
-    let f = scan_source_bytes("scripts/bad.py", bad.view_of(), false, false)
+    let f = scan_source_bytes("scripts/bad.py", bad.view_of(), ScanOptions { is_test: false, include_tests: false })
     if f.len() != 1u64 || f[0u64].rule != "sys_modules_clobber" {
         return false
     }
     let wave = std.bytes.of_str("def test_ok():\n    assert 1 == 1\n")
-    let wf = scan_source_bytes("tests/test_w42_snap.py", wave.view_of(), true, false)
+    let wf = scan_source_bytes("tests/test_w42_snap.py", wave.view_of(), ScanOptions { is_test: true, include_tests: false })
     wf.len() == 1u64 && wf[0u64].rule == "cement_wave_snapshot_name"
 }
 

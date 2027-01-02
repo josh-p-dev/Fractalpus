@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass, field
 import json
 import pathlib
 import re
@@ -68,6 +69,75 @@ _LEGACY_GOAL_DIRECTIVE_BLOCK_RE = re.compile(
     r"(?:^|\n)## Active Mission Goal Directive\r?\n(?:- \*\*[^\n]*\r?\n)*\r?\n*",
 )
 _GOAL_LINE_1_MAX_CHARS = 2048
+
+
+def _snapshot_path_key(path: pathlib.Path | str | None) -> str:
+    """Return a normalized resolved string key for per-launch snapshot caches."""
+    if path is None or not str(path).strip():
+        try:
+            return str(pathlib.Path.cwd().resolve()).lower()
+        except OSError:
+            return str(pathlib.Path.cwd()).lower()
+    p = pathlib.Path(path)
+    try:
+        return str(p.resolve()).lower()
+    except OSError:
+        return str(p).lower()
+
+
+@dataclass
+class PreDispatchSnapshot:
+    """Lightweight per-launch read-through cache for pre-dispatch briefing and manifest assembly.
+
+    Scoped strictly to a single launch call or batch instance — never stored as global
+    module-level mutable state — so separate invocations always observe fresh disk state.
+    """
+
+    configs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    mission_contracts: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    resolved_paths: dict[str, dict[str, Any]] = field(default_factory=dict)
+    primary_repo_roots: dict[str, pathlib.Path | None] = field(default_factory=dict)
+    live_parent_cids: dict[str, set[str]] = field(default_factory=dict)
+    capability_indices: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
+    json_dicts: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    stats: dict[str, int] = field(default_factory=lambda: {"hits": 0, "misses": 0})
+
+    def record_hit(self) -> None:
+        self.stats["hits"] = self.stats.get("hits", 0) + 1
+
+    def record_miss(self) -> None:
+        self.stats["misses"] = self.stats.get("misses", 0) + 1
+
+    def load_config(self, cwd: pathlib.Path | str | None = None) -> dict[str, Any]:
+        """Read ``config_loader.load_config(cwd)`` once per resolved cwd key for this snapshot."""
+        key = _snapshot_path_key(cwd)
+        if key in self.configs:
+            self.record_hit()
+            return self.configs[key]
+        self.record_miss()
+        cfg = config_loader.load_config(cwd)
+        self.configs[key] = cfg
+        return cfg
+
+    def load_json_dict(self, path: pathlib.Path | str) -> dict[str, Any] | None:
+        """Read and cache a JSON object file per resolved path for this snapshot."""
+        key = _snapshot_path_key(path)
+        if key in self.json_dicts:
+            self.record_hit()
+            return self.json_dicts[key]
+        self.record_miss()
+        p = pathlib.Path(path)
+        if not p.is_file():
+            self.json_dicts[key] = None
+            return None
+        try:
+            parsed = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            self.json_dicts[key] = None
+            return None
+        result = parsed if isinstance(parsed, dict) else None
+        self.json_dicts[key] = result
+        return result
 
 
 def _is_explicit_l0_level(level: str) -> bool:
@@ -188,6 +258,7 @@ def load_active_l0_goal_contract(
     cwd: pathlib.Path | str | None = None,
     *,
     ops_dir: pathlib.Path | str | None = None,
+    snapshot: PreDispatchSnapshot | None = None,
 ) -> dict[str, Any] | None:
     """Load the active L0 ``/goal`` continuity contract from ``.ops/MISSION.json`` (fail-open).
 
@@ -195,6 +266,13 @@ def load_active_l0_goal_contract(
     ``superseded_by is None``, AND sets at least one of ``goal_mode``,
     ``carry_goal_across_l0_shifts``, or ``l0_invoke_slash_goal_on_start`` to ``True``.
     """
+    cache_key = f"{_snapshot_path_key(cwd)}|{_snapshot_path_key(ops_dir) if ops_dir is not None and str(ops_dir).strip() else ''}"
+    if snapshot is not None and cache_key in snapshot.mission_contracts:
+        snapshot.record_hit()
+        return snapshot.mission_contracts[cache_key]
+    if snapshot is not None:
+        snapshot.record_miss()
+
     candidates: list[pathlib.Path] = []
     if ops_dir is not None and str(ops_dir).strip():
         candidates.append(pathlib.Path(ops_dir) / "MISSION.json")
@@ -236,16 +314,24 @@ def load_active_l0_goal_contract(
             break
 
     if not isinstance(data, dict) or mission_path is None:
+        if snapshot is not None:
+            snapshot.mission_contracts[cache_key] = None
         return None
     if str(data.get("status") or "").strip().lower() != "active":
+        if snapshot is not None:
+            snapshot.mission_contracts[cache_key] = None
         return None
     if data.get("superseded_by") is not None:
+        if snapshot is not None:
+            snapshot.mission_contracts[cache_key] = None
         return None
 
     goal_mode = data.get("goal_mode") is True
     carry_goal = data.get("carry_goal_across_l0_shifts") is True
     invoke_slash = data.get("l0_invoke_slash_goal_on_start") is True
     if not (goal_mode or carry_goal or invoke_slash):
+        if snapshot is not None:
+            snapshot.mission_contracts[cache_key] = None
         return None
 
     stop_condition = str(data.get("stop_condition") or "").strip()
@@ -267,7 +353,7 @@ def load_active_l0_goal_contract(
     )
     line_1_summary = _collapse_single_line(raw_summary)
 
-    return {
+    result: dict[str, Any] = {
         "mission_path": str(mission_path),
         "revision": revision,
         "project": project,
@@ -281,6 +367,9 @@ def load_active_l0_goal_contract(
         "l0_model": contract_l0_model,
         "line_1_summary": line_1_summary,
     }
+    if snapshot is not None:
+        snapshot.mission_contracts[cache_key] = result
+    return result
 
 
 def _format_goal_directive_section(
@@ -324,6 +413,7 @@ def apply_l0_goal_prompt(
     explicit_goal: bool | str | None = None,
     title: str = "",
     configured_l0_model: str = "",
+    snapshot: PreDispatchSnapshot | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Ensure L0 ``CreateConversation`` prompts invoke ``/goal `` on line 1 when goal mode is active.
 
@@ -337,7 +427,7 @@ def apply_l0_goal_prompt(
     if not is_l0:
         return prompt_text, None
 
-    contract = load_active_l0_goal_contract(cwd=cwd, ops_dir=ops_dir)
+    contract = load_active_l0_goal_contract(cwd=cwd, ops_dir=ops_dir, snapshot=snapshot)
     explicit_str = explicit_goal.strip() if isinstance(explicit_goal, str) else ""
     explicit_enabled = (explicit_goal is True) or bool(explicit_str)
 
@@ -364,7 +454,7 @@ def apply_l0_goal_prompt(
     eff_l0_model = str(configured_l0_model or "").strip()
     if not eff_l0_model:
         try:
-            cfg = config_loader.load_config(cwd)
+            cfg = snapshot.load_config(cwd) if snapshot is not None else config_loader.load_config(cwd)
             eff_l0_model = str((cfg.get("models") or {}).get("l0") or "").strip()
         except Exception:
             eff_l0_model = ""
@@ -460,6 +550,7 @@ def _verify_returned_model(
     level: str = "",
     allowed_models: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
     cwd: pathlib.Path | None = None,
+    snapshot: PreDispatchSnapshot | None = None,
 ) -> None:
     conv_d = _safe_dict(conv)
     returned = str(
@@ -471,7 +562,7 @@ def _verify_returned_model(
     if not returned:
         return
     eff_allow_l0 = bool(allow_l0) or _is_explicit_l0_level(level)
-    cfg = config_loader.load_config(cwd)
+    cfg = snapshot.load_config(cwd) if snapshot is not None else config_loader.load_config(cwd)
     banned, _ = config_loader.is_model_banned(returned, allow_l0=eff_allow_l0, cwd=cwd, cfg=cfg)
     if banned:
         cid = str(conv_d.get("id") or "").strip()
@@ -587,11 +678,13 @@ def create_full_conversation(
     ephemeral: bool = False,
     auto_pin: bool | None = None,
     explicit_goal: bool | str | None = None,
+    snapshot: PreDispatchSnapshot | None = None,
 ) -> tuple[dict[str, Any], str]:
     ob = get_org_bus()
+    eff_snapshot = snapshot if snapshot is not None else PreDispatchSnapshot()
     eff_allow_l0 = bool(allow_l0) or _is_explicit_l0_level(level)
     ob.validate_child_model(model, allow_l0=eff_allow_l0, cwd=cwd)
-    cfg = config_loader.load_config(cwd)
+    cfg = eff_snapshot.load_config(cwd)
     wire_model = config_loader.resolve_model_alias(str(model or "").strip(), cfg)
     try:
         from fractalpus.bus._title_guard import format_sidebar_title
@@ -614,6 +707,7 @@ def create_full_conversation(
         explicit_goal=explicit_goal,
         title=clean_title,
         configured_l0_model=wire_model if eff_allow_l0 else "",
+        snapshot=eff_snapshot,
     )
     payload = {
         "projectId": project_id,
@@ -643,10 +737,20 @@ def create_full_conversation(
             )
         raise
     conv = _safe_dict(resp.get("conversation")) if isinstance(resp, dict) and "conversation" in resp else _safe_dict(resp)
-    ob._verify_returned_model(conv, wire_model, allow_l0=eff_allow_l0, level=level, cwd=cwd)
+    try:
+        ob._verify_returned_model(
+            conv,
+            wire_model,
+            allow_l0=eff_allow_l0,
+            level=level,
+            cwd=cwd,
+            snapshot=eff_snapshot,
+        )
+    except TypeError:
+        ob._verify_returned_model(conv, wire_model, allow_l0=eff_allow_l0, level=level, cwd=cwd)
     if auto_pin is not None or bool(str(level or "").strip()) or bool(ephemeral):
         pin = bool(auto_pin) if auto_pin is not None else _should_auto_pin_level(
-            level, is_sniper=is_sniper, ephemeral=ephemeral, cwd=cwd
+            level, is_sniper=is_sniper, ephemeral=ephemeral, cwd=cwd, cfg=cfg
         )
         cid = str(conv.get("id") or "").strip()
         if cid:

@@ -320,6 +320,10 @@ class ClosedLoopStepResult:
     popup_recovered: bool = False
     redacted_region_count: int = 0
     action_trace: dict[str, Any] | None = None
+    retry_history: tuple[dict[str, Any], ...] = ()
+    escalated_from: str | None = None
+    recovery_reason: str = ""
+    focus_recovered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize step result to a JSON-compatible dict."""
@@ -341,6 +345,10 @@ class ClosedLoopStepResult:
             "popup_recovered": bool(self.popup_recovered),
             "redacted_region_count": int(self.redacted_region_count),
             "action_trace": dict(self.action_trace) if isinstance(self.action_trace, Mapping) else None,
+            "retry_history": [dict(r) for r in self.retry_history],
+            "escalated_from": self.escalated_from,
+            "recovery_reason": str(self.recovery_reason),
+            "focus_recovered": bool(self.focus_recovered),
         }
 
 
@@ -1007,6 +1015,11 @@ class ClosedLoopAgent:
         popup_recovery_enabled: bool = True,
         strict_canon_law: bool = False,
         auto_world_state: bool = False,
+        checkpoint_path: Path | str | None = None,
+        session_id: str | None = None,
+        expected_hwnd: int | None = None,
+        expected_window_title: str = "",
+        pixel_delta_threshold: float = 0.0,
     ) -> None:
         self.element_store = element_store
         self.menu_discovery = menu_discovery
@@ -1031,6 +1044,11 @@ class ClosedLoopAgent:
         self.vlm_planner_fn = vlm_planner_fn
         self.popup_recovery_enabled = bool(popup_recovery_enabled)
         self.strict_canon_law = bool(strict_canon_law)
+        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
+        self.session_id = str(session_id) if session_id else f"{self.agent_id}-session"
+        self.expected_hwnd = expected_hwnd
+        self.expected_window_title = str(expected_window_title)
+        self.pixel_delta_threshold = max(0.0, float(pixel_delta_threshold))
 
     def observe(
         self,
@@ -1519,7 +1537,9 @@ class ClosedLoopAgent:
                 reason=f"canon_law_1_violation:{bypass}",
             )
 
-        # 3. Dynamic Unexpected-Popup Detection & Recovery.
+        # 3. Dynamic Unexpected-Popup / Transient Focus-Loss Recovery.
+        focus_recovered = False
+        recovery_reason = ""
         popup_recovered, popup_wall, popup_wall_name, obs = self._attempt_popup_recovery(obs)
         if popup_wall:
             return ClosedLoopStepResult(
@@ -1536,10 +1556,58 @@ class ClosedLoopAgent:
                 execution_kind="local_zero_cost",
                 reason=f"blocked_by_hard_wall:{popup_wall_name}",
             )
+        if popup_recovered:
+            recovery_reason = "popup_recovered"
+
+        if (
+            not popup_recovered
+            and self.popup_recovery_enabled
+            and (
+                self.expected_hwnd is not None
+                or self.expected_window_title
+                or (obs.uia_snapshot or {}).get("focus_lost") is True
+                or (obs.uia_snapshot or {}).get("is_focused") is False
+            )
+        ):
+            from fractalpus.ghost_hands.action_retry_recovery import (
+                recover_transient_interruption,
+            )
+
+            rec = recover_transient_interruption(
+                obs,
+                actuator=self._actuate,
+                observer=self.observer,
+                expected_hwnd=self.expected_hwnd,
+                expected_title=self.expected_window_title,
+                pixel_delta_threshold=self.pixel_delta_threshold,
+            )
+            if rec.blocked_by_hard_wall:
+                return ClosedLoopStepResult(
+                    success=False,
+                    paused=True,
+                    wall_triggered=rec.wall_triggered,
+                    dispatched=False,
+                    grounding_source="blocked_hard_wall",
+                    target=None,
+                    delta=None,
+                    cache_written=False,
+                    attempts=0,
+                    cost_usd=0.0,
+                    execution_kind="local_zero_cost",
+                    reason=f"blocked_by_hard_wall:{rec.wall_triggered}",
+                    recovery_reason=rec.reason,
+                )
+            if rec.recovered and rec.after_observation is not None:
+                obs = rec.after_observation
+                focus_recovered = True
+                recovery_reason = rec.reason
 
         total_cost = 0.0
         execution_kind = "local_zero_cost"
         skip_cache = False
+        min_gear = 0
+        escalated_from: str | None = None
+        retry_history: list[dict[str, Any]] = []
         last_source = "none"
         last_target: dict[str, Any] | None = None
         last_delta: DeltaVerificationResult | None = None
@@ -1551,6 +1619,30 @@ class ClosedLoopAgent:
         for attempt in range(1, self.max_retries + 1):
             if attempt > 1 and self.observer is not None:
                 obs = self.observer()
+                mid_wall = detect_hard_wall(action, obs)
+                if mid_wall is not None:
+                    return ClosedLoopStepResult(
+                        success=False,
+                        paused=True,
+                        wall_triggered=mid_wall,
+                        dispatched=dispatched,
+                        grounding_source="blocked_hard_wall",
+                        target=last_target,
+                        delta=last_delta,
+                        cache_written=False,
+                        attempts=attempt - 1,
+                        cost_usd=total_cost,
+                        execution_kind=execution_kind,
+                        reason=f"blocked_by_hard_wall:{mid_wall}",
+                        gear=last_gear,
+                        model=last_model,
+                        popup_recovered=popup_recovered,
+                        redacted_region_count=total_redacted,
+                        retry_history=tuple(retry_history),
+                        escalated_from=escalated_from,
+                        recovery_reason=f"hard_wall_on_retry:{mid_wall}",
+                        focus_recovered=focus_recovered,
+                    )
 
             source = "none"
             target: dict[str, Any] | None = None
@@ -1560,25 +1652,26 @@ class ClosedLoopAgent:
             g_exec = "local_zero_cost"
 
             # Gear 0: WorldState / ElementStore / Menu / UIA ($0, <1ms)
-            source, target = self._ground_gear_0(action, obs, skip_cache=skip_cache)
-            if target is not None:
-                gear = 0
-            else:
-                # Gear 1: Hosted jev-1.16.0 Vision (~180ms, redacted)
+            if min_gear <= 0:
+                source, target = self._ground_gear_0(action, obs, skip_cache=skip_cache)
+                if target is not None:
+                    gear = 0
+            # Gear 1: Hosted jev-1.16.0 Vision (~180ms, redacted)
+            if target is None and min_gear <= 1:
                 source, target, g_cost, g_exec, model, n_red = self._ground_gear_1(action, obs)
                 total_redacted += n_red
                 if target is not None:
                     gear = 1
-                else:
-                    # Gear 2: Multimodal VLM/Gemini planner
-                    source, target, g_cost2, g_exec2, model2, n_red2 = self._ground_gear_2(action, obs)
-                    total_redacted += n_red2
-                    g_cost += g_cost2
-                    if g_exec2 == "hosted_api":
-                        g_exec = "hosted_api"
-                    if target is not None:
-                        gear = 2
-                        model = model2
+            # Gear 2: Multimodal VLM/Gemini planner
+            if target is None and min_gear <= 2:
+                source, target, g_cost2, g_exec2, model2, n_red2 = self._ground_gear_2(action, obs)
+                total_redacted += n_red2
+                g_cost += g_cost2
+                if g_exec2 == "hosted_api":
+                    g_exec = "hosted_api"
+                if target is not None:
+                    gear = 2
+                    model = model2
 
             total_cost += g_cost
             if g_exec == "hosted_api":
@@ -1606,6 +1699,10 @@ class ClosedLoopAgent:
                     model=last_model,
                     popup_recovered=popup_recovered,
                     redacted_region_count=total_redacted,
+                    retry_history=tuple(retry_history),
+                    escalated_from=escalated_from,
+                    recovery_reason=recovery_reason,
+                    focus_recovered=focus_recovered,
                 )
 
             # Canon Law 1 re-check with resolved target BEFORE actuation.
@@ -1723,7 +1820,37 @@ class ClosedLoopAgent:
                 "canon_receipt": canon_receipt.to_dict(),
             }
 
-            if delta.verified:
+            gear_label = f"gear_{gear}" if gear is not None else "gear_0"
+            meets_threshold = bool(delta.verified) and (
+                self.pixel_delta_threshold <= 0.0
+                or delta.method != "pixel_diff"
+                or float(delta.pixel_delta_ratio) >= self.pixel_delta_threshold
+            )
+            attempt_reason = (
+                f"verified:{delta.method}"
+                if meets_threshold
+                else ("below_pixel_delta_threshold" if delta.verified else "zero_delta_escalation")
+            )
+            attempt_rec = {
+                "attempt_index": attempt,
+                "gear_used": gear_label,
+                "execution_kind": g_exec,
+                "pixel_delta_ratio": float(delta.pixel_delta_ratio),
+                "delta_verified": meets_threshold,
+                "escalated_from": escalated_from,
+                "recovery_reason": (
+                    recovery_reason
+                    if attempt == 1
+                    else (f"zero_delta_from_{escalated_from}" if escalated_from else "")
+                ),
+                "dispatched": True,
+                "cost_usd": float(g_cost + float(delta.cost_usd)),
+                "grounding_source": source,
+                "reason": attempt_reason,
+            }
+            retry_history.append(attempt_rec)
+
+            if meets_threshold:
                 cache_written = False
                 if source not in {"world_state", "element_store"}:
                     cache_written = self._write_back_world_state(
@@ -1758,12 +1885,19 @@ class ClosedLoopAgent:
                     popup_recovered=popup_recovered,
                     redacted_region_count=total_redacted,
                     action_trace=action_trace,
+                    retry_history=tuple(retry_history),
+                    escalated_from=escalated_from,
+                    recovery_reason=attempt_rec["recovery_reason"],
+                    focus_recovered=focus_recovered,
                 )
 
-            # Stale Gear 0 cache entry -> invalidate and escalate to Gear 1 on retry.
+            # Stale Gear 0 cache entry -> invalidate and escalate deterministically.
             if gear == 0 and source in {"world_state", "element_store"}:
                 self._invalidate_stale_entry(source, target.get("element_key"), intent=action.intent)
                 skip_cache = True
+            if gear is not None and gear < 2:
+                escalated_from = gear_label
+                min_gear = max(min_gear, gear + 1)
 
         return ClosedLoopStepResult(
             success=False,
@@ -1782,17 +1916,77 @@ class ClosedLoopAgent:
             model=last_model,
             popup_recovered=popup_recovered,
             redacted_region_count=total_redacted,
+            retry_history=tuple(retry_history),
+            escalated_from=escalated_from,
+            recovery_reason="all_retry_attempts_exhausted",
+            focus_recovered=focus_recovered,
         )
 
     def run_steps(
         self,
         actions: Sequence[InputActionSpec],
+        *,
+        goal: str = "",
+        resume: bool = False,
+        checkpoint_path: Path | str | None = None,
     ) -> list[ClosedLoopStepResult]:
-        """Execute a sequence of actions, halting immediately if a hard wall pauses execution."""
+        """Execute a sequence of actions with optional atomic checkpoint save/resume."""
+        ckpt_path = Path(checkpoint_path) if checkpoint_path is not None else self.checkpoint_path
+        start_index = 0
+        completed_receipts: list[dict[str, Any]] = []
+        all_retry_history: list[dict[str, Any]] = []
+        current_gear = "gear_0"
+
+        if ckpt_path is not None:
+            from fractalpus.ghost_hands.action_retry_recovery import (
+                SessionCheckpointV1,
+                load_session_checkpoint,
+                resume_step_index,
+                save_session_checkpoint,
+            )
+
+            if resume:
+                loaded = load_session_checkpoint(ckpt_path)
+                if loaded is not None:
+                    start_index = resume_step_index(loaded)
+                    completed_receipts = [dict(r) for r in loaded.completed_step_receipts]
+                    all_retry_history = [dict(r) for r in loaded.retry_history]
+                    current_gear = loaded.current_gear
+                    if not goal:
+                        goal = loaded.goal
+
         results: list[ClosedLoopStepResult] = []
-        for action in actions:
+        for idx in range(start_index, len(actions)):
+            action = actions[idx]
             res = self.step(action)
             results.append(res)
+            completed_receipts.append(res.to_dict())
+            all_retry_history.extend(res.retry_history)
+            if res.gear is not None:
+                current_gear = f"gear_{res.gear}"
+
+            if ckpt_path is not None:
+                next_idx = idx + 1 if res.success else idx
+                pending = (
+                    {"intent": actions[next_idx].intent, "action_type": actions[next_idx].action_type}
+                    if next_idx < len(actions)
+                    else None
+                )
+                save_session_checkpoint(
+                    ckpt_path,
+                    SessionCheckpointV1(
+                        session_id=self.session_id,
+                        goal=goal,
+                        step_index=next_idx,
+                        current_gear=current_gear,
+                        completed_step_receipts=tuple(completed_receipts),
+                        retry_history=tuple(all_retry_history),
+                        pending_action=pending,
+                        paused=res.paused,
+                        wall_triggered=res.wall_triggered,
+                    ),
+                )
+
             if res.paused or not res.success:
                 break
         return results

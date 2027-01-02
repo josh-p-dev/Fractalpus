@@ -39,7 +39,7 @@ def _build_start_dry_run_preview(receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def _build_start_next_steps(receipt: dict[str, Any]) -> list[dict[str, str]]:
-    """Return warm, plain-English next steps for beginners and power users."""
+    """Return factual, offline $0 next steps for beginners and power users."""
     return [
         {
             "command": "fractalpus demo",
@@ -71,7 +71,7 @@ def _format_start_extras(
     ]
     for action in dry_run_preview.get("planned_actions", []):
         lines.append(f"  - {action}")
-    lines.extend(["", "Suggested Next Steps:"])
+    lines.extend(["", "Available Commands:"])
     for step in next_steps:
         lines.append(f"  - {step['command']}: {step['why']}")
     return "\n".join(lines)
@@ -83,7 +83,7 @@ def _format_warm_start_output(
     next_steps: list[dict[str, str]],
     harness: dict[str, str] | None = None,
 ) -> str:
-    """Format a warm, jargon-free, harness-aware post-install quickstart summary."""
+    """Format a factual, harness-aware, offline $0 post-install quickstart summary."""
     active_harness = harness if harness is not None else detect_active_harness()
     env = receipt.get("environment", {}) if isinstance(receipt.get("environment"), dict) else {}
     git_info = env.get("git", {}) if isinstance(env.get("git"), dict) else {}
@@ -114,14 +114,13 @@ def _format_warm_start_output(
     title = (
         "Fractalpus Post-Install Quickstart Preview (offline, $0, no files changed)"
         if is_dry_run
-        else "Welcome to Fractalpus — Post-Install Quickstart & Readiness Tour"
+        else "Fractalpus — Post-Install Quickstart & Readiness Check"
     )
     lines = [
         title,
         "=" * len(title),
         "",
-        "You already have Fractalpus installed. Here is a quick, offline $0 check",
-        "of your workspace — no API keys required.",
+        "Offline $0 readiness check of your workspace — no API keys required.",
         "",
         f"  Environment: {active_harness['label']}",
         f"  Tip:         {active_harness['tip']}",
@@ -132,11 +131,11 @@ def _format_warm_start_output(
         f"  Config:      {cfg_label} -> {cfg.get('path', '.ops/fractalpus.json')}",
         f"  Status:      {health_label}",
         "",
-        "Why people use Fractalpus:",
-        "  - It builds itself continuously with real tests and safety checks,",
+        "Capabilities:",
+        "  - Fractalpus builds itself continuously with real tests and safety checks,",
         "    and can build any project you point it at.",
-        "  - Beginners: start with plain-English requests — everything runs locally at $0.",
-        "  - Power users: scale up to parallel workstreams, optional cloud keys, and reusable workflows.",
+        "  - Local mode: plain-English requests run locally at $0.",
+        "  - Extended mode: parallel workstreams, optional cloud keys, and reusable workflows.",
     ]
 
     if not demo.get("skipped") and demo.get("summary"):
@@ -168,7 +167,7 @@ def _format_warm_start_output(
 def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         "start",
-        help="Run the warm, offline $0 post-install quickstart and readiness tour",
+        help="Run the factual, offline $0 post-install quickstart and readiness check",
     )
     parser.add_argument(
         "--repo-root",
@@ -353,7 +352,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 COMMAND_SPEC = CommandSpec(
     name="start",
-    help="Run the warm, offline $0 post-install quickstart and readiness tour",
+    help="Run the factual, offline $0 post-install quickstart and readiness check",
     register_parser=register_parser,
     handler=cmd_start,
     group="onboarding",

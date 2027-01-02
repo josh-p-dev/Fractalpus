@@ -974,11 +974,11 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         defaults: dict[str, Any] = {
             "gear_default": "cruise",
             "gear_auto_transmission": True,
-            "pcp_rotation_compactions": 2,
-            "shift_l0_yellow_turns": 600,
-            "shift_l0_red_turns": 800,
-            "shift_sub_l0_yellow_turns": 600,
-            "shift_sub_l0_red_turns": 800,
+            "pcp_rotation_compactions": 1,
+            "shift_l0_yellow_turns": 180,
+            "shift_l0_red_turns": 280,
+            "shift_sub_l0_yellow_turns": 180,
+            "shift_sub_l0_red_turns": 280,
             "models": dict(_FALLBACK_MODELS),
             "banned_models_universal": list(_DEFAULT_BANNED_MODELS_UNIVERSAL),
             "gears": {},
@@ -992,20 +992,20 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
                 "l2_direct_edit_soft_limit": 0,
             },
             "shift_budgets": {
-                "yellow_steps": 3500,
-                "red_steps": 4500,
-                "yellow_turns": 600,
-                "red_turns": 800,
-                "yellow_context_pct": 0.75,
-                "red_context_pct": 0.85,
+                "yellow_steps": 450,
+                "red_steps": 700,
+                "yellow_turns": 180,
+                "red_turns": 280,
+                "yellow_context_pct": 0.55,
+                "red_context_pct": 0.70,
                 "context_window_tokens": 1000000,
-                "context_first_when_tokens_present": True,
-                "yellow_age_hours": 8.0,
-                "red_age_hours": 12.0,
-                "yellow_transcript_mb": 16.0,
-                "red_transcript_mb": 24.0,
-                "pcp_rotation_compactions": 2,
-                "red_compactions": 3,
+                "context_first_when_tokens_present": False,
+                "yellow_age_hours": 1.5,
+                "red_age_hours": 2.5,
+                "yellow_transcript_mb": 1.2,
+                "red_transcript_mb": 2.0,
+                "pcp_rotation_compactions": 1,
+                "red_compactions": 1,
             },
         }
         if not cfg_path.is_file():
@@ -1087,14 +1087,25 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
                 "yellow_turns",
                 "red_turns",
                 "pcp_rotation_compactions",
+                "red_compactions",
             ):
                 val = shift_budgets.get(int_key)
                 if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                     sb_out[int_key] = val
-            for num_key in ("yellow_transcript_mb", "red_transcript_mb"):
+            for num_key in (
+                "yellow_transcript_mb",
+                "red_transcript_mb",
+                "yellow_context_pct",
+                "red_context_pct",
+                "yellow_age_hours",
+                "red_age_hours",
+            ):
                 val = shift_budgets.get(num_key)
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
                     sb_out[num_key] = float(val)
+            raw_cf = shift_budgets.get("context_first_when_tokens_present")
+            if isinstance(raw_cf, bool):
+                sb_out["context_first_when_tokens_present"] = raw_cf
             raw_comp = shift_budgets.get("pcp_rotation_compactions")
             if isinstance(raw_comp, int) and not isinstance(raw_comp, bool) and raw_comp >= 0:
                 defaults["pcp_rotation_compactions"] = raw_comp

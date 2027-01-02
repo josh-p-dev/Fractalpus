@@ -2,7 +2,7 @@
 
 Exercises live entrypoint dispatch on:
 - ``fractalpus.federation_v2.cross_repo_compounding_hub``
-- ``fractalpus.tablets_federated.federation_bridge``
+(Dead ``fractalpus.tablets_federated.federation_bridge`` tests exorcised in #9735.)
 """
 
 from __future__ import annotations
@@ -13,22 +13,44 @@ from typing import Any
 
 import pytest
 
-from fractalpus.federation_consent import record_consent_decision
 from fractalpus.federation_v2.cross_repo_compounding_hub import (
     CrossRepoCompoundingHub,
     compute_pack_signature,
+    sanitize_and_redact_payload,
     verify_smartscript_capsule,
 )
 from fractalpus.federation_v2.hub import canonical_json_bytes, compute_content_hash
 from fractalpus.federation_v2.types import BucketAViolationError, IntegrityError
-from fractalpus.tablets_federated.federation_bridge import (
-    SMARTSCRIPT_CAPSULE_EXPORT_CAPABILITY_ID,
-    SMARTSCRIPT_CAPSULE_IMPORT_CAPABILITY_ID,
-    export_smartscript_capsule,
-    import_smartscript_capsules_via_bridge,
-)
+from fractalpus.security.smartscript_share_consent import build_required_consent_phrase
 
 SIGNING_KEY = "test-fleet-key"
+
+
+def _make_consent_receipt(
+    repo: Path,
+    hub_dir: Path,
+    capsule: dict[str, Any],
+    *,
+    redact: bool = False,
+) -> dict[str, Any]:
+    cleaned, _ = sanitize_and_redact_payload(
+        {
+            "name": capsule.get("name", ""),
+            "summary": capsule.get("summary", ""),
+            "payload": capsule.get("payload", {}),
+            "tags": list(capsule.get("tags", ())),
+        },
+        source_repo_path=repo,
+        redact=redact,
+    )
+    return {
+        "source_repo_name": repo.name,
+        "target_repo": hub_dir.name,
+        "pack_sha256": compute_content_hash(cleaned["payload"]),
+        "typed_phrase": build_required_consent_phrase(repo.name, hub_dir.name),
+        "preview_shown": True,
+        "bucket_a_redacted": True,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -116,18 +138,6 @@ def _resign_capsule_dict(data: dict[str, Any], *, signing_key: str | None = SIGN
     return signed
 
 
-def _read_capability_events(repo_root: Path) -> list[dict[str, Any]]:
-    ledger = repo_root / ".ops" / "capability_ledger.jsonl"
-    if not ledger.is_file():
-        return []
-    events: list[dict[str, Any]] = []
-    for line in ledger.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped:
-            events.append(json.loads(stripped))
-    return events
-
-
 # ---------------------------------------------------------------------------
 # 1. Enrollment & Cross-Repo Exchange
 # ---------------------------------------------------------------------------
@@ -177,15 +187,19 @@ def test_cross_repo_publish_import_and_deduplication(tmp_path: Path) -> None:
     hub.enroll_repo(repo_a)
     hub.enroll_repo(repo_b)
 
+    cap1 = _sample_smartscript_capsule()
+    cap2 = _sample_pattern_capsule()
     r1 = hub.publish_smartscript_capsule(
         repo_a,
-        _sample_smartscript_capsule(),
+        cap1,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, cap1),
     )
     r2 = hub.publish_smartscript_capsule(
         repo_a,
-        _sample_pattern_capsule(),
+        cap2,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, cap2),
     )
     assert r1.ok and r2.ok
 
@@ -220,10 +234,12 @@ def test_tamper_rejection_payload_signature_and_digest(tmp_path: Path) -> None:
     hub.enroll_repo(repo_a)
     hub.enroll_repo(repo_b)
 
+    cap = _sample_smartscript_capsule()
     receipt = hub.publish_smartscript_capsule(
         repo_a,
-        _sample_smartscript_capsule(),
+        cap,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, cap),
     )
     hub_file = Path(receipt.hub_path)
     original = json.loads(hub_file.read_text(encoding="utf-8"))
@@ -297,6 +313,7 @@ def test_airlock_redact_true_strips_secrets_paths_and_pii(tmp_path: Path) -> Non
         dirty_capsule,
         redact=True,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, dirty_capsule, redact=True),
     )
     assert receipt.ok
     assert sum(receipt.redaction_summary.values()) > 0
@@ -358,10 +375,12 @@ def test_import_airlock_rejects_resigned_capsule_with_secret_or_local_path(tmp_p
     hub.enroll_repo(repo_a)
     hub.enroll_repo(repo_b)
 
+    cap = _sample_smartscript_capsule()
     receipt = hub.publish_smartscript_capsule(
         repo_a,
-        _sample_smartscript_capsule(),
+        cap,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, cap),
     )
     orig_file = Path(receipt.hub_path)
     original = json.loads(orig_file.read_text(encoding="utf-8"))
@@ -382,127 +401,3 @@ def test_import_airlock_rejects_resigned_capsule_with_secret_or_local_path(tmp_p
     assert len(report.imported) == 0
     assert len(report.rejected_violations) == 1
 
-
-# ---------------------------------------------------------------------------
-# 4. Consent-Gated Bridge Integration
-# ---------------------------------------------------------------------------
-
-
-def test_bridge_blocks_on_denied_consent_without_touching_hub(tmp_path: Path) -> None:
-    hub_dir = tmp_path / "hub"
-    global_consent = tmp_path / "global_consent.json"
-    repo_a = _make_repo(tmp_path, "repo_a")
-    repo_b = _make_repo(tmp_path, "repo_b")
-
-    record_consent_decision(
-        repo_a,
-        consent_state="declined",
-        scope="none",
-        global_consent_path=global_consent,
-    )
-    record_consent_decision(
-        repo_b,
-        consent_state="declined",
-        scope="none",
-        global_consent_path=global_consent,
-    )
-
-    exp = export_smartscript_capsule(
-        repo_a,
-        _sample_smartscript_capsule(),
-        hub_dir=hub_dir,
-        global_consent_path=global_consent,
-        signing_key=SIGNING_KEY,
-        require_enrolled=False,
-    )
-    assert exp["status"] == "BLOCKED"
-    assert not hub_dir.exists()
-
-    imp = import_smartscript_capsules_via_bridge(
-        repo_b,
-        hub_dir=hub_dir,
-        global_consent_path=global_consent,
-        signing_key=SIGNING_KEY,
-        require_enrolled=False,
-    )
-    assert imp["status"] == "BLOCKED"
-    assert not hub_dir.exists()
-
-
-def test_bridge_granted_consent_end_to_end_and_ledger_events(tmp_path: Path) -> None:
-    hub_dir = tmp_path / "hub"
-    global_consent = tmp_path / "global_consent.json"
-    repo_a = _make_repo(tmp_path, "repo_a")
-    repo_b = _make_repo(tmp_path, "repo_b")
-
-    hub = CrossRepoCompoundingHub(hub_dir=hub_dir)
-    hub.enroll_repo(repo_a)
-    hub.enroll_repo(repo_b)
-
-    record_consent_decision(
-        repo_a,
-        consent_state="granted",
-        scope="all_local_repos",
-        global_consent_path=global_consent,
-    )
-    record_consent_decision(
-        repo_b,
-        consent_state="granted",
-        scope="all_local_repos",
-        global_consent_path=global_consent,
-    )
-
-    exp = export_smartscript_capsule(
-        repo_a,
-        _sample_smartscript_capsule(),
-        hub_dir=hub_dir,
-        global_consent_path=global_consent,
-        signing_key=SIGNING_KEY,
-        require_enrolled=True,
-    )
-    assert exp["status"] == "EXPORTED"
-    assert exp["capsule_id"]
-
-    imp = import_smartscript_capsules_via_bridge(
-        repo_b,
-        hub_dir=hub_dir,
-        global_consent_path=global_consent,
-        signing_key=SIGNING_KEY,
-        require_enrolled=True,
-    )
-    assert imp["status"] == "IMPORTED"
-    assert len(imp["imported"]) == 1
-
-    repo_a_caps = {e.get("capability_id") for e in _read_capability_events(repo_a)}
-    repo_b_caps = {e.get("capability_id") for e in _read_capability_events(repo_b)}
-    assert SMARTSCRIPT_CAPSULE_EXPORT_CAPABILITY_ID in repo_a_caps
-    assert SMARTSCRIPT_CAPSULE_IMPORT_CAPABILITY_ID in repo_b_caps
-
-
-def test_bridge_strict_airlock_rejection_returns_rejected(tmp_path: Path) -> None:
-    hub_dir = tmp_path / "hub"
-    global_consent = tmp_path / "global_consent.json"
-    repo_a = _make_repo(tmp_path, "repo_a")
-
-    hub = CrossRepoCompoundingHub(hub_dir=hub_dir)
-    hub.enroll_repo(repo_a)
-
-    record_consent_decision(
-        repo_a,
-        consent_state="granted",
-        scope="all_local_repos",
-        global_consent_path=global_consent,
-    )
-
-    dirty = _sample_smartscript_capsule(summary=f"Secret {_synthetic_api_key()}")
-    exp = export_smartscript_capsule(
-        repo_a,
-        dirty,
-        hub_dir=hub_dir,
-        global_consent_path=global_consent,
-        redact=False,
-        signing_key=SIGNING_KEY,
-        require_enrolled=True,
-    )
-    assert exp["status"] == "REJECTED"
-    assert exp["reason"] == "airlock_violation"

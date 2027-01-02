@@ -23,7 +23,7 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fractalpus.arena_v2.evalue_gate_v2 import PairedBettingMartingale
 from fractalpus.effective_work import (
@@ -35,10 +35,12 @@ from fractalpus.octopus_ledger.emitter import (
     normalize_provenance,
     record_organ_activation,
 )
-from fractalpus.tablets_federated.signing import (
-    TabletKeyring,
-    TabletTrustPolicy,
-)
+
+if TYPE_CHECKING:
+    from fractalpus.tablets_federated.signing import (
+        TabletKeyring,
+        TabletTrustPolicy,
+    )
 
 SCHEMA_VERSION = "1.0"
 CONFIRMATORY_E_THRESHOLD = 20.0
@@ -343,15 +345,11 @@ def verify_confirmatory_receipt(
 
 
 def _build_synthetic_keyring(seed: int) -> tuple[TabletKeyring, TabletTrustPolicy]:
-    """Construct a deterministic HMAC-SHA256 keyring with zero static secrets."""
-    hmac_keys: dict[str, bytes] = {}
-    key_ids = tuple(_ARENA_KEY_IDS.values())
-    for key_id in key_ids:
-        material = f"ouro05-synthetic:{seed}:{key_id}".encode()
-        hmac_keys[key_id] = hashlib.sha256(material).digest()
-    keyring = TabletKeyring(hmac_keys=hmac_keys)
-    trust_policy = TabletTrustPolicy(trusted_key_ids=key_ids)
-    return keyring, trust_policy
+    """Fail closed: fractalpus.tablets_federated.signing was exorcised in #9735."""
+    raise RuntimeError(
+        "fractalpus.tablets_federated.signing was removed in SING-4B (#9735); "
+        f"cannot build synthetic keyring for seed={seed}."
+    )
 
 
 def _extract_task_score(entry: Any) -> float:

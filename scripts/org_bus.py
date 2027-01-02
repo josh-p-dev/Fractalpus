@@ -15,6 +15,7 @@ import argparse
 import ast
 import importlib.util
 import json
+import os
 import pathlib
 import sys
 from typing import Any
@@ -351,81 +352,258 @@ def _literal_string_values(node: ast.AST) -> set[str]:
     return values
 
 
-def _ast_module_claims_bus_command(path: pathlib.Path, target_cmd: str) -> bool:
-    """Return True if ``path`` declares a bus command or alias matching ``target_cmd``."""
+_DISPATCH_CACHE_VERSION = 1
+_DISPATCH_INDEX_CACHE: dict[
+    tuple[str, str],
+    tuple[dict[str, tuple[int, int]], dict[str, list[str]], dict[str, list[str]]],
+] = {}
+
+
+def _dispatch_cache_path(kind: str, pkg_dir: pathlib.Path) -> pathlib.Path:
+    """Return the per-directory persistent JSON cache file path (no absolute paths stored inside)."""
+    import hashlib
+    import tempfile
+
+    override = os.environ.get("FRACTALPUS_CACHE_DIR", "").strip()
+    cache_root = (
+        pathlib.Path(override) / "org_bus_dispatch"
+        if override
+        else pathlib.Path(tempfile.gettempdir()) / "fractalpus_org_bus_dispatch"
+    )
+    digest = hashlib.sha256(str(pkg_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    return cache_root / f"dispatch_v{_DISPATCH_CACHE_VERSION}_{kind}_{digest}.json"
+
+
+def _load_dispatch_cache_file(
+    cache_path: pathlib.Path,
+) -> tuple[dict[str, tuple[int, int]], dict[str, list[str]]] | None:
+    """Load and strictly validate a persistent dispatch cache JSON; return None on any error/corruption."""
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(raw, dict) or raw.get("version") != _DISPATCH_CACHE_VERSION:
+        return None
+    files = raw.get("files")
+    if not isinstance(files, dict):
+        return None
+    stat_map: dict[str, tuple[int, int]] = {}
+    file_cmds: dict[str, list[str]] = {}
+    for fname, entry in files.items():
+        if (
+            not isinstance(fname, str)
+            or not isinstance(entry, list)
+            or len(entry) != 3
+            or not isinstance(entry[0], int)
+            or not isinstance(entry[1], int)
+            or not isinstance(entry[2], list)
+            or not all(isinstance(c, str) for c in entry[2])
+        ):
+            return None
+        stat_map[fname] = (entry[0], entry[1])
+        file_cmds[fname] = list(entry[2])
+    return stat_map, file_cmds
+
+
+def _write_dispatch_cache_file(
+    cache_path: pathlib.Path,
+    stat_map: dict[str, tuple[int, int]],
+    file_cmds: dict[str, list[str]],
+) -> None:
+    """Atomically write the dispatch cache JSON; fail-open on read-only/unwritable environments."""
+    import tempfile
+
+    payload = {
+        "version": _DISPATCH_CACHE_VERSION,
+        "files": {
+            fname: [stat_map[fname][0], stat_map[fname][1], file_cmds.get(fname, [])]
+            for fname in sorted(stat_map)
+        },
+    }
+    tmp_path: str | None = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".dispatch_",
+            suffix=".tmp",
+            dir=str(cache_path.parent),
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        os.replace(tmp_path, cache_path)
+        tmp_path = None
+    except OSError:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _build_command_index(file_cmds: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Build ``{command_name: sorted_claiming_stems}`` from per-file extracted command lists."""
+    index: dict[str, list[str]] = {}
+    for fname in sorted(file_cmds):
+        stem = fname.removesuffix(".py")
+        for cmd in file_cmds[fname]:
+            stems = index.setdefault(cmd, [])
+            if stem not in stems:
+                stems.append(stem)
+    return index
+
+
+def _scan_dir_py_stats(pkg_dir: pathlib.Path) -> dict[str, tuple[int, int]]:
+    """Return ``{filename: (mtime_ns, size)}`` for all non-underscore ``*.py`` files in ``pkg_dir``."""
+    stats: dict[str, tuple[int, int]] = {}
+    try:
+        with os.scandir(pkg_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("_") or not name.endswith(".py"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                stats[name] = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    return stats
+
+
+def _get_dispatch_index(kind: str, pkg_dir: pathlib.Path) -> dict[str, list[str]]:
+    """Return an mtime+size-validated ``{command: sorted_stems}`` index for ``pkg_dir``."""
+    resolved_dir = str(pkg_dir.resolve())
+    cache_key = (kind, resolved_dir)
+    current_stats = _scan_dir_py_stats(pkg_dir)
+    if not current_stats:
+        _DISPATCH_INDEX_CACHE.pop(cache_key, None)
+        return {}
+
+    mem = _DISPATCH_INDEX_CACHE.get(cache_key)
+    cached_stats: dict[str, tuple[int, int]] | None = None
+    cached_file_cmds: dict[str, list[str]] | None = None
+    cached_index: dict[str, list[str]] | None = None
+    from_disk = False
+    cache_path: pathlib.Path | None = None
+
+    if mem is not None:
+        cached_stats, cached_file_cmds, cached_index = mem
+        if cached_stats == current_stats:
+            return cached_index
+    else:
+        cache_path = _dispatch_cache_path(kind, pkg_dir)
+        disk = _load_dispatch_cache_file(cache_path)
+        if disk is not None:
+            cached_stats, cached_file_cmds = disk
+            from_disk = True
+            if cached_stats == current_stats:
+                cached_index = _build_command_index(cached_file_cmds)
+                _DISPATCH_INDEX_CACHE[cache_key] = (current_stats, cached_file_cmds, cached_index)
+                return cached_index
+
+    extractor = _ast_extract_bus_commands if kind == "bus" else _ast_extract_cell_commands
+    new_file_cmds: dict[str, list[str]] = {}
+    for fname in sorted(current_stats):
+        cur_stat = current_stats[fname]
+        if (
+            cached_stats is not None
+            and cached_file_cmds is not None
+            and cached_stats.get(fname) == cur_stat
+            and fname in cached_file_cmds
+        ):
+            new_file_cmds[fname] = cached_file_cmds[fname]
+        else:
+            new_file_cmds[fname] = sorted(extractor(pkg_dir / fname))
+
+    new_index = _build_command_index(new_file_cmds)
+    _DISPATCH_INDEX_CACHE[cache_key] = (current_stats, new_file_cmds, new_index)
+    if cache_path is None:
+        cache_path = _dispatch_cache_path(kind, pkg_dir)
+    if not from_disk or cached_stats != current_stats:
+        _write_dispatch_cache_file(cache_path, current_stats, new_file_cmds)
+    return new_index
+
+
+def _ast_extract_bus_commands(path: pathlib.Path) -> set[str]:
+    """Extract all bus command names and aliases declared in ``path`` in a single AST pass."""
     try:
         tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
     except (OSError, SyntaxError):
-        return False
+        return set()
 
-    def _call_matches(call: ast.Call) -> bool:
-        if call.args and target_cmd in _literal_string_values(call.args[0]):
-            return True
-        for kw in call.keywords:
-            if kw.arg in ("names", "name", "aliases") and target_cmd in _literal_string_values(kw.value):
-                return True
-        return False
-
+    cmds: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             fn = node.func
             fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-            if fn_name in ("register_bus_command", "BusCommandSpec") and _call_matches(node):
-                return True
-    return False
+            if fn_name in ("register_bus_command", "BusCommandSpec"):
+                if node.args:
+                    cmds.update(_literal_string_values(node.args[0]))
+                for kw in node.keywords:
+                    if kw.arg in ("names", "name", "aliases"):
+                        cmds.update(_literal_string_values(kw.value))
+    return cmds
+
+
+def _ast_module_claims_bus_command(path: pathlib.Path, target_cmd: str) -> bool:
+    """Return True if ``path`` declares a bus command or alias matching ``target_cmd``."""
+    return target_cmd in _ast_extract_bus_commands(path)
 
 
 def _find_bus_command_module(target_cmd: str, pkg_dir: pathlib.Path) -> str | None:
-    """Locate the ``fractalpus.bus.<stem>`` module owning ``target_cmd`` via AST scan."""
+    """Locate the ``fractalpus.bus.<stem>`` module owning ``target_cmd`` via mtime-cached dispatch index."""
     if not pkg_dir.is_dir():
         return None
+    index = _get_dispatch_index("bus", pkg_dir)
+    stems = index.get(target_cmd)
+    if not stems:
+        return None
     normalized = target_cmd.replace("-", "_")
-    candidates = [
-        pkg_dir / f"{normalized}.py",
-        pkg_dir / f"{target_cmd}.py",
-    ]
-    checked: set[pathlib.Path] = set()
-    for cand in candidates:
-        if cand.is_file() and not cand.name.startswith("_"):
-            checked.add(cand)
-            if _ast_module_claims_bus_command(cand, target_cmd):
-                return cand.stem
-    for py_file in sorted(pkg_dir.glob("*.py"), key=lambda p: p.name):
-        if py_file in checked or py_file.name.startswith("_"):
-            continue
-        if _ast_module_claims_bus_command(py_file, target_cmd):
-            return py_file.stem
-    return None
+    for preferred in (normalized, target_cmd):
+        if preferred in stems:
+            return preferred
+    return stems[0]
+
+
+def _ast_extract_cell_commands(path: pathlib.Path) -> set[str]:
+    """Extract all subcommand names and aliases added by ``register_subparser`` in a bus_cell."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    except (OSError, SyntaxError):
+        return set()
+
+    cmds: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "register_subparser":
+            for inner in ast.walk(node):
+                if (
+                    isinstance(inner, ast.Call)
+                    and isinstance(inner.func, ast.Attribute)
+                    and inner.func.attr == "add_parser"
+                ):
+                    if inner.args:
+                        cmds.update(_literal_string_values(inner.args[0]))
+                    for kw in inner.keywords:
+                        if kw.arg == "aliases":
+                            cmds.update(_literal_string_values(kw.value))
+    return cmds
 
 
 def _ast_cell_claims_subcommand(path: pathlib.Path, target_cmd: str) -> bool:
     """Return True if a bus_cell defines ``register_subparser`` adding ``target_cmd``."""
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-    except (OSError, SyntaxError):
-        return False
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "register_subparser":
-            for inner in ast.walk(node):
-                if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute) and inner.func.attr == "add_parser":
-                    if inner.args and target_cmd in _literal_string_values(inner.args[0]):
-                        return True
-                    for kw in inner.keywords:
-                        if kw.arg == "aliases" and target_cmd in _literal_string_values(kw.value):
-                            return True
-    return False
+    return target_cmd in _ast_extract_cell_commands(path)
 
 
 def _find_bus_cell_command_module(target_cmd: str, cells_dir: pathlib.Path) -> str | None:
-    """Locate the ``fractalpus.bus_cells.<stem>`` module owning ``target_cmd`` via AST scan."""
+    """Locate the ``fractalpus.bus_cells.<stem>`` module owning ``target_cmd`` via mtime-cached dispatch index."""
     if not cells_dir.is_dir():
         return None
-    for py_file in sorted(cells_dir.glob("*.py"), key=lambda p: p.name):
-        if py_file.name.startswith("_"):
-            continue
-        if _ast_cell_claims_subcommand(py_file, target_cmd):
-            return py_file.stem
-    return None
+    index = _get_dispatch_index("bus_cells", cells_dir)
+    stems = index.get(target_cmd)
+    return stems[0] if stems else None
 
 
 def _register_single_subcommand(

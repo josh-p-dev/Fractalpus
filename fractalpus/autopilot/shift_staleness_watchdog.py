@@ -32,10 +32,19 @@ _INACTIVE_STATUSES: frozenset[str] = frozenset(
 )
 _SEVERITY_RANK: dict[str, int] = {"green": 0, "yellow": 1, "red": 2}
 _FALLBACK_SHIFT_BUDGETS: dict[str, Any] = {
-    "yellow_age_hours": 8.0,
-    "red_age_hours": 12.0,
-    "pcp_rotation_compactions": 2,
-    "red_compactions": 3,
+    "yellow_steps": 450,
+    "red_steps": 700,
+    "yellow_turns": 180,
+    "red_turns": 280,
+    "yellow_context_pct": 0.55,
+    "red_context_pct": 0.70,
+    "context_first_when_tokens_present": False,
+    "yellow_age_hours": 1.5,
+    "red_age_hours": 2.5,
+    "yellow_transcript_mb": 1.2,
+    "red_transcript_mb": 2.0,
+    "pcp_rotation_compactions": 1,
+    "red_compactions": 1,
 }
 
 
@@ -142,16 +151,6 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
 
 
 def _ssot_fallback_shift_budgets() -> dict[str, Any]:
-    try:
-        from fractalpus import config_loader as _config_loader
-
-        fallback_defaults = getattr(_config_loader, "_FALLBACK_DEFAULTS", None)
-        if isinstance(fallback_defaults, Mapping):
-            sb = fallback_defaults.get("shift_budgets")
-            if isinstance(sb, Mapping):
-                return dict(sb)
-    except Exception:  # noqa: BLE001, S110 — isolated fallback only
-        pass
     return dict(_FALLBACK_SHIFT_BUDGETS)
 
 
@@ -184,19 +183,31 @@ def load_shift_budget_thresholds(
     return {
         "yellow_age_hours": _coerce_nonneg_float(
             merged.get("yellow_age_hours"),
-            _coerce_nonneg_float(fallback.get("yellow_age_hours"), 8.0),
+            _coerce_nonneg_float(
+                fallback.get("yellow_age_hours"),
+                _FALLBACK_SHIFT_BUDGETS["yellow_age_hours"],
+            ),
         ),
         "red_age_hours": _coerce_nonneg_float(
             merged.get("red_age_hours"),
-            _coerce_nonneg_float(fallback.get("red_age_hours"), 12.0),
+            _coerce_nonneg_float(
+                fallback.get("red_age_hours"),
+                _FALLBACK_SHIFT_BUDGETS["red_age_hours"],
+            ),
         ),
         "pcp_rotation_compactions": _coerce_nonneg_int(
             merged.get("pcp_rotation_compactions"),
-            _coerce_nonneg_int(fallback.get("pcp_rotation_compactions"), 2),
+            _coerce_nonneg_int(
+                fallback.get("pcp_rotation_compactions"),
+                _FALLBACK_SHIFT_BUDGETS["pcp_rotation_compactions"],
+            ),
         ),
         "red_compactions": _coerce_nonneg_int(
             merged.get("red_compactions"),
-            _coerce_nonneg_int(fallback.get("red_compactions"), 3),
+            _coerce_nonneg_int(
+                fallback.get("red_compactions"),
+                _FALLBACK_SHIFT_BUDGETS["red_compactions"],
+            ),
         ),
     }
 
@@ -344,10 +355,22 @@ def _evaluate_shift(
     *,
     now: datetime,
 ) -> tuple[str, list[str], float | None]:
-    yellow_age = _coerce_nonneg_float(thresholds.get("yellow_age_hours"), 8.0)
-    red_age = _coerce_nonneg_float(thresholds.get("red_age_hours"), 12.0)
-    yellow_compactions = _coerce_nonneg_int(thresholds.get("pcp_rotation_compactions"), 2)
-    red_compactions = _coerce_nonneg_int(thresholds.get("red_compactions"), 3)
+    yellow_age = _coerce_nonneg_float(
+        thresholds.get("yellow_age_hours"),
+        _FALLBACK_SHIFT_BUDGETS["yellow_age_hours"],
+    )
+    red_age = _coerce_nonneg_float(
+        thresholds.get("red_age_hours"),
+        _FALLBACK_SHIFT_BUDGETS["red_age_hours"],
+    )
+    yellow_compactions = _coerce_nonneg_int(
+        thresholds.get("pcp_rotation_compactions"),
+        _FALLBACK_SHIFT_BUDGETS["pcp_rotation_compactions"],
+    )
+    red_compactions = _coerce_nonneg_int(
+        thresholds.get("red_compactions"),
+        _FALLBACK_SHIFT_BUDGETS["red_compactions"],
+    )
     compactions = _coerce_nonneg_int(shift.get("compactions"), 0)
 
     age_hours: float | None = None

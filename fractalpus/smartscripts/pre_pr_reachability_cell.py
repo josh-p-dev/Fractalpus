@@ -17,12 +17,17 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "ANTI_THEATER_SCRIPT_REL",
     "REACHABILITY_SCRIPT_REL",
+    "format_anti_theater_failure",
     "format_reachability_failure",
+    "make_skipped_anti_theater_verdict",
+    "run_pre_pr_anti_theater_gate",
     "run_pre_pr_reachability_gate",
 ]
 
 REACHABILITY_SCRIPT_REL = "scripts/reachability_gate.py"
+ANTI_THEATER_SCRIPT_REL = "scripts/anti_theater_guard.py"
 
 
 def _make_verdict(
@@ -218,4 +223,261 @@ def run_pre_pr_reachability_gate(
         unreachable_modules=unreachable if not ok else [],
         raw_summary=summary,
         skipped=False,
+    )
+
+
+def _normalize_anti_theater_findings(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    items: list[dict[str, Any]] = []
+    for entry in raw:
+        if isinstance(entry, Mapping):
+            items.append(
+                {
+                    "rule": str(entry.get("rule") or "anti_theater"),
+                    "file": str(entry.get("file") or entry.get("path") or "<unknown>"),
+                    "line": int(entry.get("line") or 0),
+                    "message": str(entry.get("message") or ""),
+                }
+            )
+    return items
+
+
+def _normalize_parse_errors(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    items: list[dict[str, str]] = []
+    for entry in raw:
+        if isinstance(entry, Mapping):
+            items.append(
+                {
+                    "file": str(entry.get("file") or entry.get("path") or "<unknown>"),
+                    "error": str(entry.get("error") or ""),
+                }
+            )
+    return items
+
+
+def _make_anti_theater_verdict(
+    *,
+    ok: bool | None,
+    elapsed_ms: float,
+    exit_code: int | None,
+    findings: Sequence[Mapping[str, Any]],
+    parse_errors: Sequence[Mapping[str, Any]],
+    raw_summary: str,
+    skipped: bool,
+    skip_reason: str | None = None,
+    organ_wiring_gate: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    norm_findings = _normalize_anti_theater_findings(findings)
+    norm_errors = _normalize_parse_errors(parse_errors)
+    return {
+        "ok": None if ok is None else bool(ok),
+        "elapsed_ms": round(float(elapsed_ms), 2),
+        "exit_code": int(exit_code) if exit_code is not None else None,
+        "findings_count": len(norm_findings) + len(norm_errors),
+        "findings": norm_findings,
+        "parse_errors": norm_errors,
+        "raw_summary": str(raw_summary),
+        "skipped": bool(skipped),
+        "skip_reason": str(skip_reason) if skip_reason else None,
+        "organ_wiring_gate": (
+            dict(organ_wiring_gate) if isinstance(organ_wiring_gate, Mapping) else None
+        ),
+    }
+
+
+def make_skipped_anti_theater_verdict(
+    *,
+    skip_reason: str = "skip_anti_theater=True",
+) -> dict[str, Any]:
+    """Return an honest skipped verdict (never ``ok: True`` without execution)."""
+    return _make_anti_theater_verdict(
+        ok=None,
+        elapsed_ms=0.0,
+        exit_code=None,
+        findings=[],
+        parse_errors=[],
+        raw_summary=f"anti_theater_gate skipped ({skip_reason})",
+        skipped=True,
+        skip_reason=skip_reason,
+    )
+
+
+def format_anti_theater_failure(verdict: Mapping[str, Any]) -> str:
+    """Format exact ``file:line`` diagnostics from an anti-theater gate verdict."""
+    findings = verdict.get("findings") or []
+    parse_errors = verdict.get("parse_errors") or []
+    parts: list[str] = []
+    for item in findings[:10]:
+        if isinstance(item, Mapping):
+            loc = f"{item.get('file', '<unknown>')}:{item.get('line', 0)}"
+            rule = item.get("rule", "anti_theater")
+            msg = item.get("message", "")
+            parts.append(f"{loc} [{rule}] {msg}".rstrip())
+    for err in parse_errors[:5]:
+        if isinstance(err, Mapping):
+            parts.append(
+                f"{err.get('file', '<unknown>')}:0 [parse_error] {err.get('error', '')}".rstrip()
+            )
+    if parts:
+        remaining = max(0, (len(findings) + len(parse_errors)) - len(parts))
+        suffix = f" (+{remaining} more)" if remaining else ""
+        return f"Pre-PR anti-theater gate failed: {'; '.join(parts)}{suffix}"
+    summary = str(verdict.get("raw_summary") or "").strip()
+    if summary:
+        return f"Pre-PR anti-theater gate failed: {summary}"
+    exit_code = verdict.get("exit_code", 1)
+    return f"Pre-PR anti-theater gate failed (exit_code={exit_code})."
+
+
+def run_pre_pr_anti_theater_gate(
+    repo_root: Path | str,
+    *,
+    base_ref: str | None = None,
+    skip_anti_theater: bool = False,
+    include_tests: bool = False,
+    timeout_seconds: float = 30.0,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run ``scripts/anti_theater_guard.py`` in changed-file mode and return a verdict dict.
+
+    Uses ``--git-diff`` (the guard's real incremental diff flag) and passes
+    ``--base`` / ``--diff-base`` when ``base_ref`` is supplied so diff-scoped
+    hygiene rules and the embedded ``ORGAN_WIRING_GATE`` run locally in one pass.
+    Explicit ``skip_anti_theater=True`` or an absent script returns an honest
+    skipped verdict (``skipped=True, ok=None``) — never ``ok=True`` without running.
+    """
+    if skip_anti_theater:
+        return make_skipped_anti_theater_verdict(skip_reason="skip_anti_theater=True")
+
+    t0 = time.perf_counter()
+    root = Path(repo_root).resolve()
+    script_path = root / ANTI_THEATER_SCRIPT_REL
+
+    if not script_path.is_file():
+        return make_skipped_anti_theater_verdict(
+            skip_reason=f"{ANTI_THEATER_SCRIPT_REL} not present in target repo"
+        )
+
+    cmd = [
+        sys.executable,
+        "-B",
+        str(script_path),
+        "--repo-root",
+        str(root),
+        "--strict",
+        "--json",
+        "--git-diff",
+    ]
+    if base_ref:
+        cmd.extend(["--base", str(base_ref), "--diff-base", str(base_ref)])
+    if include_tests:
+        cmd.append("--include-tests")
+
+    exec_runner = runner if runner is not None else _default_runner
+    try:
+        proc = exec_runner(cmd, cwd=root, timeout_seconds=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return _make_anti_theater_verdict(
+            ok=False,
+            elapsed_ms=elapsed_ms,
+            exit_code=-1,
+            findings=[],
+            parse_errors=[],
+            raw_summary=f"anti_theater_gate timed out after {timeout_seconds}s",
+            skipped=False,
+        )
+    except OSError as exc:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return _make_anti_theater_verdict(
+            ok=False,
+            elapsed_ms=elapsed_ms,
+            exit_code=-1,
+            findings=[],
+            parse_errors=[],
+            raw_summary=f"anti_theater_gate execution error: {exc}",
+            skipped=False,
+        )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    exit_code = int(getattr(proc, "returncode", 1))
+    stdout = str(getattr(proc, "stdout", "") or "")
+    stderr = str(getattr(proc, "stderr", "") or "").strip()
+
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        detail = stderr or stdout.strip()[:240] or str(exc)
+        return _make_anti_theater_verdict(
+            ok=False,
+            elapsed_ms=elapsed_ms,
+            exit_code=exit_code,
+            findings=[],
+            parse_errors=[],
+            raw_summary=f"invalid JSON from anti_theater_gate (exit={exit_code}): {detail}",
+            skipped=False,
+        )
+
+    if not isinstance(payload, Mapping):
+        return _make_anti_theater_verdict(
+            ok=False,
+            elapsed_ms=elapsed_ms,
+            exit_code=exit_code,
+            findings=[],
+            parse_errors=[],
+            raw_summary=f"unexpected JSON payload type from anti_theater_gate (exit={exit_code})",
+            skipped=False,
+        )
+
+    raw_findings = _normalize_anti_theater_findings(payload.get("findings"))
+    raw_parse_errors = _normalize_parse_errors(payload.get("parse_errors"))
+    wiring_gate = payload.get("organ_wiring_gate")
+    wiring_ok = (
+        bool(wiring_gate.get("passed", False))
+        if isinstance(wiring_gate, Mapping)
+        else True
+    )
+    tdd_gate = payload.get("tdd_slop_guard")
+    tdd_ok = (
+        bool(tdd_gate.get("passed", False))
+        if isinstance(tdd_gate, Mapping)
+        else True
+    )
+    if isinstance(tdd_gate, Mapping) and not tdd_ok:
+        raw_findings.extend(_normalize_anti_theater_findings(tdd_gate.get("findings")))
+
+    ok = (
+        exit_code == 0
+        and not raw_findings
+        and not raw_parse_errors
+        and wiring_ok
+        and tdd_ok
+    )
+    status = "PASS" if ok else "FAIL"
+    scanned = payload.get("scanned_files")
+    summary_parts = [f"anti_theater_gate: {status}"]
+    if scanned is not None:
+        summary_parts.append(f"scanned={scanned}")
+    summary_parts.append(f"findings={len(raw_findings) + len(raw_parse_errors)}")
+    if not ok and raw_findings:
+        sample = ", ".join(
+            f"{item['file']}:{item['line']}[{item['rule']}]" for item in raw_findings[:5]
+        )
+        suffix = f" (+{len(raw_findings) - 5} more)" if len(raw_findings) > 5 else ""
+        summary_parts.append(f"violations=[{sample}{suffix}]")
+    elif not ok and not raw_findings and stderr:
+        summary_parts.append(f"stderr={stderr[:200]}")
+
+    return _make_anti_theater_verdict(
+        ok=ok,
+        elapsed_ms=elapsed_ms,
+        exit_code=exit_code,
+        findings=raw_findings if not ok else [],
+        parse_errors=raw_parse_errors if not ok else [],
+        raw_summary=" | ".join(summary_parts),
+        skipped=False,
+        organ_wiring_gate=wiring_gate if isinstance(wiring_gate, Mapping) else None,
     )

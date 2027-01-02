@@ -175,7 +175,14 @@ def test_planned_actions_schema_and_ops_compaction_candidates() -> None:
     }
 
     actions = build_planned_actions(synthetic_receipt)
-    assert len(actions) == 5
+    expected_count = len(synthetic_receipt["repaired"]) + len(
+        synthetic_receipt["ops_auto_compaction"]["candidates"]
+    )
+    assert len(actions) == expected_count
+    assert [a["target_path"] for a in actions] == [
+        *[entry["path"] for entry in synthetic_receipt["repaired"]],
+        *[c["path"] for c in synthetic_receipt["ops_auto_compaction"]["candidates"]],
+    ]
 
     # Entry 1: quarantine -> low / reversible, includes both original and destination target
     assert actions[0]["index"] == 1

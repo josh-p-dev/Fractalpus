@@ -41,6 +41,7 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"quorum_fence_s0\""))
     assert(std.text.contains(out, "\"slot_cutover_s0\""))
     assert(std.text.contains(out, "\"hygiene_scan_s0\""))
+    assert(std.text.contains(out, "\"cards_index_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"pending_modules\":[]"))
@@ -112,6 +113,7 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"quorum_fence_s0\""))
     assert(std.text.contains(out, "\"slot_cutover_s0\""))
     assert(std.text.contains(out, "\"hygiene_scan_s0\""))
+    assert(std.text.contains(out, "\"cards_index_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"fallback_commands\":[]"))
@@ -755,6 +757,27 @@ test "stdio capture run_cli hygiene-scan health" {
                 assert(c2 == 0u8)
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 assert(std.text.contains(out, "\"engine\":\"hygiene_scan_s0\""))
+                assert(std.text.contains(out, "\"ok\":true"))
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
+        }
+    }
+}
+
+test "stdio capture run_cli cards-index and retire-index health" {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let c1 = cards_index_s0.run_cli_args(["health"])
+                assert(c1 == 0u8)
+                let c2 = run_cli(["cards-index", "health"])?
+                assert(c2 == 0u8)
+                let c3 = run_cli(["retire-index", "health"])?
+                assert(c3 == 0u8)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert(std.text.contains(out, "\"engine\":\"cards_index_s0\""))
                 assert(std.text.contains(out, "\"ok\":true"))
             } catch {
                 std.sys.IoError { .. } => assert(false)

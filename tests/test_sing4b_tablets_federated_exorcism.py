@@ -9,18 +9,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-DELETED_FILES = (
-    "fractalpus/tablets_federated/__init__.py",
-    "fractalpus/tablets_federated/__main__.py",
-    "fractalpus/tablets_federated/capsule_runner.py",
-    "fractalpus/tablets_federated/curated_packs.py",
-    "fractalpus/tablets_federated/federation_bridge.py",
-    "fractalpus/tablets_federated/genius_capsule.py",
-    "fractalpus/tablets_federated/signing.py",
-    "tests/test_tablets_federated_scrubber_signing_edges.py",
-    "tests/test_cw3_federated_genius_capsule_transplant.py",
-)
-
 DELETED_MODULES = (
     "fractalpus.tablets_federated.__main__",
     "fractalpus.tablets_federated.capsule_runner",
@@ -44,9 +32,12 @@ SURVIVOR_MODULES = (
 )
 
 
-@pytest.mark.parametrize("rel_path", DELETED_FILES)
-def test_deleted_files_absent_on_disk(rel_path: str) -> None:
-    assert not (REPO_ROOT / rel_path).exists(), f"Expected deleted file to be absent: {rel_path}"
+def test_only_survivor_modules_remain_on_disk() -> None:
+    pkg_dir = REPO_ROOT / "fractalpus" / "tablets_federated"
+    remaining = sorted(p.name for p in pkg_dir.glob("*.py"))
+    assert remaining == ["schema.py", "scrubber.py"]
+    assert not (REPO_ROOT / "tests" / "test_tablets_federated_scrubber_signing_edges.py").exists()
+    assert not (REPO_ROOT / "tests" / "test_cw3_federated_genius_capsule_transplant.py").exists()
 
 
 @pytest.mark.parametrize("mod_name", DELETED_MODULES)

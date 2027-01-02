@@ -19,6 +19,7 @@ from contextlib import suppress
 from fractalpus.effective_work import PLUMBING_CS_METHODS
 
 from ._cs_endpoint_store import (
+    clear_published_endpoint_cache,
     load_fresh_cs_endpoint,  # noqa: F401
     publish_cs_endpoint,
     refresh_cs_credentials,
@@ -244,6 +245,35 @@ def _return_cs_connection(
         bucket.append(conn)
 
 
+def _evict_cs_pool_endpoint(scheme: str, host: str, port: int) -> int:
+    """Close and discard idle pooled connections for a specific ``(scheme, host, port)``."""
+    key = _pool_key(scheme, host, port)
+    conns: list[http.client.HTTPConnection] = []
+    with _CS_POOL_LOCK:
+        bucket = _CS_IDLE_POOL.pop(key, None)
+        if bucket is not None:
+            while bucket:
+                conns.append(bucket.pop())
+    for conn in conns:
+        _safe_close_conn(conn)
+    return len(conns)
+
+
+def _invalidate_and_rediscover_cs_endpoint(
+    failed_addr: str,
+    failed_csrf: str,
+    *,
+    ops_dir: pathlib.Path | str | None = None,
+) -> tuple[str, str]:
+    """Invalidate cached endpoint memoization and re-discover a strictly fresher endpoint."""
+    with suppress(Exception):
+        clear_published_endpoint_cache()
+    fresh_addr, fresh_csrf = refresh_cs_credentials(failed_addr, failed_csrf, ops_dir=ops_dir)
+    if fresh_addr and fresh_csrf and (fresh_addr != failed_addr or fresh_csrf != failed_csrf):
+        return fresh_addr, fresh_csrf
+    return "", ""
+
+
 def close_cs_connection_pool() -> int:
     """Close and discard all idle pooled ConversationService connections."""
     conns: list[http.client.HTTPConnection] = []
@@ -346,12 +376,14 @@ class ConversationServiceError(RuntimeError):
         retry_after_s: float | None = None,
         method: str = "",
         body: str = "",
+        endpoint_refreshed: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retry_after_s = retry_after_s
         self.method = method
         self.body = body
+        self.endpoint_refreshed = bool(endpoint_refreshed)
 
 
 def _cs_backpressure_path(ops_dir: pathlib.Path | str | None = None) -> pathlib.Path:
@@ -604,6 +636,23 @@ def call_cs(
             )
             return parsed
         except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                _evict_cs_pool_endpoint(scheme, host, port)
+                if (
+                    not refreshed_once
+                    and method == "SendMessage"
+                    and _verify_retry_target_cid(method, payload)
+                ):
+                    fresh_addr, fresh_csrf = _invalidate_and_rediscover_cs_endpoint(
+                        addr, csrf, ops_dir=ops_dir
+                    )
+                    if fresh_addr and fresh_csrf:
+                        if registry is not None and permit is not None:
+                            registry.release_without_outcome(permit)
+                            outcome_recorded = True
+                        addr, csrf = fresh_addr, fresh_csrf
+                        refreshed_once = True
+                        continue
             if (
                 not refreshed_once
                 and exc.code in (401, 403)
@@ -658,6 +707,7 @@ def call_cs(
                 retry_after_s=ob._parse_retry_after_header(exc),
                 method=method,
                 body=body,
+                endpoint_refreshed=(refreshed_once if exc.code == 404 else False),
             ) from exc
         except (TimeoutError, urllib.error.URLError, http.client.IncompleteRead, http.client.HTTPException, OSError) as exc:
             definite_pre_delivery = (not response_received) and _is_definite_pre_delivery_error(exc)
@@ -793,6 +843,7 @@ def send_conversation_message(
                 "conversation_id": clean_cid,
                 "sent": False,
                 "transport": "durable_inbox",
+                "delivery_mode": "durable_inbox_fallback",
                 "fallback_used": True,
                 "queued": True,
                 "circuit_open": True,
@@ -821,6 +872,7 @@ def send_conversation_message(
             "conversation_id": clean_cid,
             "sent": False,
             "transport": "circuit_open",
+            "delivery_mode": "circuit_open",
             "fallback_used": False,
             "queued": False,
             "circuit_open": True,
@@ -871,6 +923,7 @@ def send_conversation_message(
                     "conversation_id": clean_cid,
                     "sent": False,
                     "transport": "durable_inbox",
+                    "delivery_mode": "durable_inbox_fallback",
                     "fallback_used": True,
                     "queued": True,
                     "circuit_open": True,
@@ -899,6 +952,7 @@ def send_conversation_message(
                 "conversation_id": clean_cid,
                 "sent": False,
                 "transport": "circuit_open",
+                "delivery_mode": "circuit_open",
                 "fallback_used": False,
                 "queued": False,
                 "circuit_open": True,
@@ -915,6 +969,7 @@ def send_conversation_message(
             or getattr(exc, "code", None) == 404
             or getattr(exc, "status_code", None) == 404
         ):
+            endpoint_refreshed = bool(getattr(exc, "endpoint_refreshed", False))
             if allow_file_inbox:
                 sentinel_path = ob.write_durable_inbox_sentinel(
                     clean_cid,
@@ -936,9 +991,11 @@ def send_conversation_message(
                     "conversation_id": clean_cid,
                     "sent": False,
                     "transport": "durable_inbox",
+                    "delivery_mode": "durable_inbox_fallback",
                     "http_status": 404,
                     "fallback_used": True,
                     "queued": True,
+                    "endpoint_refreshed": endpoint_refreshed,
                     "error": err_text,
                     "diagnostic": (
                         "ConversationService.SendMessage returned HTTP 404 (host RPC endpoint unavailable); "
@@ -964,9 +1021,11 @@ def send_conversation_message(
                 "conversation_id": clean_cid,
                 "sent": False,
                 "transport": "rpc:SendMessage",
+                "delivery_mode": "failed_http_404",
                 "http_status": 404,
                 "fallback_used": False,
                 "queued": False,
+                "endpoint_refreshed": endpoint_refreshed,
                 "error": err_text,
                 "diagnostic": (
                     "ConversationService.SendMessage returned HTTP 404 (host RPC endpoint unavailable)."
@@ -992,6 +1051,7 @@ def send_conversation_message(
         "conversation_id": clean_cid,
         "sent": True,
         "transport": "rpc:SendMessage",
+        "delivery_mode": "rpc_live",
         "http_status": 200,
         "fallback_used": False,
         "queued": False,

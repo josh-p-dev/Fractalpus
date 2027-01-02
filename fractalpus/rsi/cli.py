@@ -2016,6 +2016,21 @@ def _probe_rsi_organ(
             "schema_version": mod.SCHEMA_VERSION,
             "active_nodes": len(active_nodes),
         }
+    if name == "causal_memory_integrity_verifier":
+        from .causal_memory import load_causal_graph
+        from .causal_memory_integrity_verifier import verify_causal_graph
+
+        graph = load_causal_graph(ops_dir)
+        report = verify_causal_graph(graph)
+        return {
+            "passed": report.passed,
+            "total_entries": report.total_entries,
+            "valid_entries": report.valid_entries,
+            "dangling_edge_count": len(report.dangling_edges),
+            "cycle_count": len(report.cycles),
+            "stale_entry_count": len(report.stale_entries),
+            "malformed_entry_count": len(report.malformed_entries),
+        }
     if name == "cli":
         parser = mod._build_parser()
         subcommands: list[str] = []

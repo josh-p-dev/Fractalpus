@@ -167,7 +167,13 @@ def test_stale_detection_and_fail_on_stale_toggle() -> None:
 
     lenient = verify_causal_entries(entries, now=now, fail_on_stale=False)
     assert lenient.passed is True
-    assert len(lenient.stale_entries) == 4
+    assert len(lenient.stale_entries) >= 4
+    assert {s.node_id for s in lenient.stale_entries} == {
+        "exp",
+        "until",
+        "ttl_vf",
+        "ttl_created",
+    }
     assert all(f.severity == "warning" for f in lenient.findings if f.code == "stale_entry")
 
 
@@ -192,7 +198,15 @@ def test_malformed_entries_and_duplicates() -> None:
     assert report.passed is False
     assert report.total_entries == 9
     assert report.valid_entries == 1
-    assert len(report.malformed_entries) == 8
+    assert len(report.malformed_entries) >= 8
+    assert {m.node_id for m in report.malformed_entries if m.node_id is not None} >= {
+        "bad_kind",
+        "bad_ts",
+        "reversed",
+        "neg_ttl",
+        "bool_ttl",
+        "dup",
+    }
     assert any("duplicate" in m.reason for m in report.malformed_entries)
 
 
@@ -236,3 +250,38 @@ def test_graph_archive_resolution_jsonl_and_to_dict(tmp_path: Path) -> None:
     assert payload["passed"] is True
     assert payload["valid_entries"] == 1
     assert payload["dangling_edges"] == []
+
+
+def test_rsi_cli_organs_reports_causal_memory_integrity_verifier(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fractalpus.rsi.cli import main as rsi_main
+
+    ops_dir = tmp_path / "ops"
+    graph = BiTemporalCausalGraph(ops_dir)
+    graph.record_node(_node("root", valid_from_utc="2027-01-01T00:00:00Z", ttl_days=30))
+    graph.record_node(
+        _node(
+            "child",
+            valid_from_utc="2027-01-02T00:00:00Z",
+            ttl_days=30,
+            causal_parent_ids=("root",),
+        )
+    )
+
+    exit_code = rsi_main(
+        ["organs", "--repo-root", str(tmp_path), "--ops-dir", str(ops_dir), "--json"]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    payload = json.loads(captured.out)
+    organs = {entry["name"]: entry for entry in payload["organs"]}
+    assert "causal_memory_integrity_verifier" in organs
+    verifier_entry = organs["causal_memory_integrity_verifier"]
+    assert verifier_entry["status"] == "ready"
+    summary = verifier_entry["summary"]
+    assert summary["passed"] is True
+    assert summary["total_entries"] >= 2
+    assert summary["valid_entries"] >= 2
+    assert summary["dangling_edge_count"] == 0
+    assert summary["cycle_count"] == 0

@@ -49,11 +49,24 @@ from typing import Any
 try:
     from scripts import _gate_cli, _quality_gate_cli
 except ImportError:
-    _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-    if _SCRIPTS_DIR not in sys.path:
-        sys.path.insert(0, _SCRIPTS_DIR)
-    import _gate_cli  # type: ignore[no-redef]
-    import _quality_gate_cli  # type: ignore[no-redef]
+    import importlib.util as _importlib_util
+
+    _SCRIPTS_DIR = Path(__file__).resolve().parent
+
+    def _load_local_script(mod_name: str):
+        cached = sys.modules.get(mod_name)
+        if cached is not None:
+            return cached
+        spec = _importlib_util.spec_from_file_location(mod_name, _SCRIPTS_DIR / f"{mod_name}.py")
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load {mod_name} from {_SCRIPTS_DIR}")
+        mod = _importlib_util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    _gate_cli = _load_local_script("_gate_cli")  # type: ignore[assignment]
+    _quality_gate_cli = _load_local_script("_quality_gate_cli")  # type: ignore[assignment]
 
 SCAN_DIRS = ("scripts", "benchmarks", "fractalpus", "hooks")
 

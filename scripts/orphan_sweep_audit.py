@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -29,9 +28,6 @@ ORPHAN_RULES = frozenset(
 
 def _load_audit_organ_wiring():
     """Import ``audit_organ_wiring`` from ``scripts.check_organ_wiring`` safely."""
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
     try:
         from scripts.check_organ_wiring import audit_organ_wiring
 

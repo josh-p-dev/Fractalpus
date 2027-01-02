@@ -15,12 +15,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.feature_bench.swe_lancer_economic_scorer import (
     DEFAULT_EPSILON,
     _require_finite_float,
     _safe_finite,
 )
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 SCHEMA_VERSION = "1.0"
 MODEL_SLUG_DEEPSEEK_V4_1_FLASH: str = "deepseek-v4.1-flash-1214:floor"

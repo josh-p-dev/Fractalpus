@@ -37,7 +37,7 @@ from typing import Any
 _REPO_ROOT_PATH = Path(__file__).resolve().parent.parent
 _REPO_ROOT_STR = str(_REPO_ROOT_PATH)
 if _REPO_ROOT_STR not in sys.path:
-    sys.path.insert(0, _REPO_ROOT_STR)
+    sys.path = [_REPO_ROOT_STR, *sys.path]
 
 try:
     from scripts import _quality_gate_cli

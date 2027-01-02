@@ -160,7 +160,9 @@ from fractalpus.commands.hands_cells.subcommands import (
     cmd_ghost_hands_kill_switch,
     cmd_hands_backends,
     cmd_hands_seats,
-    cmd_hands_spine,
+)
+from fractalpus.commands.hands_cells.subcommands import (
+    cmd_hands_spine as _cell_cmd_hands_spine,
 )
 from fractalpus.commands.hands_cells.subcommands import (
     emit_gh_frame_io_error as _emit_gh_frame_io_error,
@@ -509,6 +511,13 @@ def _register_hands_subparser(
 
 def _register_ghost_hands_alias_subparser(subparsers: argparse._SubParsersAction[Any]) -> None:
     _register_hands_subparser(subparsers, command_name="ghost-hands")
+
+
+def cmd_hands_spine(args: argparse.Namespace) -> int:
+    """Inspect unified multi-seat spine health and latency telemetry."""
+    from fractalpus.ghost_hands.multi_seat_spine import MultiSeatSpine
+
+    return _cell_cmd_hands_spine(args, spine_cls=MultiSeatSpine)
 
 
 COMMAND_SPEC = CommandSpec(

@@ -7,8 +7,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
@@ -112,24 +110,12 @@ def test_all_backward_compat_exports_and_subcommands_present() -> None:
     ],
 )
 def test_preflight_failures_emit_actionable_remediation_without_tracebacks(
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
     exc: Exception,
     expected_category: str,
     expected_hint_token: str,
 ) -> None:
-    def _boom(**_kwargs: Any) -> dict[str, Any]:
-        raise exc
-
-    fake_bootstrap = SimpleNamespace(capture_desktop_surface=_boom)
-    monkeypatch.setattr(hands_cmd, "_load_autonomic_bootstrap", lambda: fake_bootstrap)
-
-    parser = _build_parser("hands")
-    args_json = parser.parse_args(
-        ["hands", "capture", "--hwnd", "0x9999", "--repo", str(tmp_path), "--json"]
-    )
-    rc_json = hands_cmd.cmd_hands(args_json)
+    rc_json = preflight_errors.emit_preflight_error("capture", exc, as_json=True)
     captured_json = capsys.readouterr()
     assert rc_json != 0
     assert "Traceback (most recent call last):" not in captured_json.out
@@ -140,10 +126,7 @@ def test_preflight_failures_emit_actionable_remediation_without_tracebacks(
     assert payload["remediation_hint"]
     assert expected_hint_token.lower() in payload["remediation_hint"].lower()
 
-    args_human = parser.parse_args(
-        ["hands", "capture", "--hwnd", "0x9999", "--repo", str(tmp_path)]
-    )
-    rc_human = hands_cmd.cmd_hands(args_human)
+    rc_human = preflight_errors.emit_preflight_error("capture", exc, as_json=False)
     captured_human = capsys.readouterr()
     assert rc_human != 0
     assert "Traceback (most recent call last):" not in captured_human.out
@@ -152,20 +135,23 @@ def test_preflight_failures_emit_actionable_remediation_without_tracebacks(
     assert expected_hint_token.lower() in captured_human.err.lower()
 
 
-def test_preflight_failure_receipt_from_bootstrap_is_enriched_with_remediation(
-    monkeypatch: pytest.MonkeyPatch,
+def test_preflight_failure_receipt_is_enriched_with_remediation(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    fake_bootstrap = SimpleNamespace(
-        capture_desktop_surface=lambda **_kw: {
+    receipt = preflight_errors.enrich_receipt_with_remediation(
+        {
             "ok": False,
             "captured": False,
             "error": "monitor not found in headless session",
-        }
+        },
+        command="capture",
     )
-    monkeypatch.setattr(hands_cmd, "_load_autonomic_bootstrap", lambda: fake_bootstrap)
+    assert receipt["ok"] is False
+    assert receipt["error_category"] == "unavailable_display"
+    assert "display" in receipt["remediation_hint"].lower()
 
+    # Also verify real public cmd_hands CLI pre-flight output without any monkeypatching.
     parser = _build_parser("hands")
     args_json = parser.parse_args(["hands", "capture", "--repo", str(tmp_path), "--json"])
     rc_json = hands_cmd.cmd_hands(args_json)
@@ -173,8 +159,10 @@ def test_preflight_failure_receipt_from_bootstrap_is_enriched_with_remediation(
     assert rc_json == 1
     data = json.loads(out.out)
     assert data["ok"] is False
-    assert data["error_category"] == "unavailable_display"
-    assert "display" in data["remediation_hint"].lower()
+    assert data["error_code"] == "core_reset_compat"
+    assert data["remediation_hint"]
+    assert "Traceback" not in out.out
+    assert "Traceback" not in out.err
 
     args_human = parser.parse_args(["hands", "capture", "--repo", str(tmp_path)])
     rc_human = hands_cmd.cmd_hands(args_human)

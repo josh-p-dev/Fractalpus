@@ -435,9 +435,12 @@ def cmd_hands_seats(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_hands_spine(args: argparse.Namespace) -> int:
+def cmd_hands_spine(args: argparse.Namespace, *, spine_cls: Any = None) -> int:
     """Inspect unified multi-seat spine health and latency telemetry."""
-    from fractalpus.ghost_hands.multi_seat_spine import MultiSeatSpine
+    if spine_cls is None:
+        from fractalpus.ghost_hands.multi_seat_spine import MultiSeatSpine
+
+        spine_cls = MultiSeatSpine
 
     as_json = bool(getattr(args, "json", False))
     include_status = bool(getattr(args, "status", False))
@@ -449,7 +452,7 @@ def cmd_hands_spine(args: argparse.Namespace) -> int:
         "mode": "live" if include_status or include_latency else "snapshot",
     }
     try:
-        spine = MultiSeatSpine()
+        spine = spine_cls()
         snap_fn = getattr(spine, "snapshot", None)
         if callable(snap_fn):
             snap = snap_fn()

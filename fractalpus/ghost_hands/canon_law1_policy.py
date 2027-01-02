@@ -35,14 +35,12 @@ HARDWARE_INPUT_ACTIONS: frozenset[str] = frozenset(
 
 # (rule_code, category, compiled_pattern, label)
 BANNED_BYPASS_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
-    ("CANON_LAW1_BLENDER_HEADLESS", "dcc_headless_bypass", re.compile(r"\bblender\b[^\n]*--background\b", re.IGNORECASE), "blender --background"),
-    ("CANON_LAW1_BLENDER_PYTHON", "dcc_headless_bypass", re.compile(r"\bblender\b[^\n]*--python\b", re.IGNORECASE), "blender --python"),
-    ("CANON_LAW1_HEADLESS_BG", "dcc_headless_bypass", re.compile(r"(?:^|\s)--background\b", re.IGNORECASE), "--background"),
-    ("CANON_LAW1_HEADLESS_PY", "dcc_headless_bypass", re.compile(r"(?:^|\s)--python\b", re.IGNORECASE), "--python"),
+    ("CANON_LAW1_DCC_HEADLESS_BG", "dcc_headless_bypass", re.compile(r"(?:^|\s)--background\b", re.IGNORECASE), "--background"),
+    ("CANON_LAW1_DCC_HEADLESS_PY", "dcc_headless_bypass", re.compile(r"(?:^|\s)--python\b", re.IGNORECASE), "--python"),
+    ("CANON_LAW1_DCC_HEADLESS_SCRIPT", "dcc_headless_bypass", re.compile(r"(?:^|\s)(?:--headless|-batch|-b)\b[^\n]*(?:--python|--script|-P)\b", re.IGNORECASE), "headless --python"),
     ("CANON_LAW1_BPY_BYPASS", "dcc_headless_bypass", re.compile(r"\bbpy\b", re.IGNORECASE), "bpy"),
     ("CANON_LAW1_FLUIDSYNTH_CLI", "daw_cli_bypass", re.compile(r"\bfluidsynth\b", re.IGNORECASE), "fluidsynth"),
-    ("CANON_LAW1_REAPER_RENDER", "daw_cli_bypass", re.compile(r"\breaper\b[^\n]*-renderproject\b", re.IGNORECASE), "reaper -renderproject"),
-    ("CANON_LAW1_RENDERPROJECT_FLAG", "daw_cli_bypass", re.compile(r"(?:^|\s)-renderproject\b", re.IGNORECASE), "-renderproject"),
+    ("CANON_LAW1_DAW_RENDER_CLI", "daw_cli_bypass", re.compile(r"(?:^|\s)-renderproject\b", re.IGNORECASE), "-renderproject"),
     ("CANON_LAW1_HTTP_URLLIB", "http_api_download_bypass", re.compile(r"\burllib\b", re.IGNORECASE), "urllib"),
     ("CANON_LAW1_HTTP_CURL", "http_api_download_bypass", re.compile(r"\bcurl\b", re.IGNORECASE), "curl"),
     ("CANON_LAW1_HTTP_WGET", "http_api_download_bypass", re.compile(r"\bwget\b", re.IGNORECASE), "wget"),

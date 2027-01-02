@@ -13,23 +13,25 @@ def _build_pre_invocation_pulse(
     pulse_msg: str = "",
     *,
     sniper_max_files: int | None = None,
-    zone: str = "GREEN",
+    zone: str | None = "GREEN",
     zone_reason: str = "",
 ) -> str:
     """Return a crisp single-line PreInvocation pulse (zero newlines)."""
     del sniper_max_files
-    norm_zone = str(zone or "GREEN").strip().upper()
-    if norm_zone not in ("GREEN", "YELLOW", "RED"):
-        norm_zone = "UNKNOWN"
+    raw_zone = str(zone).strip().upper() if zone is not None else ""
+    norm_zone = raw_zone if raw_zone in ("GREEN", "YELLOW", "RED") else "UNKNOWN"
     clean_reason = " ".join(str(zone_reason or "").splitlines()).strip()
     if norm_zone == "RED":
         zone_tag = f"RED ({clean_reason})" if clean_reason else "RED"
-        action_prefix = "ROTATE IMMEDIATELY via /shift-handoff"
+        action_prefix = "ROTATE IMMEDIATELY via /shift-handoff [SHIFT_ROTATION_TRIGGER]"
     elif norm_zone == "YELLOW":
         zone_tag = f"YELLOW ({clean_reason})" if clean_reason else "YELLOW"
         action_prefix = "prepare /shift-handoff"
+    elif norm_zone == "UNKNOWN":
+        zone_tag = f"UNKNOWN ({clean_reason})" if clean_reason else "UNKNOWN"
+        action_prefix = "verify shift telemetry / transcript"
     else:
-        zone_tag = norm_zone
+        zone_tag = "GREEN"
         action_prefix = ""
 
     if level == "L0":

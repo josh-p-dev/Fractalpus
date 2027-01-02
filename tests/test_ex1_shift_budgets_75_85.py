@@ -182,7 +182,8 @@ def test_context_first_and_non_sticky_zone_reeval() -> None:
     cfg["shift_budgets"]["context_first_when_tokens_present"] = True
     thresholds = config_loader.resolve_shift_budgets(cfg=cfg)
 
-    # High turns/steps/MB at 30% context with token telemetry stays GREEN
+    # Active union policy (AHC-1 #9745): high transcript_mb triggers YELLOW even when
+    # has_token_total=True and context_first_when_tokens_present=True (no blindspot).
     zone, reasons = shift_staleness_guard.evaluate_staleness(
         initial_num_steps=1200,
         transcript_stats={
@@ -195,7 +196,8 @@ def test_context_first_and_non_sticky_zone_reeval() -> None:
         },
         thresholds=thresholds,
     )
-    assert zone == "green", f"expected green, got {zone} ({reasons})"
+    assert zone == "yellow", f"expected yellow under active union, got {zone} ({reasons})"
+    assert any("transcript=18.0MB >= 16.0MB" in r for r in reasons), reasons
 
     # 75% context -> yellow
     zone_y, _ = shift_staleness_guard.evaluate_staleness(

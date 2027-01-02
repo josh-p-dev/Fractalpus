@@ -47,13 +47,14 @@ priv fn new_secure_str_map() -> std.SecureMap<str, str> needs { std.sys.Random }
     }
 }
 
-priv fn stdout_json_signals_failure(stdout: str) -> Option<str> needs { std.sys.Random } {
+priv fn stdout_json_signals_failure(stdout: str) -> Option<str> needs { std.sys.Random } fails { ExecError } {
     let cleaned = strip_utf8_bom_exec(stdout).trim()
     if cleaned.is_empty() || !cleaned.starts_with("{") {
         return .None
     }
     let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
-        _ => return .None,
+        std.json.Bad { .. } => return .None,
+        std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
     }
     if root.get_view_str("ok") is .Some(v) {
         if v.as_bool() is .Some(false) {
@@ -659,7 +660,7 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
             } else {
                 let payload_fail_opt: Option<str> = .None
                 if step.expected_exit_code == 0 {
-                    payload_fail_opt = stdout_json_signals_failure(step_out.stdout)
+                    payload_fail_opt = stdout_json_signals_failure(step_out.stdout)?
                 }
                 if payload_fail_opt is .Some(reason) {
                     if !step.optional {

@@ -17,7 +17,10 @@ Verifies:
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +41,7 @@ from fractalpus.smartscripts.ledger_bridge import (
     summarize_capability_ledger,
     sync_receipts_to_ledger,
 )
+from fractalpus.smartscripts.runtime import SmartScriptRuntime
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -361,3 +365,108 @@ def test_ledger_bridge_records_honest_non_plumbing_s2_executions(tmp_path: Path)
     )
     assert summary_after["telemetry"]["s2_executed"] == 2
     assert summary_after["telemetry"]["s2_ms"] == 230.0
+
+
+def test_graduated_v1_py_executes_unmocked_through_real_runner(tmp_path: Path) -> None:
+    """CRUC-F4-R2 (#10081): Graduated v1.py passes SHA-256 integrity and executes via real SmartScriptRuntime."""
+    repo = tmp_path / "repo_real_e2e"
+    drafts_dir = _setup_repo(repo, auto_activate=True)
+
+    skill_id = "verify-git-and-python-versions"
+    draft = {
+        "schema_version": "smartscript.v2.1",
+        "portal_id": skill_id,
+        "workflow_name": "Verify Git And Python Versions",
+        "description": "Recurring 2-step version verification workflow (3x).",
+        "recurrence_count": 3,
+        "parameters": [],
+        "steps": [
+            {
+                "step_index": 0,
+                "step_kind": "shell_command",
+                "modality": "cli",
+                "action": "check_git_version",
+                "params": {"argv": ["git", "--version"]},
+            },
+            {
+                "step_index": 1,
+                "step_kind": "shell_command",
+                "modality": "cli",
+                "action": "check_python_version",
+                "params": {"argv": [sys.executable, "--version"]},
+            },
+        ],
+        "redacted": True,
+    }
+    _write_json(drafts_dir / f"{skill_id}.smartscript.json", draft)
+
+    tick = run_smartscript_crystallizer_tick(
+        repo,
+        config={
+            "time_budget_ms": 490.0,
+            "shadow_replay": lambda normalized: normalized,
+        },
+    )
+    assert tick["status"] == "ok"
+    assert tick["newly_crystallized_count"] == 1
+    assert tick["newly_crystallized_names"] == [skill_id]
+
+    store_dir = repo / ".ops" / "smartscripts"
+    skill_dir = store_dir / skill_id
+    v1_py = skill_dir / "v1.py"
+    v1_manifest = skill_dir / "v1.manifest.json"
+    assert v1_py.is_file()
+    assert v1_manifest.is_file()
+
+    # Exact SHA-256 match between v1.py on disk and v1.manifest.json.
+    manifest_data = json.loads(v1_manifest.read_text(encoding="utf-8"))
+    actual_sha = hashlib.sha256(v1_py.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+    assert manifest_data["script_filename"] == "v1.py"
+    assert manifest_data["script_sha256"] == actual_sha
+    assert manifest_data["manifest_sha256"]
+
+    # Direct execution of v1.py run() executes both commands and captures real output.
+    spec = importlib.util.spec_from_file_location("graduated_v1_mod", v1_py)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    direct_res = mod.run()
+    assert direct_res["success"] is True
+    assert direct_res["exit_code"] == 0
+    assert "git version" in direct_res["stdout"].lower()
+    assert "python" in direct_res["stdout"].lower()
+    assert len(direct_res["step_outputs"]) == 2
+    assert all(s["exit_code"] == 0 for s in direct_res["step_outputs"])
+
+    # Unmocked execution through the real SmartScriptRuntime runner.
+    ledger_path = repo / ".ops" / "capability_ledger.jsonl"
+    runtime = SmartScriptRuntime(store_dir=store_dir, ledger_path=ledger_path)
+    loaded_manifest, _mpath, loaded_script = runtime.store.load_manifest(skill_id, 1)
+    assert loaded_script == v1_py
+    ok, integrity_msg = loaded_manifest.verify_integrity(loaded_script)
+    assert ok is True, f"Integrity check failed: {integrity_msg}"
+
+    receipt = runtime.run(skill_id, inputs={}, repo_root=repo, ledger_path=ledger_path)
+    assert receipt.success is True, f"Runner failed: reason={receipt.fallback_reason} details={receipt.error_details}"
+    assert receipt.fallback_reason != "integrity_failed"
+    assert len(receipt.step_outputs) == 2
+
+    combined_stdout = "\n".join(
+        str(s.get("outputs", {}).get("stdout", "")) + str(s.get("stdout", ""))
+        for s in receipt.step_outputs
+    ).lower()
+    assert "git version" in combined_stdout
+    assert "python" in combined_stdout
+
+    # Real ledger event emitted for the graduated skill.
+    rows = [
+        json.loads(line)
+        for line in ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    skill_rows = [r for r in rows if r.get("capability_id") == skill_id]
+    emitted_states = {r.get("state") for r in skill_rows}
+    assert "invoked" in emitted_states
+    assert "executed" in emitted_states
+    assert "effective" in emitted_states
+    assert "verified" in emitted_states

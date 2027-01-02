@@ -20,11 +20,13 @@ Design invariants (Issue #4826, Epic #4824):
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import json
 import os
 import re
+import shlex
 import tempfile
 import time
 import uuid
@@ -39,6 +41,10 @@ from fractalpus.budget.ledger import (
     OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
 )
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.smartscripts.compiler import (
+    SmartScriptManifest,
+    SmartScriptStep,
+)
 from fractalpus.smartscripts.crystallizer_shadow_cell import (
     verify_and_persist_shadow_receipt,
 )
@@ -1006,6 +1012,289 @@ def _normalize_draft_step_for_shadow(raw: Any, index: int) -> Any:
     return data
 
 
+def _extract_step_argv(raw: Any) -> list[str]:
+    """Extract an explicit argv list from a draft/motif step without invoking a shell."""
+    if not isinstance(raw, Mapping):
+        return []
+    params = raw.get("params")
+    if isinstance(params, Mapping):
+        raw_argv = params.get("argv")
+        if isinstance(raw_argv, (list, tuple)) and raw_argv:
+            cleaned = [str(x) for x in raw_argv if str(x).strip()]
+            if cleaned:
+                return cleaned
+        raw_cmd = params.get("command")
+        if isinstance(raw_cmd, str) and raw_cmd.strip():
+            return _split_command_tokens(raw_cmd)
+    top_cmd = raw.get("command")
+    if isinstance(top_cmd, str) and top_cmd.strip():
+        return _split_command_tokens(top_cmd)
+    action = raw.get("action")
+    if isinstance(action, str) and action.strip() and any(ch.isspace() for ch in action.strip()):
+        return _split_command_tokens(action)
+    return []
+
+
+def _split_command_tokens(command: str) -> list[str]:
+    """Split a command string into argv tokens cleanly across OSes."""
+    text = str(command or "").strip()
+    if not text:
+        return []
+    try:
+        parts = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        parts = text.split()
+    out: list[str] = []
+    for part in parts:
+        p = part.strip()
+        if len(p) >= 2 and p[0] == p[-1] and p[0] in {"'", '"'}:
+            p = p[1:-1]
+        if p:
+            out.append(p)
+    return out
+
+
+def _compile_manifest_steps(raw_steps: Sequence[Any]) -> list[SmartScriptStep]:
+    """Convert raw draft/motif steps into canonical ``SmartScriptStep`` objects."""
+    compiled: list[SmartScriptStep] = []
+    for idx, raw in enumerate(raw_steps):
+        if isinstance(raw, SmartScriptStep):
+            compiled.append(raw)
+            continue
+        if isinstance(raw, str):
+            argv = _split_command_tokens(raw)
+            compiled.append(
+                SmartScriptStep(
+                    step_index=idx,
+                    step_kind="shell",
+                    modality="cli",
+                    action=raw.strip() or f"step_{idx}",
+                    params={"argv": argv} if argv else {},
+                )
+            )
+            continue
+        if not isinstance(raw, Mapping):
+            continue
+        raw_kind = str(raw.get("step_kind") or raw.get("kind") or "shell").strip().lower()
+        step_kind = "shell" if raw_kind == "shell_command" else raw_kind
+        modality = str(raw.get("modality") or ("cli" if step_kind == "shell" else "python")).strip()
+        action = str(raw.get("action") or raw.get("command") or step_kind).strip()
+        raw_params = raw.get("params")
+        params = dict(raw_params) if isinstance(raw_params, Mapping) else {}
+        if step_kind == "shell" and not params.get("argv"):
+            argv = _extract_step_argv(raw)
+            if argv:
+                params["argv"] = argv
+        step_index_raw = raw.get("step_index")
+        step_index = int(step_index_raw) if isinstance(step_index_raw, int) and not isinstance(step_index_raw, bool) else idx
+        compiled.append(
+            SmartScriptStep(
+                step_index=step_index,
+                step_kind=step_kind,
+                modality=modality,
+                action=action,
+                params=params,
+            )
+        )
+    return compiled
+
+
+def _generate_executable_v1_script(
+    *,
+    skill_id: str,
+    version: int,
+    steps: Sequence[SmartScriptStep],
+) -> str:
+    """Emit a real, standalone stdlib executable SmartScript v2 ``v1.py`` module."""
+    step_dicts = [s.to_dict() for s in steps]
+    step_specs: list[dict[str, Any]] = []
+    for s in steps:
+        argv = _extract_step_argv(s.to_dict())
+        step_specs.append(
+            {
+                "step_index": int(s.step_index),
+                "step_kind": str(s.step_kind),
+                "action": str(s.action),
+                "argv": argv,
+            }
+        )
+    lines = [
+        f'"""Auto-graduated executable SmartScript v2: {skill_id} (v{int(version)})."""',
+        "",
+        "from __future__ import annotations",
+        "",
+        "import json",
+        "import subprocess",
+        "import sys",
+        "from collections.abc import Mapping",
+        "from pathlib import Path",
+        "from typing import Any",
+        "",
+        f"SKILL_ID: str = {skill_id!r}",
+        f"VERSION: int = {int(version)}",
+        f"COMPILER_ABI: str = {'smartscripts.v2'!r}",
+        f"STEPS: list[dict[str, Any]] = {step_dicts!r}",
+        f"STEP_SPECS: list[dict[str, Any]] = {step_specs!r}",
+        "",
+        "",
+        "def run(",
+        "    inputs: Mapping[str, Any] | None = None,",
+        "    *,",
+        "    cwd: str | Path | None = None,",
+        "    timeout_sec: float = 60.0,",
+        ") -> dict[str, Any]:",
+        '    """Execute each crystallized step sequentially with shell=False and fail closed."""',
+        "    _ = inputs",
+        "    target_cwd = str(Path(cwd) if cwd is not None else Path.cwd())",
+        "    kwargs: dict[str, Any] = {",
+        '        "cwd": target_cwd,',
+        '        "capture_output": True,',
+        '        "text": True,',
+        '        "shell": False,',
+        '        "timeout": max(0.1, float(timeout_sec)),',
+        "    }",
+        '    if sys.platform == "win32":',
+        '        kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))',
+        "",
+        "    step_outputs: list[dict[str, Any]] = []",
+        "    stdout_parts: list[str] = []",
+        "    stderr_parts: list[str] = []",
+        "    for spec in STEP_SPECS:",
+        '        step_index = int(spec["step_index"])',
+        '        step_kind = str(spec["step_kind"])',
+        '        argv = [str(tok) for tok in (spec.get("argv") or []) if str(tok).strip()]',
+        "        if not argv:",
+        '            if step_kind == "shell":',
+        '                err_msg = f"step {step_index} missing executable argv"',
+        "                stderr_parts.append(err_msg)",
+        "                step_outputs.append({",
+        '                    "step_index": step_index,',
+        '                    "step_kind": step_kind,',
+        '                    "argv": [],',
+        '                    "exit_code": -1,',
+        '                    "stdout": "",',
+        '                    "stderr": err_msg,',
+        '                    "succeeded": False,',
+        "                })",
+        "                return {",
+        '                    "skill_id": SKILL_ID,',
+        '                    "version": VERSION,',
+        '                    "success": False,',
+        '                    "exit_code": -1,',
+        '                    "failed_step_index": step_index,',
+        '                    "step_outputs": step_outputs,',
+        '                    "stdout": "".join(stdout_parts),',
+        '                    "stderr": "\\n".join(stderr_parts),',
+        "                }",
+        "            step_outputs.append({",
+        '                "step_index": step_index,',
+        '                "step_kind": step_kind,',
+        '                "argv": [],',
+        '                "exit_code": 0,',
+        '                "stdout": "",',
+        '                "stderr": "",',
+        '                "skipped": True,',
+        '                "succeeded": True,',
+        "            })",
+        "            continue",
+        "        try:",
+        "            proc = subprocess.run(argv, check=False, **kwargs)",
+        "            rc = int(proc.returncode)",
+        '            out = proc.stdout or ""',
+        '            err = proc.stderr or ""',
+        "        except (OSError, subprocess.TimeoutExpired) as exc:",
+        "            rc = -1",
+        '            out = ""',
+        '            err = f"{type(exc).__name__}: {exc}"',
+        "        if out:",
+        "            stdout_parts.append(out)",
+        "        if err:",
+        "            stderr_parts.append(err)",
+        "        step_outputs.append({",
+        '            "step_index": step_index,',
+        '            "step_kind": step_kind,',
+        '            "argv": argv,',
+        '            "exit_code": rc,',
+        '            "stdout": out,',
+        '            "stderr": err,',
+        '            "succeeded": rc == 0,',
+        "        })",
+        "        if rc != 0:",
+        "            return {",
+        '                "skill_id": SKILL_ID,',
+        '                "version": VERSION,',
+        '                "success": False,',
+        '                "exit_code": rc,',
+        '                "failed_step_index": step_index,',
+        '                "step_outputs": step_outputs,',
+        '                "stdout": "".join(stdout_parts),',
+        '                "stderr": "".join(stderr_parts),',
+        "            }",
+        "",
+        "    return {",
+        '        "skill_id": SKILL_ID,',
+        '        "version": VERSION,',
+        '        "success": True,',
+        '        "exit_code": 0,',
+        '        "failed_step_index": None,',
+        '        "step_outputs": step_outputs,',
+        '        "stdout": "".join(stdout_parts),',
+        '        "stderr": "".join(stderr_parts),',
+        "    }",
+        "",
+        "",
+        "def main() -> int:",
+        "    result = run()",
+        '    if result.get("stdout"):',
+        '        sys.stdout.write(str(result["stdout"]))',
+        '    if result.get("stderr"):',
+        '        sys.stderr.write(str(result["stderr"]))',
+        "    sys.stdout.write(",
+        '        json.dumps({"skill_id": SKILL_ID, "version": VERSION, "exit_code": result["exit_code"], "success": result["success"]}) + "\\n"',
+        "    )",
+        '    return int(result["exit_code"])',
+        "",
+        "",
+        'if __name__ == "__main__":',
+        "    raise SystemExit(main())",
+        "",
+    ]
+    source = "\n".join(lines)
+    ast.parse(source)
+    return source
+
+
+def _build_sealed_v1_manifest(
+    *,
+    skill_id: str,
+    workflow_name: str,
+    steps: Sequence[SmartScriptStep],
+    script_src: str,
+    provenance: str,
+    now_iso: str,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> tuple[SmartScriptManifest, dict[str, Any], str]:
+    """Construct a SHA-256-sealed ``SmartScriptManifest`` pointing to ``v1.py``."""
+    script_sha = _sha256_text(script_src)
+    manifest = SmartScriptManifest(
+        skill_id=skill_id,
+        workflow_name=workflow_name,
+        version=1,
+        steps=list(steps),
+        provenance=provenance,
+        compiled_at_utc=now_iso,
+        script_filename="v1.py",
+        script_sha256=script_sha,
+    )
+    manifest.manifest_sha256 = manifest.compute_sha256()
+    payload = manifest.to_dict()
+    payload["sha256"] = script_sha
+    payload["created_at_utc"] = now_iso
+    if extra_meta:
+        payload.update(dict(extra_meta))
+    return manifest, payload, script_sha
+
+
 def _ingest_reflex_drafts(
     repo_root: Path,
     *,
@@ -1165,36 +1454,37 @@ def _ingest_reflex_drafts(
             )
             continue
 
-        script_src = (
-            f'"""Auto-graduated SmartScript from reflex draft {skill_id}."""\n'
-            "from __future__ import annotations\n\n"
-            f"SKILL_ID: str = {skill_id!r}\n"
-            f"STEPS = {list(raw_steps)!r}\n"
+        compiled_steps = _compile_manifest_steps(raw_steps)
+        script_src = _generate_executable_v1_script(
+            skill_id=skill_id,
+            version=1,
+            steps=compiled_steps,
         )
-        script_sha = _sha256_text(script_src)
-        manifest_path = skill_dir / "manifest.json"
-        script_path = skill_dir / "script.py"
         now_iso = _utc_iso()
-        manifest_payload: dict[str, Any] = {
-            "schema_version": "smartscript.v2",
-            "skill_id": skill_id,
-            "version": 1,
-            "workflow_name": str(raw_draft.get("workflow_name") or skill_id),
-            "script_sha256": script_sha,
-            "sha256": script_sha,
-            "steps": list(raw_steps),
-            "provenance": PROVENANCE_LIVE,
-            "source_kind": "reflex_draft_shadow_verified",
-            "source_draft": draft_path.name,
-            "shadow_receipt_path": decision.receipt_path,
-            "shadow_receipt_digest": decision.receipt_digest,
-            "created_at_utc": now_iso,
-        }
+        _manifest_obj, manifest_payload, script_sha = _build_sealed_v1_manifest(
+            skill_id=skill_id,
+            workflow_name=str(raw_draft.get("workflow_name") or skill_id),
+            steps=compiled_steps,
+            script_src=script_src,
+            provenance=PROVENANCE_LIVE,
+            now_iso=now_iso,
+            extra_meta={
+                "source_kind": "reflex_draft_shadow_verified",
+                "source_draft": draft_path.name,
+                "shadow_receipt_path": decision.receipt_path,
+                "shadow_receipt_digest": decision.receipt_digest,
+            },
+        )
+        manifest_path = skill_dir / "manifest.json"
+        v1_manifest_path = skill_dir / "v1.manifest.json"
+        script_path = skill_dir / "v1.py"
+        legacy_script_path = skill_dir / "script.py"
         if not dry_run:
             skill_dir.mkdir(parents=True, exist_ok=True)
-            script_path.write_text(script_src, encoding="utf-8")
+            script_path.write_text(script_src, encoding="utf-8", newline="\n")
+            legacy_script_path.write_text(script_src, encoding="utf-8", newline="\n")
             _atomic_write_json(manifest_path, manifest_payload)
-            _atomic_write_json(skill_dir / "v1.manifest.json", manifest_payload)
+            _atomic_write_json(v1_manifest_path, manifest_payload)
             _atomic_write_json(
                 skill_dir / "health.json",
                 {
@@ -1447,22 +1737,26 @@ def _process_repo(
                         if isinstance(motif, Mapping)
                         else getattr(motif, "steps", ())
                     ) or ()
-                    script_src = (
-                        f"# Auto-crystallized SmartScript {skill_id}\n"
-                        f"STEPS = {list(steps)!r}\n"
+                    compiled_steps = _compile_manifest_steps(list(steps))
+                    script_src = _generate_executable_v1_script(
+                        skill_id=skill_id,
+                        version=1,
+                        steps=compiled_steps,
                     )
-                    script_sha = _sha256_text(script_src)
+                    now_iso = _utc_iso()
+                    _manifest_obj, manifest_payload, script_sha = _build_sealed_v1_manifest(
+                        skill_id=skill_id,
+                        workflow_name=skill_id,
+                        steps=compiled_steps,
+                        script_src=script_src,
+                        provenance="live_execution",
+                        now_iso=now_iso,
+                        extra_meta={"motif_sha256": motif_sha},
+                    )
                     manifest_path = skill_dir / "manifest.json"
-                    script_path = skill_dir / "script.py"
-                    manifest_payload = {
-                        "schema_version": "smartscript.v2",
-                        "skill_id": skill_id,
-                        "motif_sha256": motif_sha,
-                        "script_sha256": script_sha,
-                        "sha256": script_sha,
-                        "steps": list(steps),
-                        "created_at_utc": _utc_iso(),
-                    }
+                    v1_manifest_path = skill_dir / "v1.manifest.json"
+                    script_path = skill_dir / "v1.py"
+                    legacy_script_path = skill_dir / "script.py"
                     if not dry_run:
                         # Gate check runs before writing pack artifacts so rejected motifs leave zero files.
                         pre_decision = verify_and_persist_shadow_receipt(
@@ -1484,8 +1778,10 @@ def _process_repo(
                             )
                             continue
                         skill_dir.mkdir(parents=True, exist_ok=True)
-                        script_path.write_text(script_src, encoding="utf-8")
+                        script_path.write_text(script_src, encoding="utf-8", newline="\n")
+                        legacy_script_path.write_text(script_src, encoding="utf-8", newline="\n")
                         _atomic_write_json(manifest_path, manifest_payload)
+                        _atomic_write_json(v1_manifest_path, manifest_payload)
                         _atomic_write_json(
                             skill_dir / "health.json",
                             {

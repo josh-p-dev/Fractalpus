@@ -13,6 +13,8 @@ priv struct SgThresholds {
     red_compactions: u64,
     yellow_turns: u64,
     red_turns: u64,
+    yellow_age_hours: f64,
+    red_age_hours: f64,
     yellow_context_pct: f64,
     red_context_pct: f64,
     context_window_tokens: f64,
@@ -29,6 +31,7 @@ priv struct SgPersistedState {
     max_steps: u64,
     max_transcript_bytes: u64,
     max_compactions: u64,
+    started_at_epoch_s: f64,
     transcript_path: str,
     transcript_fingerprint: str,
     transcript_offset: u64,
@@ -39,24 +42,27 @@ priv struct SgPersistedState {
     transcript_has_token_total: bool,
     transcript_latest_token_total: u64,
     transcript_checkpoint_steps: Vec<str>,
+    transcript_unreadable: bool,
     zone: str,
     reasons: Vec<str>,
 }
 
 priv fn sg_default_thresholds() -> SgThresholds {
     SgThresholds {
-        yellow_steps: 900,
-        red_steps: 1050,
-        yellow_transcript_mb: 4.0,
-        red_transcript_mb: 8.0,
-        yellow_compactions: 2,
-        red_compactions: 3,
-        yellow_turns: 600,
-        red_turns: 800,
-        yellow_context_pct: 0.75,
-        red_context_pct: 0.85,
+        yellow_steps: 450,
+        red_steps: 700,
+        yellow_transcript_mb: 1.2,
+        red_transcript_mb: 2.0,
+        yellow_compactions: 1,
+        red_compactions: 1,
+        yellow_turns: 180,
+        red_turns: 280,
+        yellow_age_hours: 1.5,
+        red_age_hours: 2.5,
+        yellow_context_pct: 0.55,
+        red_context_pct: 0.70,
         context_window_tokens: 1000000.0,
-        context_first_when_tokens_present: true,
+        context_first_when_tokens_present: false,
     }
 }
 
@@ -65,6 +71,7 @@ priv fn sg_empty_persisted_state() -> SgPersistedState {
         max_steps: 0,
         max_transcript_bytes: 0,
         max_compactions: 0,
+        started_at_epoch_s: 0.0,
         transcript_path: "",
         transcript_fingerprint: "",
         transcript_offset: 0,
@@ -75,6 +82,7 @@ priv fn sg_empty_persisted_state() -> SgPersistedState {
         transcript_has_token_total: false,
         transcript_latest_token_total: 0,
         transcript_checkpoint_steps: [],
+        transcript_unreadable: false,
         zone: "green",
         reasons: [],
     }
@@ -199,6 +207,12 @@ priv fn sg_apply_budget_object(mut th: SgThresholds, obj: std.json.Value) {
     if obj.get_view("red_turns") is .Some(v) {
         if sg_val_as_nonneg_u64(v) is .Some(u) { th.red_turns = u }
     }
+    if obj.get_view("yellow_age_hours") is .Some(v) {
+        if sg_val_as_nonneg_f64(v) is .Some(f) { th.yellow_age_hours = f }
+    }
+    if obj.get_view("red_age_hours") is .Some(v) {
+        if sg_val_as_nonneg_f64(v) is .Some(f) { th.red_age_hours = f }
+    }
     if obj.get_view("yellow_context_pct") is .Some(v) {
         if sg_val_as_nonneg_f64(v) is .Some(f) { th.yellow_context_pct = f }
     }
@@ -314,6 +328,37 @@ priv fn sg_extract_step_count(root: std.SecureMap<str, std.json.Value>) -> u64 {
         }
     }
     best
+}
+
+priv fn sg_extract_age_hours_hint(root: std.SecureMap<str, std.json.Value>) -> f64 {
+    let keys = ["age_hours", "ageHours", "shift_age_hours"]
+    let best: f64 = 0.0
+    for k in keys {
+        if root.get_view_str(k) is .Some(v) {
+            if sg_val_as_nonneg_f64(v) is .Some(f) {
+                if f > best { best = f }
+            }
+        }
+    }
+    best
+}
+
+priv fn sg_now_epoch_s() -> f64 needs { std.sys.Clock } {
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    if wall_ns > 0 {
+        wall_ns.to_f64() / 1000000000.0
+    } else {
+        0.0
+    }
+}
+
+priv fn sg_compute_age_hours(started_at_epoch_s: f64, now_epoch_s: f64, age_hint: f64) -> f64 {
+    let from_clock: f64 = if started_at_epoch_s > 0.0 && now_epoch_s > started_at_epoch_s {
+        (now_epoch_s - started_at_epoch_s) / 3600.0
+    } else {
+        0.0
+    }
+    if age_hint > from_clock { age_hint } else { from_clock }
 }
 
 priv fn sg_find_transcript_path(
@@ -480,15 +525,25 @@ priv fn sg_count_record(
 }
 
 priv fn sg_inspect_transcript(path: str, mut st: SgPersistedState) needs { std.sys.Fs, std.sys.Random } {
-    if path.is_empty() { return }
+    if path.is_empty() {
+        st.transcript_unreadable = true
+        return
+    }
     let size_bytes: u64 = try {
         std.sys.Fs.lstat(path)?.len
     } catch {
         std.sys.IoError { kind, .. } => {
-            if !(kind is .Invalid) { return }
-            try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => { return } }
+            if !(kind is .Invalid) {
+                st.transcript_unreadable = true
+                return
+            }
+            try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => {
+                st.transcript_unreadable = true
+                return
+            } }
         }
     }
+    st.transcript_unreadable = false
     st.max_transcript_bytes = sg_max_u64(st.max_transcript_bytes, size_bytes)
     let digest = SG_FP_SEED
     let offset = st.transcript_offset
@@ -618,6 +673,7 @@ priv fn sg_eval_zone_pure(
     stats: SgPersistedState,
     th: SgThresholds,
     level: str,
+    age_hours: f64,
 ) -> SgEvalResult {
     let red_reasons: Vec<str> = []
     let yellow_reasons: Vec<str> = []
@@ -629,6 +685,8 @@ priv fn sg_eval_zone_pure(
     }
     let has_real_turns = real_turns > 0
 
+    // Union evaluation: never short-circuit steps/turns/transcript_mb/age_hours
+    // when token totals are present.
     if has_real_turns {
         if real_turns >= th.red_turns {
             red_reasons.push("turns=${topo_u64_to_str(real_turns)} >= ${topo_u64_to_str(th.red_turns)}")
@@ -670,6 +728,12 @@ priv fn sg_eval_zone_pure(
         yellow_reasons.push("transcript=${sg_format_mb_tenths(size_bytes)}MB >= ${sg_format_f64_tenths(th.yellow_transcript_mb)}MB")
     }
 
+    if th.red_age_hours > 0.0 && age_hours >= th.red_age_hours {
+        red_reasons.push("age=${sg_format_f64_tenths(age_hours)}h >= ${sg_format_f64_tenths(th.red_age_hours)}h")
+    } else if th.yellow_age_hours > 0.0 && age_hours >= th.yellow_age_hours {
+        yellow_reasons.push("age=${sg_format_f64_tenths(age_hours)}h >= ${sg_format_f64_tenths(th.yellow_age_hours)}h")
+    }
+
     if compactions >= th.red_compactions {
         red_reasons.push("compactions=${topo_u64_to_str(compactions)} >= ${topo_u64_to_str(th.red_compactions)}")
     } else if (level == "L0" || level == "L1") && compactions >= th.yellow_compactions {
@@ -685,6 +749,13 @@ priv fn sg_eval_zone_pure(
     if !yellow_reasons.is_empty() {
         return SgEvalResult { zone: "yellow", reasons: yellow_reasons, level: level.clone() }
     }
+    if stats.transcript_unreadable || stats.transcript_path.is_empty() {
+        return SgEvalResult {
+            zone: "unknown",
+            reasons: ["transcript_missing_or_unreadable"],
+            level: level.clone(),
+        }
+    }
     SgEvalResult { zone: "green", reasons: [], level: level.clone() }
 }
 
@@ -698,7 +769,7 @@ priv fn sg_valid_state_entry(entry: std.json.Value) -> bool {
         if entry.get_view(key) is .Some(_) {
             // Python stores a zone, not a caller tier, in "level".
             let zone = ascii_lower(val_get_str(entry, key).trim())
-            if zone != "red" && zone != "yellow" && zone != "green" { return false }
+            if zone != "red" && zone != "yellow" && zone != "green" && zone != "unknown" { return false }
             has_required = true
         }
     }
@@ -726,6 +797,11 @@ priv fn sg_parse_persisted_entry(entry: std.json.Value) -> SgPersistedState {
     st.max_steps = sg_state_counter(entry, "max_steps")
     st.max_transcript_bytes = sg_state_counter(entry, "max_transcript_bytes")
     st.max_compactions = sg_max_u64(sg_state_counter(entry, "max_compactions"), sg_state_counter(entry, "compactions"))
+    if entry.get_view("started_at_epoch_s") is .Some(v) {
+        if sg_val_as_nonneg_f64(v) is .Some(f) {
+            st.started_at_epoch_s = f
+        }
+    }
     st.transcript_offset = sg_state_counter(entry, "transcript_offset")
     st.transcript_compactions = sg_state_counter(entry, "transcript_compactions")
     st.transcript_planner_responses = sg_state_counter(entry, "transcript_planner_responses")
@@ -769,7 +845,7 @@ priv fn sg_push_strings(mut out: std.bytes.Bytes, items: Vec<str>) {
 // metadata. Only fields owned by this update are replaced.
 priv fn sg_push_state_extras(mut out: std.bytes.Bytes, entry: std.json.Value) {
     let replaced: Vec<str> = [
-        "max_steps", "max_transcript_bytes", "max_compactions", "transcript_offset",
+        "max_steps", "max_transcript_bytes", "max_compactions", "started_at_epoch_s", "transcript_offset",
         "transcript_compactions", "transcript_planner_responses", "transcript_user_inputs",
         "transcript_total_text_bytes", "transcript_latest_token_total", "transcript_path",
         "transcript_has_token_total", "transcript_checkpoint_steps", "transcript_fingerprint", "zone", "reasons",
@@ -805,6 +881,8 @@ priv fn sg_encode_state_entry(
     out.push_u64(st.max_transcript_bytes)
     out.push_str(",\"max_compactions\":")
     out.push_u64(st.max_compactions)
+    out.push_str(",\"started_at_epoch_s\":")
+    out.push_str(std.json.encode(st.started_at_epoch_s))
     out.push_str(",\"transcript_offset\":")
     out.push_u64(st.transcript_offset)
     out.push_str(",\"transcript_compactions\":")
@@ -1064,6 +1142,7 @@ priv fn sg_clone_persisted(s: SgPersistedState) -> SgPersistedState {
         max_steps: s.max_steps,
         max_transcript_bytes: s.max_transcript_bytes,
         max_compactions: s.max_compactions,
+        started_at_epoch_s: s.started_at_epoch_s,
         transcript_path: s.transcript_path.clone(),
         transcript_fingerprint: s.transcript_fingerprint.clone(),
         transcript_offset: s.transcript_offset,
@@ -1074,6 +1153,7 @@ priv fn sg_clone_persisted(s: SgPersistedState) -> SgPersistedState {
         transcript_has_token_total: s.transcript_has_token_total,
         transcript_latest_token_total: s.transcript_latest_token_total,
         transcript_checkpoint_steps: steps_cp,
+        transcript_unreadable: s.transcript_unreadable,
         zone: s.zone.clone(),
         reasons: reasons_cp,
     }
@@ -1083,6 +1163,9 @@ priv fn sg_merge_persisted_high_water(mut dst: SgPersistedState, src: SgPersiste
     dst.max_steps = sg_max_u64(dst.max_steps, src.max_steps)
     dst.max_transcript_bytes = sg_max_u64(dst.max_transcript_bytes, src.max_transcript_bytes)
     dst.max_compactions = sg_max_u64(dst.max_compactions, src.max_compactions)
+    if src.started_at_epoch_s > 0.0 && (dst.started_at_epoch_s <= 0.0 || src.started_at_epoch_s < dst.started_at_epoch_s) {
+        dst.started_at_epoch_s = src.started_at_epoch_s
+    }
     if sg_zone_rank(src.zone) > sg_zone_rank(dst.zone) {
         dst.zone = src.zone.clone()
         dst.reasons = []
@@ -1145,7 +1228,7 @@ priv fn sg_sync_mirror_state(
     merged: SgPersistedState,
     th: SgThresholds,
     level: str,
-) -> SgMirrorSyncResult needs { std.sys.Fs, std.sys.Random } {
+) -> SgMirrorSyncResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let state_path = join_path(fallback_dir, "$fallback_stem.json")
     // Pass target path directly: try_lock_path computes <dir>/.<fallback_stem>.lock.
     let lock_target = join_path(fallback_dir, fallback_stem)
@@ -1195,8 +1278,9 @@ priv fn sg_sync_mirror_state(
         if m.get_view_str(cid_key) is .Some(ev) {
             sg_merge_persisted_high_water(mut final_state, sg_parse_persisted_entry(ev))
             // A newer writer can have different thresholds or a different role.
+            let mirror_age = sg_compute_age_hours(final_state.started_at_epoch_s, sg_now_epoch_s(), 0.0)
             let raised = sg_eval_zone_pure(final_state.max_steps, final_state.max_transcript_bytes,
-                final_state.max_compactions, final_state, th, level)
+                final_state.max_compactions, final_state, th, level, mirror_age)
             if sg_zone_rank(raised.zone) > sg_zone_rank(final_state.zone) {
                 final_state.zone = raised.zone
                 final_state.reasons = raised.reasons
@@ -1220,7 +1304,7 @@ priv fn sg_finish_with_mirror(
     move result: SgEvalResult,
     updated_state: SgPersistedState,
     th: SgThresholds,
-) -> SgEvalResult needs { std.sys.Fs, std.sys.Random } {
+) -> SgEvalResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let saved: SgPersistedState = match sg_sync_mirror_state(fallback_dir, fallback_stem, safe, updated_state, th, result.level) {
         .Synced(s) => s
         .LockBusy => {
@@ -1255,7 +1339,8 @@ priv fn sg_update_state_body_full(
     eff_level: str,
     post_compact: bool,
     mirror_seed: SgPersistedState,
-) -> (SgEvalResult, SgPersistedState) needs { std.sys.Fs, std.sys.Random } {
+    age_hint: f64,
+) -> (SgEvalResult, SgPersistedState) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let existing_root: Option<std.SecureMap<str, std.json.Value>> = .None
     let exists = try {
         std.sys.Fs.exists(state_path)?
@@ -1301,11 +1386,16 @@ priv fn sg_update_state_body_full(
 
     sg_inspect_transcript(tr_path, mut prev)
     prev.max_steps = sg_max_u64(steps, prev.max_steps)
+    let now_s = sg_now_epoch_s()
+    if prev.started_at_epoch_s <= 0.0 && now_s > 0.0 {
+        prev.started_at_epoch_s = now_s
+    }
+    let eff_age = sg_compute_age_hours(prev.started_at_epoch_s, now_s, age_hint)
     if post_compact {
         prev.max_compactions = sg_sat_add_u64(prev.max_compactions, 1)
     }
     prev.max_compactions = sg_max_u64(prev.transcript_compactions, prev.max_compactions)
-    let evaluated = sg_eval_zone_pure(prev.max_steps, prev.max_transcript_bytes, prev.max_compactions, prev, th, eff_level)
+    let evaluated = sg_eval_zone_pure(prev.max_steps, prev.max_transcript_bytes, prev.max_compactions, prev, th, eff_level, eff_age)
     let final_zone = evaluated.zone.clone()
     let final_reasons: Vec<str> = []
     for r in evaluated.reasons {
@@ -1342,7 +1432,7 @@ priv fn sg_eval_with_state(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
     level: str,
-) -> SgEvalResult needs { std.sys.Fs, std.sys.Random } {
+) -> SgEvalResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let norm_level = topo_normalize_level(level)
     let eff_level = if norm_level.is_empty() { "L0" } else { norm_level }
     // A directory change must not split one conversation's budgets or
@@ -1353,6 +1443,7 @@ priv fn sg_eval_with_state(
     }
     let th = sg_load_thresholds(repo, eff_level)
     let steps = sg_extract_step_count(root)
+    let age_hint = sg_extract_age_hours_hint(root)
     let tr_path = sg_find_transcript_path(root, event.artifact_dir)
 
     // Python keys the shared artifact by the original CID. Only the native
@@ -1378,7 +1469,7 @@ priv fn sg_eval_with_state(
         } else {
             stats.transcript_compactions
         }
-        return sg_eval_zone_pure(steps, stats.max_transcript_bytes, cur_comp, stats, th, eff_level)
+        return sg_eval_zone_pure(steps, stats.max_transcript_bytes, cur_comp, stats, th, eff_level, age_hint)
     }
 
     let state_dir = if event.artifact_dir.is_empty() { fallback_dir.clone() } else { join_path(event.artifact_dir, "scratch") }
@@ -1404,7 +1495,7 @@ priv fn sg_eval_with_state(
         }
     }
 
-    let (result, updated_state) = sg_eval_at_with_state(state_dir, stem, cid_key, steps, tr_path, th, eff_level, event.post_compact, mirror_seed)
+    let (result, updated_state) = sg_eval_at_with_state(state_dir, stem, cid_key, steps, tr_path, th, eff_level, event.post_compact, mirror_seed, age_hint)
     if has_mirror {
         return sg_finish_with_mirror(fallback_dir, fallback_stem, safe, move result, updated_state, th)
     }
@@ -1421,13 +1512,19 @@ priv fn sg_eval_at_with_state(
     eff_level: str,
     post_compact: bool,
     mirror_seed: SgPersistedState,
-) -> (SgEvalResult, SgPersistedState) needs { std.sys.Fs, std.sys.Random } {
+    age_hint: f64,
+) -> (SgEvalResult, SgPersistedState) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let state_path = join_path(state_dir, "$stem.json")
     // Pass target path directly: try_lock_path computes <dir>/.<leaf>.lock.
     let lock_target = if stem == ".fractalpus_shift_state" { state_path } else { join_path(state_dir, stem) }
     let fallback_state = sg_clone_persisted(mirror_seed)
     sg_inspect_transcript(tr_path, mut fallback_state)
     fallback_state.max_steps = sg_max_u64(steps, fallback_state.max_steps)
+    let fb_now_s = sg_now_epoch_s()
+    if fallback_state.started_at_epoch_s <= 0.0 && fb_now_s > 0.0 {
+        fallback_state.started_at_epoch_s = fb_now_s
+    }
+    let fb_age = sg_compute_age_hours(fallback_state.started_at_epoch_s, fb_now_s, age_hint)
     if post_compact {
         fallback_state.max_compactions = sg_sat_add_u64(fallback_state.max_compactions, 1)
     }
@@ -1439,6 +1536,7 @@ priv fn sg_eval_at_with_state(
         fallback_state,
         th,
         eff_level,
+        fb_age,
     )
     if sg_zone_rank(fb_eval.zone) >= sg_zone_rank(fallback_state.zone) {
         fallback_state.zone = fb_eval.zone.clone()
@@ -1454,7 +1552,7 @@ priv fn sg_eval_at_with_state(
 
     match sg_try_lock_with_retry(lock_target) {
         .Acquired(ml) => {
-            let res = sg_update_state_body_full(state_path, cid_key, steps, tr_path, th, eff_level, post_compact, mirror_seed)
+            let res = sg_update_state_body_full(state_path, cid_key, steps, tr_path, th, eff_level, post_compact, mirror_seed, age_hint)
             release_inbox_lock(move ml)
             res
         }
@@ -2003,6 +2101,9 @@ priv fn sg_format_banner(res: SgEvalResult) -> str {
     if res.zone == "yellow" {
         return "[SHIFT_STALENESS_YELLOW] YELLOW — PREPARE SHIFT HANDOFF | level=${res.level} | ${reason_str}"
     }
+    if res.zone == "unknown" {
+        return "[SHIFT_STALENESS_UNKNOWN] UNKNOWN — TRANSCRIPT UNAVAILABLE | level=${res.level} | ${reason_str}"
+    }
     ""
 }
 
@@ -2010,7 +2111,7 @@ pub fn evaluate_staleness_pre_tool_with_banner(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
     level: str,
-) -> StalenessPreToolResult needs { std.sys.Fs, std.sys.Random } {
+) -> StalenessPreToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if event.has_conflicting_command_aliases {
         return StalenessPreToolResult {
             decision: deny_decision(
@@ -2062,7 +2163,7 @@ pub fn evaluate_staleness_pre_tool(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
     level: str,
-) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if event.has_conflicting_command_aliases {
         return deny_decision(
             "conflicting_command_aliases",
@@ -2123,7 +2224,7 @@ priv fn sg_resolve_level_from_bus_directory(event: HookEvent, fallback_level: st
 pub fn evaluate_staleness_banner(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
-) -> str needs { std.sys.Fs, std.sys.Random } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     evaluate_staleness_banner_for_level(root, event, sg_resolve_level_from_bus_directory(event, "L0"))
 }
 
@@ -2131,7 +2232,7 @@ priv fn evaluate_staleness_banner_for_level(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
     level: str,
-) -> str needs { std.sys.Fs, std.sys.Random } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let res = sg_eval_with_state(root, event, level)
     sg_format_banner(res)
 }

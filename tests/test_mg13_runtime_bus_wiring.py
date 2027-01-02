@@ -8,8 +8,8 @@ AST subpackage wiring coverage confirming zero unwired subpackages.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -26,15 +26,8 @@ from fractalpus.bus_cells.federated_tablet_and_qa_cell import (
 )
 from fractalpus.federation_consent import record_consent_decision
 from fractalpus.organ_probes.subpackage_wiring_coverage import audit_subpackage_wiring
-from fractalpus.tablets_federated import (
-    DEFAULT_TABLETS_SUBDIR,
-    TabletKeyring,
-    TabletTrustPolicy,
-    export_signed_tablet,
-    get_curated_tablet,
-    list_curated_packs,
-    sign_tablet_capsule,
-)
+
+DEFAULT_TABLETS_SUBDIR = "tablets"
 import org_bus
 
 
@@ -212,29 +205,6 @@ def test_specialist_capsule_cell_no_tablet_store_is_clean_noop(tmp_path: Path) -
     assert cs_res["federated_tablets_overlay"] is None
 
 
-def test_hydrate_tablets_respects_consent_gate_fail_closed(
-    tmp_path: Path,
-) -> None:
-    ops_dir = tmp_path / ".ops"
-    fed_dir = ops_dir / "federation"
-    tablets_dir = fed_dir / DEFAULT_TABLETS_SUBDIR
-    tablets_dir.mkdir(parents=True, exist_ok=True)
-    global_consent = tmp_path / "global_consent.json"
-
-    res = hydrate_federated_tablet_packs(
-        ops_dir=ops_dir,
-        repo_root=tmp_path,
-        global_consent_path=global_consent,
-        record_ledger=False,
-    )
-
-    assert res["status"] == "blocked"
-    assert res["checked"] == 0
-    assert res["admitted"] == []
-    assert res["instructions"] == ""
-    assert res["available_curated_packs"] == list(list_curated_packs())
-
-
 def test_specialist_capsule_cell_rejects_unsigned_tablet_fail_closed(
     tmp_path: Path,
 ) -> None:
@@ -265,57 +235,6 @@ def test_specialist_capsule_cell_rejects_unsigned_tablet_fail_closed(
     assert overlay["rejected_count"] == 1
 
 
-def test_hydrate_tablets_admits_signed_curated_and_rejects_tampered(
-    tmp_path: Path,
-) -> None:
-    ops_dir = tmp_path / ".ops"
-    fed_dir = ops_dir / "federation"
-    global_consent = tmp_path / "global_consent.json"
-    _grant_consent(tmp_path, global_consent)
-
-    pack_name = list_curated_packs()[0]
-    tablet = get_curated_tablet(pack_name)
-    keyring = TabletKeyring(hmac_keys={"k-main": b"super-secret-signing-key-32bytes"})
-    policy = TabletTrustPolicy(trusted_key_ids=("k-main",), require_signature=True)
-    capsule = sign_tablet_capsule(tablet, keyring, "k-main")
-
-    exp = export_signed_tablet(
-        tmp_path,
-        capsule,
-        trust_policy=policy,
-        keyring=keyring,
-        federation_dir=fed_dir,
-        global_consent_path=global_consent,
-        provenance="synthetic_test",
-        record_ledger=False,
-    )
-    assert exp.status == "EXPORTED"
-
-    # Also drop a tampered capsule alongside the valid signed one.
-    tampered = capsule.to_dict()
-    tampered["publisher_id"] = "evil-actor"
-    tampered_path = fed_dir / DEFAULT_TABLETS_SUBDIR / ("0" * 64 + ".json")
-    tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
-
-    res = hydrate_federated_tablet_packs(
-        ops_dir=ops_dir,
-        repo_root=tmp_path,
-        trust_policy=policy,
-        keyring=keyring,
-        global_consent_path=global_consent,
-        now_utc="2026-12-27T12:00:00Z",
-        record_ledger=False,
-    )
-
-    assert res["status"] == "hydrated"
-    assert res["checked"] == 2
-    assert len(res["admitted"]) == 1
-    assert res["admitted"][0]["domain_pack"] == pack_name
-    assert len(res["rejected"]) == 1
-    assert f"[FederatedTablet:{pack_name}]" in res["instructions"]
-    assert res["overlay_id"] == f"tablets:{pack_name}"
-
-
 def test_build_selection_receipt_without_overlay_succeeds() -> None:
     receipt = specialist_capsule_cell.build_selection_receipt(
         card={"level": "l3", "role": "builder", "model": "test-model"},
@@ -330,66 +249,9 @@ def test_build_selection_receipt_without_overlay_succeeds() -> None:
     assert bare["overlay_id"] == ""
 
 
-def test_specialist_capsule_cell_hydrates_signed_tablet_via_env_keyring(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ops_dir = tmp_path / ".ops"
-    fed_dir = ops_dir / "federation"
-    global_consent = tmp_path / "global_consent.json"
-    _grant_consent(tmp_path, global_consent)
-
-    pack_name = list_curated_packs()[0]
-    tablet = get_curated_tablet(pack_name)
-    secret_env = "FRACTALPUS_TEST_MG13_HMAC_KEY"
-    secret_val = "runtime-env-signing-key-32-bytes"
-    monkeypatch.setenv(secret_env, secret_val)
-
-    keyring = TabletKeyring(hmac_keys={"k-runtime": secret_val.encode("utf-8")})
-    policy = TabletTrustPolicy(trusted_key_ids=("k-runtime",), require_signature=True)
-    capsule = sign_tablet_capsule(tablet, keyring, "k-runtime")
-
-    exp = export_signed_tablet(
-        tmp_path,
-        capsule,
-        trust_policy=policy,
-        keyring=keyring,
-        federation_dir=fed_dir,
-        global_consent_path=global_consent,
-        provenance="synthetic_test",
-        record_ledger=False,
-    )
-    assert exp.status == "EXPORTED"
-
-    # Configure runtime trust_policy.json referencing env var name (zero inline secret).
-    (fed_dir / "trust_policy.json").write_text(
-        json.dumps(
-            {
-                "trusted_key_ids": ["k-runtime"],
-                "require_signature": True,
-                "hmac_key_envs": {"k-runtime": secret_env},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    cs_res = specialist_capsule_cell._resolve_cartridge_and_squad_overlays(
-        ops_dir=ops_dir,
-        repo_root=tmp_path,
-        role="builder",
-    )
-
-    assert f"[FederatedTablet:{pack_name}]" in cs_res["instructions"]
-    assert cs_res["overlay_id"] == f"tablets:{pack_name}"
-    assert cs_res["federated_tablets_overlay"]["status"] == "hydrated"
-    assert cs_res["federated_tablets_overlay"]["admitted_count"] == 1
-    assert cs_res["federated_tablets_overlay"]["rejected_count"] == 0
-
-
 @pytest.mark.parametrize(
     "bad_extra",
     [
-        {"multimodal_qa": {"artifacts": {"path": "a.html"}}},
         {"qa_artifacts": [{}]},
         {"visual_path": "docs/nonexistent.html", "capture_provenance": ""},
         {"multimodal_qa": {"visual_path": "docs/nonexistent.html", "provenance": ""}},

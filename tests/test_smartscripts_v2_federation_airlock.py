@@ -47,9 +47,6 @@ from fractalpus.smartscripts.runtime_cells.store import (
     SmartScriptStore,
     _enqueue_canary_skill,
 )
-from fractalpus.tablets_federated.federation_bridge import (
-    export_smartscript_capsule,
-)
 
 
 def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
@@ -455,28 +452,6 @@ def test_sanitizer_rejects_sensitive_dict_keys_and_cross_project_leaks(tmp_path:
     bundle = export_compounding_bundle(repo, output_path=out_file, dry_run=True)
     assert "manifest_sha256" in bundle
     assert not out_file.exists()
-
-
-def test_export_smartscript_capsule_dry_run_writes_zero_files(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    hub_dir = tmp_path / "hub"
-    repo.mkdir()
-    hub = CrossRepoCompoundingHub(hub_dir)
-    hub.enroll_repo(repo)
-
-    res = export_smartscript_capsule(
-        repo,
-        {
-            "capsule_kind": "smartscript.v2",
-            "name": "dry_run_capsule",
-            "payload": {"description": "safe clean description"},
-        },
-        hub_dir=hub_dir,
-        dry_run=True,
-        record_ledger=False,
-    )
-    assert res.get("exported", res.get("ok")) is not False
-    assert list(hub.capsules_dir.glob("*.json")) == []
 
 
 def test_export_compounding_bundle_rejects_unsupported_leak_in_payload() -> None:

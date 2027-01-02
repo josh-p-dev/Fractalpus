@@ -16,47 +16,99 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
-from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from fractalpus.strangler_cells.capability_discovery_helpers import (
-    BRIDGE_END,
+    BRIDGE_END,  # noqa: F401
     BRIDGE_START,
     CAPABILITY_CONTEXT_PACKET_MAX_CHARS,
-    HARNESS_BRIDGE_ALIASES as _HARNESS_BRIDGE_ALIASES,
-    MANAGED_BRIDGE_BODY as _MANAGED_BRIDGE_BODY,
-    NODE_EXTS as _NODE_EXTS,
-    NODE_MARKERS as _NODE_MARKERS,
-    OPS_GITIGNORE_PATTERNS as _OPS_GITIGNORE_PATTERNS,
-    PY_SCAN_SKIP_DIRS as _PY_SCAN_SKIP_DIRS,
-    PYTHON_MARKER_FILENAMES as FILENAME_TUPLE_PYPROJECT_TOML_REQUIREMENTS_TXT_SETUP_CFG_SETUP_P,
-    PYTHON_MARKERS as _PYTHON_MARKERS,
-    UNHEALTHY_CAP_STATUSES as _UNHEALTHY_CAP_STATUSES,
+    estimate_tokens,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    HARNESS_BRIDGE_ALIASES as _HARNESS_BRIDGE_ALIASES,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    MANAGED_BRIDGE_BODY as _MANAGED_BRIDGE_BODY,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    NODE_EXTS as _NODE_EXTS,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    NODE_MARKERS as _NODE_MARKERS,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    OPS_GITIGNORE_PATTERNS as _OPS_GITIGNORE_PATTERNS,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    PY_SCAN_SKIP_DIRS as _PY_SCAN_SKIP_DIRS,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    PYTHON_MARKER_FILENAMES as FILENAME_TUPLE_PYPROJECT_TOML_REQUIREMENTS_TXT_SETUP_CFG_SETUP_P,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    PYTHON_MARKERS as _PYTHON_MARKERS,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    UNHEALTHY_CAP_STATUSES as _UNHEALTHY_CAP_STATUSES,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     action_index_cache_key as _action_index_cache_key,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     assemble_capability_context_packet as _assemble_capability_context_packet,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     atomic_write_text as _atomic_write_text,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     bridge_target as _bridge_target,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     deep_merge_dicts as _deep_merge_dicts,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     discover_cli_commands as _discover_cli_commands_impl,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     discover_skills as _discover_skills_impl,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     discover_smartscripts as _discover_smartscripts_impl,
-    estimate_tokens,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     extract_prompt_description as _extract_prompt_description_impl,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     is_ops_gitignored as _is_ops_gitignored_impl,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     merge_managed_block as _merge_managed_block,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     parse_ledger_summary_tail as _parse_ledger_summary_tail_impl,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     render_capability_compass_from_catalog as _render_capability_compass_from_catalog,
-    render_managed_block as _render_managed_block,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
+    render_managed_block as _render_managed_block,  # noqa: F401
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     resolve_requested_harnesses as _resolve_requested_harnesses_impl,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     scan_repo_languages as _scan_repo_languages,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     summarize_capability_ledger_files as _summarize_capability_ledger_files_impl,
+)
+from fractalpus.strangler_cells.capability_discovery_helpers import (
     workflow_text_blob as _workflow_text_blob_impl,
 )
 from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
@@ -187,9 +239,6 @@ DEFAULT_BANNED_MODEL_SUBSTRINGS: tuple[str, ...] = (
     "flash-lite",
     "hydrogen",
 )
-
-BRIDGE_START = "<!-- FRACTALPUS:BRIDGE:START -->"
-BRIDGE_END = "<!-- FRACTALPUS:BRIDGE:END -->"
 
 _HARNESS_SPECS: dict[str, dict[str, Any]] = {
     "antigravity": {

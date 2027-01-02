@@ -243,9 +243,12 @@ def scan_repo_languages(
                                 found["go"] = True
                             if all(found.values()):
                                 return found
-                        elif depth < max_depth and name not in PY_SCAN_SKIP_DIRS:
-                            if entry.is_dir(follow_symlinks=False):
-                                queue.append((Path(entry.path), depth + 1))
+                        elif (
+                            depth < max_depth
+                            and name not in PY_SCAN_SKIP_DIRS
+                            and entry.is_dir(follow_symlinks=False)
+                        ):
+                            queue.append((Path(entry.path), depth + 1))
                     except OSError:
                         continue
         except OSError:

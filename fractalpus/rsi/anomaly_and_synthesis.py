@@ -698,3 +698,41 @@ class ProposalSynthesizer:
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
         return removed
+
+    def build_synthesis_receipt(
+        self,
+        symbol: str,
+        anomaly: AnomalyEvent | dict[str, Any],
+        *,
+        recommendation: str = "",
+        reason: str = "",
+        dedup_key: str | None = None,
+        provenance: dict[str, Any] | None = None,
+        smartscript_gate: dict[str, Any] | None = None,
+        severity: str | None = None,
+        verified_utc: str | None = None,
+    ) -> Any:
+        """Build a deterministic SHA-384 receipt via ``anomaly_synthesis_verifier``."""
+        from fractalpus.rsi.anomaly_synthesis_verifier import (
+            build_synthesis_receipt as _build_receipt,
+        )
+
+        return _build_receipt(
+            symbol,
+            anomaly,
+            recommendation=recommendation,
+            reason=reason,
+            dedup_key=dedup_key,
+            provenance=provenance,
+            smartscript_gate=smartscript_gate,
+            severity=severity,
+            verified_utc=verified_utc,
+        )
+
+    def verify_proposal_determinism(self, runs: list[Any] | tuple[Any, ...]) -> Any:
+        """Verify 2+ synthesis runs are deterministic via ``anomaly_synthesis_verifier``."""
+        from fractalpus.rsi.anomaly_synthesis_verifier import (
+            verify_synthesis_determinism as _verify_determinism,
+        )
+
+        return _verify_determinism(runs)

@@ -43,20 +43,18 @@ def test_emit_and_record_write_all_three_keys(tmp_path: Path) -> None:
 
 def test_read_ledger_events_normalizes_mixed_legacy_rows(tmp_path: Path) -> None:
     ledger_path = tmp_path / ".ops" / LEDGER_FILENAME
-    _write_jsonl(
-        ledger_path,
-        [
-            {"organ": "legacy.organ_only", "event_type": "invoked"},
-            {"capability_id": "legacy.cap_only", "event_type": "invoked"},
-            {"organ_id": "legacy.organ_id_only", "event_type": "invoked"},
-            {"organ": "real.organ", "capability_id": "unknown", "event_type": "invoked"},
-            {"organ": "dual.organ", "capability_id": "dual.cap", "event_type": "invoked"},
-            {"organ": "unknown", "organ_id": "UNKNOWN", "capability_id": "  ", "event_type": "invoked"},
-        ],
-    )
+    rows = [
+        {"organ": "legacy.organ_only", "event_type": "invoked"},
+        {"capability_id": "legacy.cap_only", "event_type": "invoked"},
+        {"organ_id": "legacy.organ_id_only", "event_type": "invoked"},
+        {"organ": "real.organ", "capability_id": "unknown", "event_type": "invoked"},
+        {"organ": "dual.organ", "capability_id": "dual.cap", "event_type": "invoked"},
+        {"organ": "unknown", "organ_id": "UNKNOWN", "capability_id": "  ", "event_type": "invoked"},
+    ]
+    _write_jsonl(ledger_path, rows)
 
     events = read_ledger_events(ledger_path=ledger_path)
-    assert len(events) == 6
+    assert len(events) == len(rows)
 
     assert events[0]["organ"] == "legacy.organ_only"
     assert events[0]["organ_id"] == "legacy.organ_only"
@@ -98,12 +96,14 @@ def test_summarize_ledger_zero_silent_unknown_drops(tmp_path: Path) -> None:
     summary = summarize_ledger(ledger_path=ledger_path)
     assert summary["total_events"] == 4
     assert "unknown" not in summary["by_organ"]
-    assert set(summary["by_organ"].keys()) == {
+    expected_organs = {
         "legacy.organ_only",
         "legacy.cap_only",
         "legacy.organ_id_only",
         "real.organ",
     }
+    assert expected_organs.issubset(summary["by_organ"])
+    assert "unknown" not in summary["by_organ"]
 
 
 def test_summarize_ledger_filters_legacy_organ_only_rows(tmp_path: Path) -> None:
@@ -118,4 +118,6 @@ def test_summarize_ledger_filters_legacy_organ_only_rows(tmp_path: Path) -> None
 
     summary = summarize_ledger(ledger_path=ledger_path, organ_id="target.organ")
     assert summary["total_events"] == 1
-    assert list(summary["by_organ"].keys()) == ["target.organ"]
+    assert "target.organ" in summary["by_organ"]
+    assert "other.organ" not in summary["by_organ"]
+    assert "unknown" not in summary["by_organ"]

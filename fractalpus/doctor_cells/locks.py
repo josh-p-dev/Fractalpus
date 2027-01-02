@@ -45,6 +45,10 @@ _TMP_DEBRIS_RE = re.compile(
     re.IGNORECASE,
 )
 _SKIP_WALK_DIRS = SKIP_DIR_NAMES | frozenset({".venv", "venv"})
+_PKG_SKIP_WALK_DIRS = _SKIP_WALK_DIRS | frozenset(
+    {".ops", "target", "build", "dist", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+)
+_MAX_PKG_DEBRIS_DEPTH = 3
 _LEADING_PID_RE = re.compile(r"^(\d+)(?:$|:|\s)")
 
 
@@ -71,10 +75,32 @@ def _norm_key(path: Path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
-def _scan_pip_debris_dirs(sp_dirs: list[Path]) -> list[Path]:
-    """Scan bounded site-packages dirs and fractalpus/ for ~* and .tmp pip debris."""
+def _is_link_or_junction(entry: os.DirEntry[str]) -> bool:
+    """Return True if a directory entry is a symlink or Windows junction."""
+    if entry.is_symlink():
+        return True
+    is_junction = getattr(entry, "is_junction", None)
+    if callable(is_junction):
+        try:
+            return bool(is_junction())
+        except OSError:
+            return True
+    return False
+
+
+def _realpath_key(path: Path) -> str:
+    try:
+        return _norm_key(Path(os.path.realpath(str(path))))
+    except OSError:
+        return _norm_key(path)
+
+
+def _scan_pip_debris_dirs(sp_dirs: list[Path], *, max_depth: int = _MAX_PKG_DEBRIS_DEPTH) -> list[Path]:
+    """Scan bounded, deduplicated site-packages dirs and fractalpus/ for ~* and .tmp pip debris."""
     debris: list[Path] = []
     seen: set[str] = set()
+    seen_sp_dirs: set[str] = set()
+    seen_pkg_dirs: set[str] = set()
 
     def _record(path: Path) -> None:
         key = _norm_key(path)
@@ -83,6 +109,10 @@ def _scan_pip_debris_dirs(sp_dirs: list[Path]) -> list[Path]:
             debris.append(path)
 
     for sp_dir in sp_dirs:
+        sp_key = _realpath_key(sp_dir)
+        if sp_key in seen_sp_dirs:
+            continue
+        seen_sp_dirs.add(sp_key)
         if _is_python_prefix_root(sp_dir):
             continue
         try:
@@ -104,22 +134,35 @@ def _scan_pip_debris_dirs(sp_dirs: list[Path]) -> list[Path]:
         except OSError:
             continue
 
-        stack: list[Path] = [pkg_dir]
+        pkg_key = _realpath_key(pkg_dir)
+        if pkg_key in seen_pkg_dirs:
+            continue
+        seen_pkg_dirs.add(pkg_key)
+
+        stack: list[tuple[Path, int]] = [(pkg_dir, 0)]
         while stack:
-            cur = stack.pop()
+            cur, depth = stack.pop()
+            if depth >= max_depth:
+                continue
             try:
                 with os.scandir(cur) as it:
                     for entry in it:
+                        if _is_link_or_junction(entry):
+                            continue
                         if not entry.is_dir(follow_symlinks=False):
                             continue
                         dname = entry.name
-                        if dname in _SKIP_WALK_DIRS:
+                        if dname in _PKG_SKIP_WALK_DIRS:
                             continue
                         dpath = Path(entry.path)
                         if _is_pip_debris_dirname(dname):
                             _record(dpath)
                             continue
-                        stack.append(dpath)
+                        dkey = _realpath_key(dpath)
+                        if dkey in seen_pkg_dirs:
+                            continue
+                        seen_pkg_dirs.add(dkey)
+                        stack.append((dpath, depth + 1))
             except OSError:
                 continue
 
@@ -135,6 +178,7 @@ def _scan_double_lock_debris(ops_dir: Path) -> list[Path]:
         return []
     found: list[Path] = []
     seen: set[str] = set()
+    seen_dirs: set[str] = {_realpath_key(ops_dir)}
     stack: list[Path] = [ops_dir]
     while stack:
         cur = stack.pop()
@@ -142,9 +186,15 @@ def _scan_double_lock_debris(ops_dir: Path) -> list[Path]:
             with os.scandir(cur) as it:
                 for entry in it:
                     name = entry.name
+                    if _is_link_or_junction(entry):
+                        continue
                     if entry.is_dir(follow_symlinks=False):
                         if name not in _SKIP_WALK_DIRS:
-                            stack.append(Path(entry.path))
+                            dpath = Path(entry.path)
+                            dkey = _realpath_key(dpath)
+                            if dkey not in seen_dirs:
+                                seen_dirs.add(dkey)
+                                stack.append(dpath)
                     elif name.lower().endswith(".lock.lock") and entry.is_file(follow_symlinks=False):
                         fpath = Path(entry.path)
                         key = _norm_key(fpath)

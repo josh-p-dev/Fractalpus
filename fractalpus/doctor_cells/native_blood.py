@@ -176,10 +176,21 @@ def _lookup_native_sums_entry(binary_path: Path) -> tuple[str | None, str | None
 
     found = found_exact if found_exact else found_alias
     if len(found) == 2:
-        d0 = found[_NATIVE_SUMS_FILENAMES[0]][0]
-        d1 = found[_NATIVE_SUMS_FILENAMES[1]][0]
+        prefixed_name, generic_name = _NATIVE_SUMS_FILENAMES
+        d0 = found[prefixed_name][0]
+        d1 = found[generic_name][0]
         if d0 != d1:
-            return None, None, "checksum_manifest_conflict"
+            # When both manifests agree on the host platform target alias (e.g.
+            # fractalpus-native-linux-x86_64) and that digest matches the prefixed
+            # manifest's exact entry, prefer the prefixed manifest over a stale
+            # bare-name entry in generic SHA256SUMS.txt.
+            alias_consensus = (
+                found is found_exact
+                and len(found_alias) == 2
+                and found_alias[prefixed_name][0] == found_alias[generic_name][0] == d0
+            )
+            if not alias_consensus:
+                return None, None, "checksum_manifest_conflict"
     for fname in _NATIVE_SUMS_FILENAMES:
         if fname in found:
             return found[fname][0], fname, None

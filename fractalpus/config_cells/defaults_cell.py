@@ -135,7 +135,6 @@ def build_fallback_defaults(models_defaults: dict[str, Any]) -> dict[str, Any]:
                 "**/walkthrough.md",
                 "**/.gemini/antigravity/brain/**",
             ],
-            "sniper_max_files": None,
             "max_parallel_l1": None,
             "max_parallel_l2_per_l1": None,
             "max_workers_per_l2": None,

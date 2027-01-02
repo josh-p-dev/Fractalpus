@@ -5,7 +5,9 @@ Pure-stdlib Python 3.10+ module extracted from `scripts/graveyard_graph.py`.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
 import pathlib
 import re
 import secrets
@@ -156,6 +158,7 @@ def _append_lifecycle_event_unlocked(
         "event": event_kind,
         "id": f"{prefix}-{ts_compact}-{secrets.token_hex(4)}",
         "target_id": clean_id,
+        "timestamp_utc": created_utc,
         "created_utc": created_utc,
         "created_ns": created_ns,
         "created_seq": created_seq,
@@ -514,6 +517,85 @@ def _read_jsonl_safe(path: pathlib.Path) -> list[dict[str, Any]]:
     return out
 
 
+def _emit_promotion_decision_effect(
+    *,
+    promoted_count: int,
+    deduped_count: int,
+    total_candidates: int,
+    skipped_below_threshold: int,
+    rejected_count: int,
+    ops_dir: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
+    """Attribute honest consolidation yield to the capability/organ ledger."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return None
+    organ_id = "fractalpus.graveyard_cells.promotion"
+    consumer_id = "fractalpus.graveyard_cells.index_compiler"
+    surface = "stop_consolidate"
+    event = "graveyard.promotion.completed"
+    activation_mechanism = f"{surface}:{event}"
+    yield_count = int(promoted_count) + int(deduped_count)
+    effective = yield_count > 0
+    receipt_material = json.dumps(
+        {
+            "promoted": int(promoted_count),
+            "deduped": int(deduped_count),
+            "total": int(total_candidates),
+            "skipped": int(skipped_below_threshold),
+            "rejected": int(rejected_count),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    receipt_id = hashlib.sha256(receipt_material).hexdigest()[:16]
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": f"candidates:{int(total_candidates)}",
+            "after": f"promoted:{int(promoted_count)},deduped:{int(deduped_count)}",
+            "receipt_id": receipt_id,
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=activation_mechanism,
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "surface": surface,
+                "event": event,
+                "promoted_count": int(promoted_count),
+                "deduped_count": int(deduped_count),
+                "yield_count": yield_count,
+                "total_candidates": int(total_candidates),
+                "skipped_below_threshold": int(skipped_below_threshold),
+                "rejected_count": int(rejected_count),
+            },
+            ops_dir=eff_ops,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def promote_candidates(
     repo_root: str | pathlib.Path,
     *,
@@ -725,10 +807,32 @@ def promote_candidates(
 
             idx = _compile_graveyard_index_unlocked(gy_path, idx_path)
 
+    promoted_count = len(promoted_ids)
+    deduped_count = len(hit_ids)
+    total_candidates = len(grouped)
+    yield_count = promoted_count + deduped_count
+    effective = yield_count > 0
+    yield_rate = round(yield_count / total_candidates, 4) if total_candidates > 0 else 0.0
+
+    _emit_promotion_decision_effect(
+        promoted_count=promoted_count,
+        deduped_count=deduped_count,
+        total_candidates=total_candidates,
+        skipped_below_threshold=skipped_below_threshold,
+        rejected_count=len(rejected_by_tolerance),
+        ops_dir=ops_root if (effective or ops_root.is_dir()) else None,
+    )
+
     return {
         "promoted_ids": promoted_ids,
-        "promoted_count": len(promoted_ids),
+        "promoted_count": promoted_count,
         "hit_ids": hit_ids,
+        "hit_count": deduped_count,
+        "deduped_count": deduped_count,
+        "yield_count": yield_count,
+        "total_candidates": total_candidates,
+        "effective": effective,
+        "yield_rate": yield_rate,
         "rejected_by_tolerance": rejected_by_tolerance,
         "skipped_below_threshold": skipped_below_threshold,
         "jev_used": jev_used,

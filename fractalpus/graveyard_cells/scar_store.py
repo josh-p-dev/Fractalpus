@@ -550,6 +550,7 @@ def _record_graveyard_scar_unlocked(
     override_count: int = 0,
     firing_count: int = 0,
     last_seen_utc: str = "",
+    timestamp_utc: str = "",
     mast_code: str = "",
     ttl_days: int | float | None = None,
     fingerprint: str = "",
@@ -696,6 +697,14 @@ def _record_graveyard_scar_unlocked(
             )
 
     created_ns, created_seq, _ts_compact, created_utc = _stamp_now()
+    raw_ts_utc = str(timestamp_utc or "").strip()
+    if raw_ts_utc:
+        parsed_ts = _parse_iso_utc(raw_ts_utc)
+        eff_timestamp_utc = (
+            parsed_ts.strftime("%Y-%m-%dT%H:%M:%SZ") if parsed_ts is not None else created_utc
+        )
+    else:
+        eff_timestamp_utc = created_utc
     eff_vf = raw_vf or created_utc
 
     eff_valid_to: str | None = raw_vt or raw_exp or raw_ia or None
@@ -765,6 +774,7 @@ def _record_graveyard_scar_unlocked(
         "e_value": eff_e_value,
         "quarantined": bool(quarantined),
         "mast_code": str(mast_code or "").strip(),
+        "timestamp_utc": eff_timestamp_utc,
         "created_utc": created_utc,
         "created_ns": created_ns,
         "created_seq": created_seq,
@@ -822,6 +832,7 @@ def record_graveyard_scar(
     override_count: int = 0,
     firing_count: int = 0,
     last_seen_utc: str = "",
+    timestamp_utc: str = "",
     mast_code: str = "",
     ttl_days: int | float | None = None,
     fingerprint: str = "",
@@ -868,6 +879,7 @@ def record_graveyard_scar(
                 override_count=override_count,
                 firing_count=firing_count,
                 last_seen_utc=last_seen_utc,
+                timestamp_utc=timestamp_utc,
                 mast_code=mast_code,
                 ttl_days=ttl_days,
                 fingerprint=fingerprint,

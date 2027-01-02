@@ -293,10 +293,14 @@ class TestAtomicOutputAndScarContract:
         assert r1.exit_code == 2
         assert r1.status == "failed"
         assert r1.output_path is None
-        assert r1.meta_path is None
+        assert r1.meta_path == str(meta_new.resolve())
         assert r1.sha384 is None
         assert not out_new.exists()
-        assert not meta_new.exists()
+        assert meta_new.exists()
+        meta_payload = json.loads(meta_new.read_text(encoding="utf-8"))
+        assert meta_payload["exit_code"] == 2
+        assert meta_payload["status"] == "failed"
+        assert meta_payload["output_path"] is None
 
         r2 = icp.run_claude(
             "audit prompt",
@@ -306,7 +310,7 @@ class TestAtomicOutputAndScarContract:
         )
         assert r2.exit_code == 2
         assert out_existing.read_text(encoding="utf-8") == sentinel
-        assert not meta_existing.exists()
+        assert meta_existing.exists()
 
     def test_zero_exit_writes_atomic_output_and_sha384_meta_json(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

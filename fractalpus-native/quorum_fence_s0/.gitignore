@@ -1,0 +1,5 @@
+target/
+.blood/
+quorum_fence_s0
+quorum_fence_s0.exe
+*.pdb

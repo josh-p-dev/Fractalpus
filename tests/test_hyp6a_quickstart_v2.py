@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+from fractalpus.commands import discover_commands
 from fractalpus.onboarding.quickstart_v2 import run_quickstart
 
 
@@ -100,6 +102,35 @@ def test_quickstart_idempotent_without_force_and_overwrites_with_force(tmp_path:
     refreshed = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert "custom_user_setting" not in refreshed
     assert refreshed["onboarding"]["managed_by"] == "fractalpus-quickstart-v2"
+
+
+def test_quickstart_dispatched_through_commands_registry(tmp_path: Path, capsys) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+
+    registry = discover_commands()
+    assert "quickstart" in registry
+    spec = registry["quickstart"]
+    assert spec.register_parser is not None
+    assert spec.handler is not None
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    spec.register_parser(subparsers)
+
+    args = parser.parse_args(["quickstart", "--repo", str(tmp_path), "--non-interactive", "--json"])
+    rc = args.func(args)
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert ".ops/fractalpus.json" in payload["created"]
+    assert ".ops/pcp/project.md" in payload["created"]
+    assert "python" in payload["stacks"]
+
+    cfg = json.loads((tmp_path / ".ops" / "fractalpus.json").read_text(encoding="utf-8"))
+    assert cfg["project"]["stacks"] == ["python"]
+    assert cfg["onboarding"]["managed_by"] == "fractalpus-quickstart-v2"
 
 
 def test_quickstart_interactive_uses_prompted_name(tmp_path: Path) -> None:

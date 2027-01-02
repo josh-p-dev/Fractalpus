@@ -333,6 +333,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     _sr_mod = _import_fractalpus_module("status_reader")
     format_dad = _sr_mod.format_dad
     read_status = _sr_mod.read_status
+    dispatch_status_native = getattr(_sr_mod, "dispatch_status_native", None)
 
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     plugins_dir = (
@@ -341,8 +342,19 @@ def cmd_status(args: argparse.Namespace) -> int:
         else _cli_attr("_default_plugins_parent_dir", _default_plugins_parent_dir)()
     )
     info = _cli_attr("_collect_status", _collect_status)(repo_dir=repo_dir, plugins_dir=plugins_dir)
-    v3_status = read_status(repo_dir)
+    shifts_dir = getattr(args, "shifts_dir", None)
+    if callable(dispatch_status_native):
+        v3_status, native_telemetry = dispatch_status_native(repo_dir, shifts_dir=shifts_dir)
+    else:
+        t0 = time.perf_counter()
+        v3_status = read_status(repo_dir)
+        native_telemetry = {
+            "used_native": False,
+            "latency_ms": round(max(0.0, (time.perf_counter() - t0) * 1000.0), 3),
+            "fallback_reason": "native_dispatch_unavailable",
+        }
     info["status_reader"] = v3_status
+    info["native_dispatch"] = native_telemetry
     info["read_ms"] = v3_status.get("read_ms")
     info["schema_version"] = v3_status.get("schema_version")
     boot_dashboard_state: dict[str, Any] | None = None
@@ -370,6 +382,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"  install_target    : {info['install_target']}")
     print(f"  installed_version : {info['installed_version'] or '(none)'}")
     print(f"  up_to_date        : {'yes' if info['up_to_date'] else 'no'}")
+    nd = info.get("native_dispatch")
+    if isinstance(nd, dict):
+        lat_ms = float(nd.get("latency_ms") or 0.0)
+        if nd.get("used_native"):
+            print(f"  native_dispatch   : native ({lat_ms:.2f}ms)")
+        else:
+            reason = nd.get("fallback_reason") or "native_unavailable"
+            print(f"  native_dispatch   : python_fallback ({reason}, {lat_ms:.2f}ms)")
     repo = info["repo"]
     print("Repo:")
     print(f"  path              : {repo['path']}")

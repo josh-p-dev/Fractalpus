@@ -647,7 +647,101 @@ def _register_single_subcommand(
     return False
 
 
+_READONLY_NATIVE_BUS_COMMANDS: frozenset[str] = frozenset({"status", "inbox", "directory"})
+
+
+def _try_native_readonly_bus(argv: list[str]) -> int | None:
+    """Fast-route read-only bus queries to verified ``fractalpus-native bus``.
+
+    Returns exit code ``0`` when the native binary succeeds, or ``None`` to fall
+    back cleanly to the Python bus implementation whenever the binary is absent,
+    unverified, stale, disabled, times out, returns non-zero, or emits invalid JSON.
+    """
+    if not argv or any(tok in ("-h", "--help", "--self-test") for tok in argv):
+        return None
+    cmd = argv[0]
+    if cmd not in _READONLY_NATIVE_BUS_COMMANDS:
+        return None
+    rest = [tok for tok in argv[1:] if tok not in ("--native", "--fast")]
+    try:
+        from fractalpus.cli_native_portal import (
+            _BUS_DIRECTORY_NATIVE_SUBCOMMANDS,
+            _BUS_STATUS_PYTHON_ONLY_FLAGS,
+            _BUS_STATUS_PYTHON_ONLY_PREFIXES,
+            _win_kwargs,
+            has_yin_yang_s1_s2_flags,
+            is_native_disabled,
+            resolve_native_binary,
+        )
+    except (ImportError, OSError, ValueError):
+        return None
+
+    if is_native_disabled() or has_yin_yang_s1_s2_flags(argv):
+        return None
+
+    if cmd == "directory":
+        sub = rest[0] if rest else ""
+        if sub not in _BUS_DIRECTORY_NATIVE_SUBCOMMANDS:
+            return None
+    elif cmd == "status" and any(
+        tok in _BUS_STATUS_PYTHON_ONLY_FLAGS
+        or tok.startswith(_BUS_STATUS_PYTHON_ONLY_PREFIXES)
+        for tok in rest
+    ):
+        return None
+
+    exe, _sha, _reason = resolve_native_binary(_THIS_DIR.parent)
+    if exe is None:
+        return None
+
+    import subprocess
+
+    raw_timeout = os.environ.get("FRACTALPUS_NATIVE_PORTAL_TIMEOUT_S", "").strip()
+    try:
+        timeout_s = max(0.1, float(raw_timeout)) if raw_timeout else 2.0
+    except ValueError:
+        timeout_s = 2.0
+
+    forward_args = ["bus", cmd, *rest]
+    try:
+        proc = subprocess.run(
+            [str(exe), *forward_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **_win_kwargs(),
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+    if proc.returncode != 0:
+        return None
+    stdout_text = proc.stdout or ""
+    if not stdout_text.strip():
+        return None
+    if "--json" in forward_args:
+        try:
+            json.loads(stdout_text)
+        except (ValueError, TypeError):
+            return None
+    sys.stdout.write(stdout_text)
+    sys.stdout.flush()
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        sys.stderr.flush()
+    return 0
+
+
 def main() -> int:
+    raw_argv = sys.argv[1:]
+    if raw_argv and raw_argv[0] in _READONLY_NATIVE_BUS_COMMANDS:
+        native_rc = _try_native_readonly_bus(raw_argv)
+        if native_rc is not None:
+            return native_rc
+
     ap = argparse.ArgumentParser(
         description="Portable Fractalpus Multi-Level Full-Conversation Bus",
         allow_abbrev=False,

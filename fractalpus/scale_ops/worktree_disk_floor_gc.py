@@ -8,7 +8,7 @@ All reclamation strictly uses validated ``git worktree remove`` and
 from __future__ import annotations
 
 import shutil
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +31,7 @@ __all__ = [
     "WorktreeGCPlan",
     "execute_disk_floor_gc",
     "plan_disk_floor_gc",
+    "run_worktree_pressure_rebalance_crucible",
     "sample_disk_headroom",
     "verify_zero_orphan_worktrees",
     "write_gc_report_json",
@@ -470,3 +471,23 @@ def write_gc_report_json(
     out_path = Path(path)
     _atomic_write_json_utf8(out_path, asdict(report))
     return out_path
+
+
+def run_worktree_pressure_rebalance_crucible(
+    volumes: Sequence[Any] | None = None,
+    *,
+    repo_root: str | Path = ".",
+    crucible_id: str = "go2-worktree-pressure-rebalance-crucible",
+    completed_utc: str | None = None,
+) -> Any:
+    """Delegate pressure rebalance crucible execution to ``worktree_pressure_rebalance_crucible``."""
+    from fractalpus.scale_ops.worktree_pressure_rebalance_crucible import (
+        run_worktree_pressure_rebalance_crucible as _run_crucible,
+    )
+
+    return _run_crucible(
+        volumes,
+        repo_root=repo_root,
+        crucible_id=crucible_id,
+        completed_utc=completed_utc,
+    )

@@ -146,3 +146,14 @@ def test_static_hygiene_no_utc_import_no_invented_cap_no_eta(tmp_path: Path) -> 
     receipt_json = json.dumps(dataclasses.asdict(receipt)).lower()
     for eta_key in ("eta_seconds", "estimated_remaining", '"eta"'):
         assert eta_key not in receipt_json
+
+
+def test_disk_floor_gc_delegation_helper(tmp_path: Path) -> None:
+    from fractalpus.scale_ops.worktree_disk_floor_gc import (
+        run_worktree_pressure_rebalance_crucible as gc_run_crucible,
+    )
+
+    receipt = gc_run_crucible(repo_root=tmp_path)
+    assert receipt.passed is True
+    assert receipt.active_deleted == 0
+    assert verify_crucible_receipt_integrity(receipt) is True

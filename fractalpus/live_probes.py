@@ -891,6 +891,22 @@ def _probe_canary_win32_popup(repo_root: Path, temp_dir: Path, env: dict[str, st
     return "LIVE_VERIFIED", "", ""
 
 
+def _ensure_hook_pkg_on_pythonpath(env: dict[str, str]) -> dict[str, str]:
+    """Ensure ``_PKG_ROOT`` is on ``PYTHONPATH`` so ``python -B -S`` wheel hooks find ``fractalpus``."""
+    out = dict(env)
+    if not (_PKG_ROOT / "fractalpus" / "__init__.py").is_file():
+        return out
+    pkg_root_str = str(_PKG_ROOT)
+    existing = out.get("PYTHONPATH", "").strip()
+    if not existing:
+        out["PYTHONPATH"] = pkg_root_str
+        return out
+    parts = [p for p in existing.split(os.pathsep) if p]
+    if pkg_root_str not in parts:
+        out["PYTHONPATH"] = os.pathsep.join([pkg_root_str, *parts])
+    return out
+
+
 def _run_hook_probe(
     repo_root: Path,
     temp_dir: Path,
@@ -937,10 +953,11 @@ def _run_hook_probe(
             timed_out, rc, stdout, stderr = w_timed_out, w_rc, w_stdout, w_stderr
 
     if not used_warm:
+        sub_env = _ensure_hook_pkg_on_pythonpath(env)
         timed_out, rc, stdout, stderr = run_subprocess_with_timeout(
             [sys.executable, "-B", "-S", str(hook_path)],
             stdin_text=json.dumps(payload),
-            env=env,
+            env=sub_env,
             cwd=temp_dir,
             timeout_s=timeout_s,
         )
@@ -1380,7 +1397,9 @@ def run_live_probes(
         try:
             if not skip_live:
                 with tempfile.TemporaryDirectory(prefix="fp_hook_base_", ignore_cleanup_errors=True) as base_td:
-                    base_env = build_scrubbed_env(Path(base_td), include_network=include_network)
+                    base_env = _ensure_hook_pkg_on_pythonpath(
+                        build_scrubbed_env(Path(base_td), include_network=include_network)
+                    )
                     hook_worker = _WarmHookWorker(base_env)
                     for spec in specs:
                         if cancel_event.is_set():

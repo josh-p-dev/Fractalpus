@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.memory_cells.cone_and_tablet_helpers import (
+    DEFAULT_COMPILED_SCAR_GUARDS_RELPATH,
+    load_compiled_scar_guards,
+    merge_compiled_guards_and_decisions_for_cone,
+)
 from fractalpus.memory_cells.memory_index_freshness_verifier import (
     IndexFreshnessReceipt,
     compute_record_sha384,
@@ -658,6 +663,200 @@ class LivingMemoryIndex:
             doc.issue_id: compute_record_sha384(doc)
             for doc in self._docs
             if doc is not None
+        }
+
+    def merge_compiled_scar_guards(
+        self,
+        guards_path_or_root: Path | str | None = None,
+        *,
+        include_inactive: bool = False,
+    ) -> dict[str, Any]:
+        """Fail-open merge of compiled scar guards into the index with SHA-384 provenance."""
+        guards = load_compiled_scar_guards(
+            guards_path_or_root,
+            include_inactive=include_inactive,
+        )
+        digests: dict[str, str] = {}
+        loaded = 0
+        for entry in guards:
+            raw_id = (
+                entry.get("guard_id")
+                or entry.get("id")
+                or entry.get("issue_id")
+                or ""
+            )
+            guard_id = _normalize_issue_id(raw_id) or str(entry.get("sha384", ""))[:12]
+            if not guard_id:
+                continue
+            doc_id = guard_id if guard_id.startswith("guard:") else f"guard:{guard_id}"
+            title = str(
+                entry.get("title")
+                or entry.get("name")
+                or entry.get("rule_id")
+                or guard_id
+            ).strip()
+            body_parts: list[str] = []
+            for key in ("summary", "message", "rule", "pattern", "antibody_advice", "do_instead"):
+                val = entry.get(key)
+                if isinstance(val, str) and val.strip():
+                    body_parts.append(val.strip())
+            body = " | ".join(body_parts)
+            sha384 = str(entry.get("sha384") or compute_record_sha384(entry))
+            prov = entry.get("provenance")
+            trust_tier = (
+                str(prov.get("trust_tier", ""))
+                if isinstance(prov, Mapping)
+                else str(entry.get("trust_tier", "receipt_verified"))
+            )
+            source_path = (
+                str(prov.get("source_path", DEFAULT_COMPILED_SCAR_GUARDS_RELPATH))
+                if isinstance(prov, Mapping)
+                else DEFAULT_COMPILED_SCAR_GUARDS_RELPATH
+            )
+            meta = dict(entry)
+            meta.update({
+                "kind": "compiled_scar_guard",
+                "source_kind": "compiled_scar_guard",
+                "guard_id": guard_id,
+                "sha384": sha384,
+                "provenance": {
+                    "source": source_path,
+                    "sha384": sha384,
+                    "trust_tier": trust_tier,
+                },
+            })
+            doc = LivingMemoryDocument(
+                issue_id=doc_id,
+                title=title,
+                body=body,
+                roles=_extract_roles(data=entry),
+                epic_id=_normalize_issue_id(entry.get("epic_id") or entry.get("epic")),
+                owned_globs=_extract_globs(data=entry),
+                updated_at_utc=str(
+                    entry.get("updated_at_utc") or entry.get("updated_utc") or ""
+                ).strip(),
+                metadata=meta,
+            )
+            self.add_document(doc)
+            digests[doc_id] = sha384
+            loaded += 1
+        return {
+            "loaded": loaded,
+            "source": DEFAULT_COMPILED_SCAR_GUARDS_RELPATH,
+            "sha384_digests": digests,
+            "fail_open": True,
+        }
+
+    def merge_living_decisions(
+        self,
+        decisions: Iterable[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Merge fresh living decision records into the index with SHA-384 provenance."""
+        digests: dict[str, str] = {}
+        loaded = 0
+        for raw in decisions:
+            if not isinstance(raw, Mapping):
+                continue
+            entry = dict(raw)
+            raw_id = (
+                entry.get("issue_id")
+                or entry.get("decision_id")
+                or entry.get("id")
+                or ""
+            )
+            decision_id = _normalize_issue_id(raw_id)
+            if not decision_id:
+                continue
+            sha384 = compute_record_sha384(entry)
+            title = str(entry.get("title") or entry.get("heading") or decision_id).strip()
+            body = str(
+                entry.get("body")
+                or entry.get("summary")
+                or entry.get("content")
+                or entry.get("text")
+                or ""
+            ).strip()
+            meta = dict(entry.get("metadata")) if isinstance(entry.get("metadata"), Mapping) else {}
+            meta.update({
+                "kind": "living_decision",
+                "source_kind": "living_decision",
+                "sha384": sha384,
+                "provenance": {
+                    "source": "living_decision",
+                    "sha384": sha384,
+                },
+            })
+            doc = LivingMemoryDocument(
+                issue_id=decision_id,
+                title=title,
+                body=body,
+                roles=_extract_roles(data=entry),
+                epic_id=_normalize_issue_id(entry.get("epic_id") or entry.get("epic")),
+                owned_globs=_extract_globs(data=entry),
+                updated_at_utc=str(
+                    entry.get("updated_at_utc") or entry.get("updated_at") or ""
+                ).strip(),
+                metadata=meta,
+            )
+            self.add_document(doc)
+            digests[decision_id] = sha384
+            loaded += 1
+        return {
+            "loaded": loaded,
+            "sha384_digests": digests,
+        }
+
+    def recall_cone_with_guards(
+        self,
+        query_text: str = "",
+        *,
+        guards_path_or_root: Path | str | None = None,
+        living_decisions: Sequence[Mapping[str, Any]] = (),
+        top_k: int = 10,
+        role_id: str | None = None,
+        strict_role: bool = False,
+        epic_id: str | int | None = None,
+        owned_globs: Sequence[str] = (),
+        now_utc: datetime | float | str | None = None,
+    ) -> dict[str, Any]:
+        """Merge compiled scar guards and living decisions with SHA-384 provenance and query."""
+        raw_guards = load_compiled_scar_guards(guards_path_or_root)
+        merged_entries = merge_compiled_guards_and_decisions_for_cone(
+            raw_guards,
+            living_decisions,
+        )
+        guard_entries = [e for e in merged_entries if e.get("source_kind") == "compiled_scar_guard"]
+        decision_entries = [e for e in merged_entries if e.get("source_kind") != "compiled_scar_guard"]
+
+        guard_receipt = self.merge_compiled_scar_guards(guards_path_or_root) if raw_guards else {
+            "loaded": 0,
+            "source": DEFAULT_COMPILED_SCAR_GUARDS_RELPATH,
+            "sha384_digests": {},
+            "fail_open": True,
+        }
+        decision_receipt = self.merge_living_decisions(decision_entries) if decision_entries else {
+            "loaded": 0,
+            "sha384_digests": {},
+        }
+        provenance_index: dict[str, str] = {}
+        provenance_index.update(guard_receipt["sha384_digests"])
+        provenance_index.update(decision_receipt["sha384_digests"])
+
+        hits = self.query(
+            query_text,
+            top_k=top_k,
+            role_id=role_id,
+            strict_role=strict_role,
+            epic_id=epic_id,
+            owned_globs=owned_globs,
+            now_utc=now_utc,
+        )
+        return {
+            "hits": hits,
+            "compiled_guards_loaded": len(guard_entries),
+            "living_decisions_loaded": decision_receipt["loaded"],
+            "provenance_index": provenance_index,
+            "fail_open": bool(guard_receipt["fail_open"]),
         }
 
     def verify_freshness(

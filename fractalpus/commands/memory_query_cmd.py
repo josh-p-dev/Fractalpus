@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.memory_cells.cone_and_tablet_helpers import (
+    DEFAULT_COMPILED_SCAR_GUARDS_RELPATH,
+    compute_sha384_hex,
+    load_compiled_scar_guards,
+)
 from fractalpus.research.bitemporal_pyramid import (
     DEFAULT_INJECTION_BUDGET_CHARS,
     DEFAULT_PYRAMID_PATH,
@@ -29,6 +34,28 @@ def _resolve_repo_path(repo_dir: Path, raw: str | None, default_rel: str) -> Pat
         p = Path(raw).expanduser()
         return p if p.is_absolute() else (repo_dir / p)
     return repo_dir / default_rel
+
+
+def _match_terms(query_text: str, haystack: str) -> bool:
+    terms = [t for t in query_text.lower().split() if t]
+    if not terms:
+        return True
+    low = haystack.lower()
+    return any(term in low for term in terms)
+
+
+def _append_budgeted_lines(base: str, extra_lines: list[str], budget_chars: int) -> str:
+    out = base
+    for line in extra_lines:
+        clean = " ".join(line.split())
+        if not clean:
+            continue
+        candidate = f"{out}\n{clean}" if out else clean
+        if len(candidate) <= budget_chars:
+            out = candidate
+        else:
+            break
+    return out[:budget_chars]
 
 
 def cmd_memory_query(args: argparse.Namespace) -> int:
@@ -80,10 +107,82 @@ def cmd_memory_query(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    compiled_guards_arg = getattr(args, "compiled_guards", None)
+    want_guards = compiled_guards_arg is not None
+    want_scars = bool(getattr(args, "scars", False))
+
+    matched_guards: list[dict[str, Any]] = []
+    if want_guards:
+        guards_target = _resolve_repo_path(
+            repo_dir,
+            str(compiled_guards_arg),
+            DEFAULT_COMPILED_SCAR_GUARDS_RELPATH,
+        )
+        for guard in load_compiled_scar_guards(guards_target):
+            summary = str(
+                guard.get("summary")
+                or guard.get("message")
+                or guard.get("rule")
+                or guard.get("antibody_advice")
+                or guard.get("do_instead")
+                or ""
+            ).strip()
+            title = str(guard.get("title") or guard.get("name") or guard.get("guard_id") or "").strip()
+            globs = guard.get("globs") or guard.get("owned_globs") or []
+            if isinstance(globs, str):
+                globs = [globs]
+            haystack = " ".join([title, summary, str(guard.get("pattern") or ""), " ".join(str(g) for g in globs)])
+            if _match_terms(query_text, haystack):
+                matched_guards.append({
+                    "guard_id": str(guard.get("guard_id") or guard.get("id") or ""),
+                    "title": title,
+                    "summary": summary,
+                    "sha384": str(guard.get("sha384") or ""),
+                    "provenance": dict(guard.get("provenance") or {}),
+                    "active": bool(guard.get("active", True)),
+                    "globs": [str(g) for g in globs],
+                })
+
+    matched_scars: list[dict[str, Any]] = []
+    if want_scars:
+        for hit in results:
+            hit_dict = hit.to_dict()
+            source_kind = str(hit_dict.get("source", "") or hit_dict.get("kind", "")).lower()
+            if "scar" in source_kind or "graveyard" in source_kind:
+                hit_dict["sha384"] = compute_sha384_hex(hit_dict)
+                matched_scars.append(hit_dict)
+        if not matched_scars:
+            for rec in graph.records:
+                rec_kind = str(getattr(rec, "source", "") or getattr(rec, "kind", "")).lower()
+                if "scar" in rec_kind or "graveyard" in rec_kind:
+                    rec_dict = rec.to_dict() if hasattr(rec, "to_dict") else {"id": str(rec)}
+                    haystack = json.dumps(rec_dict, ensure_ascii=False, default=str)
+                    if _match_terms(query_text, haystack):
+                        rec_dict["sha384"] = compute_sha384_hex(rec_dict)
+                        matched_scars.append(rec_dict)
+
     injection = render_budgeted_injection(results, budget_chars=budget_chars)
+    if want_guards and matched_guards:
+        guard_lines = [
+            f"[guard:{g['guard_id']}] {g['title']}: {g['summary']}".strip()
+            for g in matched_guards
+        ]
+        injection = _append_budgeted_lines(injection, guard_lines, budget_chars)
+    if want_scars and matched_scars:
+        scar_lines = [
+            f"[scar:{s.get('id', s.get('record_id', ''))}] {s.get('summary', s.get('text', ''))}".strip()
+            for s in matched_scars
+        ]
+        injection = _append_budgeted_lines(injection, scar_lines, budget_chars)
     assert len(injection) <= budget_chars
 
     if args.json:
+        loaded_info: dict[str, Any] = {
+            "pyramid": loaded_pyramid,
+            "graveyard": loaded_graveyard,
+            "causal_graveyard": loaded_causal,
+            "total": len(graph.records),
+        }
         payload: dict[str, Any] = {
             "query": query_text,
             "as_of": args.as_of,
@@ -91,14 +190,14 @@ def cmd_memory_query(args: argparse.Namespace) -> int:
             "budget_chars": budget_chars,
             "injection_chars": len(injection),
             "injection": injection,
-            "loaded": {
-                "pyramid": loaded_pyramid,
-                "graveyard": loaded_graveyard,
-                "causal_graveyard": loaded_causal,
-                "total": len(graph.records),
-            },
+            "loaded": loaded_info,
             "results": [hit.to_dict() for hit in results],
         }
+        if want_guards:
+            loaded_info["compiled_guards"] = len(matched_guards)
+            payload["compiled_guards"] = matched_guards
+        if want_scars:
+            payload["scars"] = matched_scars
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
 
@@ -171,6 +270,22 @@ def register_memory_parser(
         "--repo",
         default=None,
         help="Repository root directory for default .ops/ paths.",
+    )
+    p_query.add_argument(
+        "--scars",
+        action="store_true",
+        help="Include matching graveyard/causal scar records with SHA-384 provenance.",
+    )
+    p_query.add_argument(
+        "--compiled-guards",
+        dest="compiled_guards",
+        nargs="?",
+        const=DEFAULT_COMPILED_SCAR_GUARDS_RELPATH,
+        default=None,
+        help=(
+            f"Include compiled scar guards (default path: {DEFAULT_COMPILED_SCAR_GUARDS_RELPATH}) "
+            "with fail-open loading and SHA-384 provenance."
+        ),
     )
     p_query.add_argument(
         "--json",

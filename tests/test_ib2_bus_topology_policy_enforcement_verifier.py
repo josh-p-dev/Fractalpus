@@ -154,3 +154,78 @@ def test_receipt_tamper_detection_fail_closed() -> None:
     missing_digest = {k: v for k, v in receipt.items() if k != "receipt_sha384"}
     assert verify_enforcement_receipt(missing_digest) is False
     assert verify_enforcement_receipt("not-a-dict") is False  # type: ignore[arg-type]
+
+
+def test_live_org_bus_entrypoint_topology_enforcement() -> None:
+    """Exercise live scripts.org_bus entrypoint alongside the topology policy verifier."""
+    from fractalpus.bus_cells.topology_policy_cell import (
+        evaluate_manifest_topology as cell_evaluate_manifest_topology,
+    )
+    from scripts import org_bus
+
+    valid_manifest = {
+        "epic_issue": "9438",
+        "conversations": [
+            {
+                "slot": "ib1-live",
+                "level": "L3",
+                "role": "builder",
+                "ticket_issue": "9441",
+                "owned_globs": ["fractalpus/bus_cells/slot_alpha.py"],
+                "status": "pending",
+            },
+            {
+                "slot": "ib2-live",
+                "level": "L3",
+                "role": "builder",
+                "ticket_issue": "9442",
+                "owned_globs": ["fractalpus/bus_cells/slot_beta.py"],
+                "status": "pending",
+            },
+        ],
+    }
+    assert org_bus.evaluate_manifest_topology(valid_manifest) == []
+    assert cell_evaluate_manifest_topology(valid_manifest) == []
+    assert org_bus.find_owned_glob_overlaps(valid_manifest["conversations"]) == []
+    org_bus.assert_no_owned_glob_overlaps(valid_manifest["conversations"])
+    valid_receipt = verify_manifest_topology_enforcement(valid_manifest)
+    assert valid_receipt["ok"] is True
+    assert valid_receipt["violations"] == []
+    assert verify_enforcement_receipt(valid_receipt) is True
+
+    conflict_manifest = {
+        "epic_issue": "9438",
+        "conversations": [
+            {
+                "slot": "ib-conflict-a",
+                "level": "L3",
+                "role": "builder",
+                "ticket_issue": "9442",
+                "owned_globs": ["fractalpus/bus_cells/shared_target.py"],
+                "status": "active",
+            },
+            {
+                "slot": "ib-conflict-b",
+                "level": "L4",
+                "role": "builder",
+                "ticket_issue": "9442",
+                "owned_globs": ["fractalpus/bus_cells/shared_target.py"],
+                "status": "active",
+            },
+        ],
+    }
+    warnings = org_bus.evaluate_manifest_topology(conflict_manifest)
+    assert any(w.get("code") == "duplicate_role_issue" for w in warnings)
+    overlaps = org_bus.find_owned_glob_overlaps(conflict_manifest["conversations"])
+    assert len(overlaps) == 1
+    with pytest.raises(ValueError, match="overlapping owned_globs"):
+        org_bus.assert_no_owned_glob_overlaps(conflict_manifest["conversations"])
+
+    conflict_receipt = verify_manifest_topology_enforcement(conflict_manifest)
+    assert conflict_receipt["ok"] is False
+    codes = {v["code"] for v in conflict_receipt["violations"]}
+    assert ERR_HARD_L4_CEILING in codes
+    assert ERR_OWNED_GLOB_OVERLAP in codes
+    assert ERR_MANIFEST_TOPOLOGY in codes
+    assert verify_enforcement_receipt(conflict_receipt) is True
+

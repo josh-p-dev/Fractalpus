@@ -83,12 +83,27 @@ def _count_jsonl_lines(path: pathlib.Path) -> int:
         return sum(1 for line in fh if line.strip())
 
 
+_NON_VERIFIED_FIVE_STATES = frozenset(
+    {"UNVERIFIED_RETIREMENT_ONLY", "CONTESTED_OR_INCONCLUSIVE"}
+)
+
+
+def _is_outcome_verified(outcome: RoleOutcomeV1) -> bool:
+    """Return False when metadata explicitly flags the outcome as unverified/non-decisive."""
+    meta = outcome.metadata if isinstance(outcome.metadata, Mapping) else {}
+    if "outcome_verified" in meta and meta.get("outcome_verified") is not None:
+        return meta.get("outcome_verified") is True
+    five_state = str(meta.get("five_state") or "").strip().upper()
+    return five_state not in _NON_VERIFIED_FIVE_STATES
+
+
 def auto_evolve_trigger(
     repo_root: pathlib.Path | str,
     *,
     outcome: RoleOutcomeV1 | None = None,
     min_new_events: int = 1,
     run_live_evolution: bool = True,
+    mirror_outcome: bool = True,
 ) -> dict[str, Any]:
     """Mirror role outcomes to ``.ops/specialization/role_outcomes.jsonl`` and advance ``.auto_evolve_state.json``.
 
@@ -102,7 +117,7 @@ def auto_evolve_trigger(
     spec_outcomes_path.parent.mkdir(parents=True, exist_ok=True)
 
     now_iso = _utc_now_iso()
-    if outcome is not None:
+    if outcome is not None and mirror_outcome:
         locked_append_jsonl(spec_outcomes_path, outcome.to_dict())
 
     with file_lock(state_path):
@@ -411,6 +426,8 @@ def _emit_capability_ledger_receipt(
     repo_root: pathlib.Path,
     outcome: RoleOutcomeV1,
     bandit_entry: Mapping[str, Any],
+    *,
+    outcome_verified: bool = True,
 ) -> pathlib.Path:
     ledger_path = _capability_ledger_path(repo_root)
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -425,6 +442,7 @@ def _emit_capability_ledger_receipt(
         "shift_id": outcome.shift_id,
         "cid": outcome.cid,
         "invoked": True,
+        "outcome_verified": bool(outcome_verified),
         "effective": bool(outcome.effective),
         "verified_pass": bool(outcome.verified_pass),
         "first_pass_ci": bool(outcome.first_pass_ci),
@@ -448,12 +466,20 @@ def record_role_outcome(
 ) -> dict[str, Any]:
     """Atomically record a ``RoleOutcomeV1``, update bandit posteriors, and emit a ledger receipt.
 
-    All file mutations are guarded by cross-process file locks and atomic replacement.
+    Always appends to both ``<repo>/.ops/roles/outcomes.jsonl`` and
+    ``<repo>/.ops/specialization/role_outcomes.jsonl`` under cross-process file locks.
+    Bandit posterior updates and live auto-evolution promotion credits ONLY run when
+    the outcome is genuinely verified (never for ``UNVERIFIED_RETIREMENT_ONLY`` rows).
     """
     root = _resolve_repo_root(repo_root)
     role_id = str(outcome.role_id or "").strip()
     if not role_id:
         raise ValueError("RoleOutcomeV1.role_id must be a non-empty string")
+
+    outcome_verified = _is_outcome_verified(outcome)
+    meta = dict(outcome.metadata) if isinstance(outcome.metadata, Mapping) else {}
+    if not outcome_verified:
+        meta["outcome_verified"] = False
 
     recorded_utc = str(outcome.recorded_utc or _utc_now_iso())
     normalized = RoleOutcomeV1(
@@ -462,36 +488,52 @@ def record_role_outcome(
         overlay_id=str(outcome.overlay_id or "").strip(),
         shift_id=str(outcome.shift_id or "").strip(),
         cid=str(outcome.cid or "").strip(),
-        verified_pass=bool(outcome.verified_pass),
-        first_pass_ci=bool(outcome.first_pass_ci),
+        verified_pass=bool(outcome.verified_pass) if outcome_verified else False,
+        first_pass_ci=bool(outcome.first_pass_ci) if outcome_verified else False,
         scar_count=max(0, _safe_int(outcome.scar_count)),
         tokens_used=max(0, _safe_int(outcome.tokens_used)),
         tokens_saved=_safe_int(outcome.tokens_saved),
-        effective=bool(outcome.effective),
+        effective=bool(outcome.effective) if outcome_verified else False,
         recorded_utc=recorded_utc,
-        metadata=dict(outcome.metadata) if isinstance(outcome.metadata, Mapping) else {},
+        metadata=meta,
     )
+    row_dict = normalized.to_dict()
 
     outcomes_path = _outcomes_path(root)
     outcomes_path.parent.mkdir(parents=True, exist_ok=True)
-    locked_append_jsonl(outcomes_path, normalized.to_dict())
+    locked_append_jsonl(outcomes_path, row_dict)
+
+    spec_outcomes_path = _specialization_outcomes_path(root)
+    spec_outcomes_path.parent.mkdir(parents=True, exist_ok=True)
+    locked_append_jsonl(spec_outcomes_path, row_dict)
 
     bandit_path = _bandit_state_path(root)
-    bandit_path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(bandit_path):
-        state = load_bandit_state(root)
-        updated_entry = _update_bandit_entry(state.get(role_id), normalized)
-        state[role_id] = updated_entry
-        payload = {
-            "schema_version": "RoleBanditStateV1",
-            "updated_utc": recorded_utc,
-            "roles": state,
-        }
-        atomic_write_json(bandit_path, payload)
+    bandit_updated = False
+    if outcome_verified:
+        bandit_path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(bandit_path):
+            state = load_bandit_state(root)
+            updated_entry = _update_bandit_entry(state.get(role_id), normalized)
+            state[role_id] = updated_entry
+            payload = {
+                "schema_version": "RoleBanditStateV1",
+                "updated_utc": recorded_utc,
+                "roles": state,
+            }
+            atomic_write_json(bandit_path, payload)
+        bandit_updated = True
+    else:
+        existing_entry = load_bandit_state(root).get(role_id)
+        updated_entry = dict(existing_entry) if isinstance(existing_entry, Mapping) else {}
 
     ledger_path: pathlib.Path | None = None
     if emit_capability_ledger:
-        ledger_path = _emit_capability_ledger_receipt(root, normalized, updated_entry)
+        ledger_path = _emit_capability_ledger_receipt(
+            root,
+            normalized,
+            updated_entry,
+            outcome_verified=outcome_verified,
+        )
 
     auto_evolve_res: dict[str, Any] | None = None
     if trigger_auto_evolve:
@@ -499,14 +541,18 @@ def record_role_outcome(
             root,
             outcome=normalized,
             min_new_events=1,
-            run_live_evolution=True,
+            run_live_evolution=outcome_verified,
+            mirror_outcome=False,
         )
 
     return {
         "recorded": True,
         "role_id": role_id,
         "version": normalized.version,
+        "outcome_verified": outcome_verified,
+        "bandit_updated": bandit_updated,
         "outcomes_path": str(outcomes_path),
+        "role_outcomes_path": str(spec_outcomes_path),
         "bandit_state_path": str(bandit_path),
         "capability_ledger_path": str(ledger_path) if ledger_path else "",
         "bandit_entry": updated_entry,

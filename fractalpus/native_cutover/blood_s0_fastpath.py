@@ -11,14 +11,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import threading
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from fractalpus.infra.subprocess_util import run_hidden
 from fractalpus.native_cutover.blood_path import locate_blood, locate_fractalpus_native
+from fractalpus.native_cutover.cutover_resolver_cell import (
+    resolve_verified_ops_native_binary,
+)
 from fractalpus.native_cutover.fastpath_fallback_guard import validate_native_output
 
 # Canonical skip-dir set aligned 1:1 with `fractalpus-native/architect/skip_dirs.blood`.
@@ -444,6 +448,138 @@ def save_ops_cache_json(repo_root: Path, cache_name: str, payload: dict[str, Any
         return False
 
 
+# ---------------------------------------------------------------------------
+# Track BH-6C: Verified live Native S0 cutover for `doctor --fast`
+# ---------------------------------------------------------------------------
+
+
+def _run_doctor_python_fallback(
+    *,
+    reason: str,
+    started_at: float,
+    binary_path: str | None = None,
+    tampered: bool = False,
+    python_fallback_fn: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any]
+    if python_fallback_fn is not None:
+        payload = python_fallback_fn()
+    else:
+        payload = {"ok": True, "mode": "python_fallback"}
+    elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+    return {
+        "ok": bool(payload.get("ok", True)),
+        "backend": "python_fallback",
+        "native_verified": False,
+        "tampered": bool(tampered),
+        "binary_path": binary_path,
+        "sha256": None,
+        "fallback_reason": reason,
+        "elapsed_ms": elapsed_ms,
+        "payload": payload,
+    }
+
+
+def run_doctor_fast_s0(
+    *,
+    repo_root: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    prefer_native: bool = True,
+    timeout_sec: float = 0.015,
+    python_fallback_fn: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute ``doctor --fast`` via SHA-256-verified ``.ops/native`` S0 binary.
+
+    Guarantees clean, fail-open Python fallback with honest receipt metadata
+    (``backend="native"`` vs ``backend="python_fallback"`` + exact reason)
+    when the binary is missing, tampered, unreadable, times out, or fails.
+    """
+    t0 = time.perf_counter()
+    if not prefer_native:
+        return _run_doctor_python_fallback(
+            reason="prefer_native_disabled",
+            started_at=t0,
+            python_fallback_fn=python_fallback_fn,
+        )
+
+    explicit_bin: str | None = None
+    if env is not None:
+        override = str(env.get("FRACTALPUS_NATIVE_BIN", "")).strip()
+        if override:
+            explicit_bin = override
+
+    ver = resolve_verified_ops_native_binary(repo_root=repo_root, binary_path=explicit_bin)
+    bpath_str = ver.get("binary_path")
+    if not ver.get("verified"):
+        return _run_doctor_python_fallback(
+            reason=str(ver.get("reason") or "verification_failed"),
+            started_at=t0,
+            binary_path=bpath_str,
+            tampered=bool(ver.get("tampered")),
+            python_fallback_fn=python_fallback_fn,
+        )
+
+    try:
+        proc = run_hidden(
+            [str(bpath_str), "doctor", "--fast", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _run_doctor_python_fallback(
+            reason="native_timeout",
+            started_at=t0,
+            binary_path=bpath_str,
+            python_fallback_fn=python_fallback_fn,
+        )
+    except OSError:
+        return _run_doctor_python_fallback(
+            reason="native_exec_error",
+            started_at=t0,
+            binary_path=bpath_str,
+            python_fallback_fn=python_fallback_fn,
+        )
+    except Exception:  # noqa: BLE001 - fail-open to Python oracle
+        return _run_doctor_python_fallback(
+            reason="native_exec_error",
+            started_at=t0,
+            binary_path=bpath_str,
+            python_fallback_fn=python_fallback_fn,
+        )
+
+    if proc.returncode != 0:
+        return _run_doctor_python_fallback(
+            reason="native_nonzero_exit",
+            started_at=t0,
+            binary_path=bpath_str,
+            python_fallback_fn=python_fallback_fn,
+        )
+
+    parsed, parse_reason = validate_native_output(proc.stdout)
+    if parsed is None:
+        return _run_doctor_python_fallback(
+            reason=parse_reason or "native_invalid_json",
+            started_at=t0,
+            binary_path=bpath_str,
+            python_fallback_fn=python_fallback_fn,
+        )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "ok": bool(parsed.get("ok", True)),
+        "backend": "native",
+        "native_verified": True,
+        "tampered": False,
+        "binary_path": bpath_str,
+        "sha256": ver.get("actual_sha256"),
+        "fallback_reason": None,
+        "elapsed_ms": elapsed_ms,
+        "payload": parsed,
+    }
+
+
 __all__ = [
     "CANONICAL_SKIP_DIRS",
     "clear_fastpath_caches",
@@ -453,6 +589,7 @@ __all__ = [
     "load_ops_cache_json",
     "ops_cache_path",
     "prune_dirnames_in_place",
+    "run_doctor_fast_s0",
     "save_ops_cache_json",
     "scan_diff_batch_fast",
     "scan_diff_content_python",

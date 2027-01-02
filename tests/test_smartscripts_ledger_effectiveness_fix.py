@@ -51,6 +51,7 @@ def test_post_retire_noop_emits_no_receipt_and_failure_is_recorded(
         ops_dir=ops_dir,
         retired_cids=[],
         dry_run=False,
+        context={"sync_sweeps": True},
     )
     receipts_path = ops_dir / "smartscripts" / "exec_receipts.jsonl"
     assert _read_jsonl(receipts_path) == []
@@ -66,6 +67,7 @@ def test_post_retire_noop_emits_no_receipt_and_failure_is_recorded(
         ops_dir=ops_dir,
         retired_cids=[],
         dry_run=False,
+        context={"sync_sweeps": True},
     )
     rows = _read_jsonl(receipts_path)
     assert len(rows) == 1

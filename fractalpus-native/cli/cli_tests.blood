@@ -126,7 +126,7 @@ test "route version flags and json" {
     let tc = vr.blood_toolchain
     let sha = git_sha()
     let digest = verb_digest()
-    let n = crate_count()
+    let n = vr.crates
     let expected_stamp = "$bin $ver+$sha"
     let r1 = route_args(["--version"])
     assert(r1.exit_code == 0)

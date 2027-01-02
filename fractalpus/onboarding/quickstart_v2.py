@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -10,6 +11,62 @@ from typing import Any
 
 OPS_CONFIG_REL = ".ops/fractalpus.json"
 OPS_PCP_REL = ".ops/pcp/project.md"
+
+_HARNESS_SPECS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
+    (
+        "antigravity",
+        "Antigravity",
+        ("ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID"),
+        "Ask your agent to plan or build any feature, or run /fractalpus <your goal>.",
+    ),
+    (
+        "claude_code",
+        "Claude Code",
+        ("CLAUDE_CODE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"),
+        "Ask Claude Code in plain English to work with Fractalpus on your project.",
+    ),
+    (
+        "codex",
+        "Codex",
+        ("CODEX_HOME", "CODEX_SANDBOX", "CODEX_THREAD_ID", "CODEX_CI"),
+        "Ask Codex to inspect this repo and start your next task with Fractalpus.",
+    ),
+    (
+        "cursor",
+        "Cursor",
+        ("CURSOR_TRACE_ID", "CURSOR_SESSION_ID", "CURSOR_IDE"),
+        "Use Cursor chat with your new .ops/ setup to plan and ship changes cleanly.",
+    ),
+    (
+        "windsurf",
+        "Windsurf",
+        ("WINDSURF_SESSION_ID", "CODEIUM_APP_DATA", "WINDSURF_API_KEY"),
+        "Use Windsurf Cascade with your new .ops/ setup to guide work on this repo.",
+    ),
+    (
+        "gemini_cli",
+        "Gemini CLI",
+        ("GEMINI_CLI", "GEMINI_CLI_SESSION"),
+        "Ask Gemini CLI to use Fractalpus commands like `fractalpus status` to guide work.",
+    ),
+)
+
+
+def detect_active_harness(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Detect the active coding harness from environment variables (offline, $0).
+
+    Returns a dict with ``id``, ``label``, and a plain-English ``tip``.
+    Falls back cleanly to ``terminal`` when no harness-specific signal is set.
+    """
+    source = env if env is not None else os.environ
+    for harness_id, label, env_vars, tip in _HARNESS_SPECS:
+        if any(bool(source.get(var)) for var in env_vars):
+            return {"id": harness_id, "label": label, "tip": tip}
+    return {
+        "id": "terminal",
+        "label": "Standalone terminal",
+        "tip": "Run `fractalpus status` anytime, or open this repo in your favorite AI coding tool.",
+    }
 
 _STACK_MARKERS: tuple[tuple[str, str, str], ...] = (
     ("pyproject.toml", "python", "pytest"),
@@ -111,12 +168,12 @@ def build_project_pcp(profile: dict[str, Any], repo_name: str) -> str:
 def _default_next_steps(dry_run: bool) -> list[str]:
     if dry_run:
         return [
-            "Re-run without --dry-run to write the planned .ops/ files.",
-            "Run `fractalpus smoke-check` after initialization.",
+            "Preview only — run without --dry-run to save your starter .ops/ setup.",
+            "Run `fractalpus status` anytime for a plain-English health check.",
         ]
     return [
-        "Review `.ops/fractalpus.json` and `.ops/pcp/project.md`.",
-        "Run `fractalpus smoke-check` to verify your local setup.",
+        "Open `.ops/fractalpus.json` and `.ops/pcp/project.md` if you want to customize project notes.",
+        "Run `fractalpus smoke-check` to confirm everything is ready to go.",
     ]
 
 
@@ -227,21 +284,38 @@ def run_quickstart(
 
 
 def format_quickstart_summary(result: dict[str, Any]) -> str:
-    """Format a quickstart receipt as plain-English text."""
+    """Format a quickstart receipt as warm, plain-English, harness-aware text."""
     if not result.get("ok"):
-        return f"quickstart failed: {result.get('error', 'unknown error')}"
+        return f"Could not finish quickstart: {result.get('error', 'unknown error')}"
     if result.get("cancelled"):
-        return "quickstart cancelled."
+        return "No problem — quickstart was cancelled and no files were changed."
 
+    harness = detect_active_harness()
+    stacks = ", ".join(str(s) for s in (result.get("stacks") or ["generic"]))
+    header = (
+        "Fractalpus Quickstart Preview (no files changed)"
+        if result.get("dry_run")
+        else "Welcome to Fractalpus — your project is set up!"
+    )
     lines = [
-        f"quickstart ok: project={result.get('repo_name')} stacks={','.join(result.get('stacks', []))}"
+        header,
+        f"  Project:     {result.get('repo_name')} ({stacks})",
+        f"  Environment: {harness['label']} (works offline at $0, no API keys needed)",
     ]
-    for label in ("planned", "created", "overwritten", "preserved"):
-        items = result.get(label) or []
+    labels = (
+        ("planned", "Would create"),
+        ("created", "Created"),
+        ("overwritten", "Updated"),
+        ("preserved", "Kept as-is"),
+    )
+    for key, title in labels:
+        items = result.get(key) or []
         if items:
-            lines.append(f"  {label}: {', '.join(items)}")
+            lines.append(f"  {title}: {', '.join(items)}")
+    lines.append(f"  Tip:         {harness['tip']}")
     steps = result.get("next_steps") or []
     if steps:
+        lines.append("")
         lines.append("Next steps:")
         for step in steps:
             lines.append(f"  - {step}")

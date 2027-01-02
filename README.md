@@ -1,6 +1,58 @@
 <p align="center">
-  <img src="assets/fractalpus-banner.svg" alt="Fractalpus — The Antigravity plugin that makes your swarms better, cheaper, and faster so you can actually ship the full thing." width="100%" />
+  <img src="assets/fractalpus-banner.svg" alt="Fractalpus — The self-evolving multi-tier autonomous engineering organism that builds itself continuously and builds any project you point it at." width="100%" />
 </p>
+
+<h1 align="center">Fractalpus</h1>
+<p align="center">
+  <strong>A self-evolving, multi-tier autonomous engineering organism that builds itself continuously — and builds any project you point it at.</strong>
+</p>
+<p align="center">
+  Turn any coding agent chat into a coordinated, zero-collision parallel engineering team with isolated git worktrees, smart model routing, Ghost Hands desktop/browser automation, lossless shift handoffs, and zero third-party runtime dependencies.
+</p>
+<p align="center">
+  <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
+  <img alt="Version: 5.21.80" src="https://img.shields.io/badge/version-5.21.80-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
+</p>
+
+## 1-Click Install Prompt — Paste Into Any Coding Agent (No Install Required Yet)
+
+Works with **Antigravity, Claude Code, Codex, Cursor, Windsurf, and Gemini CLI** — even if Fractalpus is **not** installed on your machine yet. Copy this single block into a chat inside your project and let your agent handle the rest:
+
+```text
+Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) for me
+inside this repository. I do not necessarily have it installed yet.
+
+1. Check if `fractalpus` is already installed first (`fractalpus --version`).
+   Do NOT run `fractalpus start` before Fractalpus is installed.
+2. Detect your own host agent harness (Antigravity, Claude Code, Codex, Cursor,
+   Windsurf, or Gemini CLI) and my operating system/shell (Windows PowerShell,
+   macOS, or Linux).
+3. Install the latest official GitHub Release wheel (Python 3.10+, zero
+   third-party runtime dependencies) from:
+   https://github.com/josh-p-dev/Fractalpus/releases/latest
+   - Do NOT `git clone` the Fractalpus repository to install it for me.
+   - Do NOT use a bare PyPI package-name install.
+   - Download/install only the release `.whl` asset from GitHub Releases.
+4. Run the plugin install/sync step for my detected harness
+   (e.g., `fractalpus install --mode copy` on Windows).
+5. Read `llms.txt` and `docs/guide/AGENT-ONBOARDING-INTERVIEW.md` from the
+   installed package or GitHub repo, then run an interactive plain-English setup
+   interview WITH me:
+   - Help me choose an autonomy profile (`careful`, `balanced`, `high`, or
+     `ultra-aggro`) and configure this repository via `fractalpus init`.
+   - Ask whether I want optional API keys (OpenRouter / hosted Jev) or
+     cross-family peer review (Codex / Claude Code) — never required offline.
+   - Run `fractalpus doctor` to verify hooks, rules, and environment health.
+6. Stop and show me a crisp ready-to-use summary with the exact next command
+   for my harness.
+```
+
+> [!TIP]
+> **Already installed?** Run `fractalpus start` for a 60-second offline quickstart (`$0`, zero API keys), or type `/fractalpus` in your agent chat to launch a dedicated project lead.
+
+---
 
 <table>
   <tr>
@@ -8,29 +60,22 @@
       <img src="assets/fractalpus-hero.jpg" alt="Fractalpus — Octopus fractalis agenticus" width="100%" />
     </td>
     <td width="58%" valign="middle">
-      <p><strong>Single-chat AI coding feels fast for twenty minutes</strong> — then context decays, parallel edits collide, you burn frontier models on mechanical grunt work, and big projects stall at 60% done.</p>
-      <p><strong>Fractalpus turns one chat into a coordinated parallel engineering team:</strong></p>
+      <p><strong>Single-chat AI coding feels fast for twenty minutes</strong> — then context rots, parallel edits collide, frontier models burn budget on mechanical grunt work, and ambitious builds stall at 60% done.</p>
+      <p><strong>Why Fractalpus is different:</strong> it is not just another prompt pack or single-agent wrapper. It is a self-improving engineering organism that <strong>builds itself continuously</strong> through autonomous waves, CI gates, and continuous micro-releases — and applies that exact same machinery to <strong>build any project you point it at</strong>.</p>
       <ul>
-        <li><strong>Real parallel teams, zero file collisions</strong> — isolated git worktrees with strict one-writer-per-file ownership and automatic branch-to-PR merging.</li>
-        <li><strong>Smart model routing</strong> — frontier models plan, review, and verify while faster models execute disjoint slices in parallel.</li>
-        <li><strong>Adaptive workflows &amp; reusable scripts</strong> — interactive commands inspect your live repo first, and repeatable tasks compile into fast local scripts.</li>
-        <li><strong>Ghost Hands (Default-ON)</strong> — desktop &amp; browser automation in isolated virtual desktops that auto-pauses for logins, MFA, CAPTCHAs, and payments.</li>
-        <li><strong>Lossless shift handoffs</strong> — fresh sessions pick up cleanly before context rots, with one-command upgrades.</li>
+        <li><strong>Real parallel teams, zero file collisions</strong> — isolated git worktrees with strict one-writer-per-file ownership and automatic branch-to-PR stream merging.</li>
+        <li><strong>Smart model routing</strong> — frontier models plan, review, and verify while faster models execute disjoint slices in parallel (works great even on a $20 plan).</li>
+        <li><strong>Adaptive workflows &amp; reusable scripts</strong> — interactive skills inspect your live repo first, and repeated workflows compile into deterministic local SmartScripts.</li>
+        <li><strong>Ghost Hands (Default-ON)</strong> — desktop &amp; browser automation with Hybrid Read / Hardware Write that auto-pauses for logins, MFA, CAPTCHAs, and payments.</li>
+        <li><strong>Lossless shift handoffs</strong> — fresh sessions pick up cleanly before context decays, with zero third-party runtime dependencies and one-command upgrades.</li>
       </ul>
-      <p>Paste the <strong>Step 1</strong> install prompt below to get started in 30 seconds. Once installed, type <strong><code>/fractalpus</code></strong> in any Antigravity chat.</p>
-      <p>
-        <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-        <img alt="Version: 5.21.80" src="https://img.shields.io/badge/version-5.21.80-7e22ce?style=flat-square&amp;labelColor=0f172a" />
-        <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
-        <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
-      </p>
     </td>
   </tr>
 </table>
 
 <p align="center">
-  <a href="#start-here"><strong>Start Here</strong></a> &middot;
-  <a href="#30-second-setup"><strong>30-Second Setup</strong></a> &middot;
+  <a href="#manual-github-release-install"><strong>Manual Install</strong></a> &middot;
+  <a href="#daily--power-recipes"><strong>Daily &amp; Power Recipes</strong></a> &middot;
   <a href="#how-it-works"><strong>How It Works</strong></a> &middot;
   <a href="#slash-commands"><strong>Slash Commands</strong></a> &middot;
   <a href="#ghost-hands"><strong>Ghost Hands</strong></a> &middot;
@@ -38,146 +83,35 @@
   <a href="#for-agents--docs"><strong>For Agents &amp; Docs</strong></a>
 </p>
 
-## Start Here
+## Manual GitHub Release Install
 
-### 60-Second Quickstart (Offline, $0)
-
-```bash
-fractalpus start
-```
-
-One command detects your local environment (`claude`, `codex`, `gh` auth, `blood`, and `smartscript-depot`), prints crisp **What / How / Why** opt-in cards, writes a starter `.ops/fractalpus.json` if missing, verifies hook isolation, and runs the offline demo tour — with zero API keys and zero network calls.
-
-### Step 1 — First-Time Install & Setup (Paste Into Any Fresh Chat)
-
-If Fractalpus is not installed yet, paste this plain-English prompt into any Antigravity or coding-agent chat inside your repository. No slash commands needed yet:
-
-```text
-Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) in this
-repository:
-
-1. Install the latest Fractalpus release wheel (Python 3.10+, zero dependencies).
-2. Run `fractalpus install --mode copy` to install the plugin and slash commands.
-3. Ask me 3 quick questions about my autonomy profile and feature toggles, then
-   run `fractalpus init` non-interactively with my choices.
-4. Run `fractalpus doctor` and confirm everything is healthy.
-
-Once setup is verified, stop and tell me I am ready to run Step 2.
-```
-
-### Step 2 — Once Installed: Daily & Power Recipes
-
-After Step 1 finishes, start a fresh chat and pick the level that fits your task:
-
-**Beginner — One Command:**
-
-```text
-[fractalpus](slashCommand;fractalpus) <what you want to build, fix, or ship>
-```
-
-**Everyday Workflow:**
-
-```text
-[plan](slashCommand;plan) <interview repo & lock disjoint Epic plan>
-[megaswarm](slashCommand;megaswarm) <build & verify slices in parallel>
-[anti-monkey-paw](slashCommand;anti-monkey-paw) <hostile audit for shortcuts>
-[guide](slashCommand;guide) <inspect live repo & recommend the next command>
-[swarm-status](slashCommand;swarm-status) <health, active work & blockers>
-[update](slashCommand;update) <upgrade cleanly & verify doctor passes>
-```
-
-**Power-User & Tokenmaxxer:**
-
-```text
-[ambitionmaxx](slashCommand;ambitionmaxx) <engage max-ambition standards>
-[exorcise](slashCommand;exorcise) <audit repo & purge cruft, stubs, dead rules>
-[prompts](slashCommand;prompts) <browse, inject, or pin Prompt Vault entries>
-[setup](slashCommand;setup) <configure org, autonomy profile & optional keys>
-```
-
-<details>
-<summary><strong>Copy-Paste Playbooks: Brownfield, Greenfield, Tokenmaxxer &amp; Exorcism</strong></summary>
-
-**Existing Project (Brownfield — Full Vision to Shipped Reality):**
-
-```text
-[fractalpus](slashCommand;fractalpus) [ambitionmaxx](slashCommand;ambitionmaxx)
-@prompt:AmbitionMaxx
-
-Do NOT jump straight into coding. Run the full 4-phase loop on this repo:
-1. Phase 1 — Recover Intent & Repo Truth: Run
-   [exorcise](slashCommand;exorcise) to purge legacy cruft, dead stubs, and
-   artificial caps, and fan out parallel read-only scouts to map what works
-   end-to-end vs. what is broken.
-2. Phase 2 — Frozen Plan: Run [plan](slashCommand;plan) to explore frontier
-   unlocks and lock a strictly disjoint GitHub Epic & Sub-Issue plan.
-3. Phase 3 — Parallel Execution: Run [megaswarm](slashCommand;megaswarm) to
-   build and verify every slice in parallel worktrees and stream-merge green
-   PRs, rotating shifts cleanly.
-4. Phase 4 — Hostile Audit & Release: Run
-   [anti-monkey-paw](slashCommand;anti-monkey-paw) and verify live until
-   cleanly merged. Pause only for logins, MFA, CAPTCHAs, payments, or pivots.
-```
-
-**New Project (Greenfield — Idea to Shipped Product):**
-
-```text
-[fractalpus](slashCommand;fractalpus) [ambitionmaxx](slashCommand;ambitionmaxx)
-@prompt:AmbitionMaxx
-
-Let's take my new project idea from scratch to a shipped product:
-1. Run [plan](slashCommand;plan) to explore high-leverage unlocks and lock my
-   exact vision and definition of "done" into a strictly disjoint GitHub Epic
-   & Sub-Issue roadmap.
-2. Run [megaswarm](slashCommand;megaswarm) to build and verify every slice
-   end-to-end in parallel worktrees (branch -> PR -> green CI -> stream-merge).
-3. Run [anti-monkey-paw](slashCommand;anti-monkey-paw) for a hostile quality
-   audit and verify live before closing out.
-```
-
-**Optional Addendum — Tokenmaxxer / Ultra-Aggro Gearing:**
-
-```text
-Use `--autonomy ultra-aggro` (`overdrive` gear, `#unlimited` disjoint parallel
-fan-out, autopilot ON, auto-upgrade ON, release train ON, Ghost Hands ON) and
-place worktrees on a high-free-space drive if needed. Anchor our ethos across
-compactions and shift handoffs with [prompts](slashCommand;prompts)
-@prompt:AmbitionMaxx. Never invent artificial worker, tab, or concurrency caps
-— govern fan-out strictly by disjoint file ownership and real backpressure.
-```
-
-**Optional Addendum — De-Sandbagging & Repo Exorcism:**
-
-```text
-Run an aggressive [exorcise](slashCommand;exorcise) audit during Phase 1 before
-planning new work: push a safe git archive tag, then hunt down and purge legacy
-overly cautious caps, mock-tautologies, half-wired stubs, and obsolete rules
-left behind by prior AI runs. Follow up with
-[anti-monkey-paw](slashCommand;anti-monkey-paw) and
-[ambitionmaxx](slashCommand;ambitionmaxx) so we build only what serves my real
-vision.
-```
-
-</details>
-
-*Run `/fractalpus` from any normal Antigravity chat to bootstrap a dedicated pinned project lead (`[L0]`) — it checks setup, recovers intent or interviews you if needed, and fans out parallel work.*
-
-> [!TIP]
-> **For Coding Agents:** Read [`llms.txt`](llms.txt) for the compact machine contract, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
-
----
-
-## 30-Second Setup
+If you prefer installing manually instead of using the 1-click agent prompt above, always install from the official **GitHub Release** wheel — **never** run `git clone` for a user install, and **never** use a bare PyPI package-name install.
 
 ```bash
+# Install the latest pinned GitHub Release wheel (Python 3.10+, zero dependencies)
 pip install \
   https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.80/fractalpus-5.21.80-py3-none-any.whl
+
+# Install plugin rules, hooks, and skills (use --mode copy on Windows)
 fractalpus install --mode copy
-fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
-fractalpus doctor                   # verify hooks, rules, and environment health
-fractalpus status                   # live org state & active shifts
-fractalpus demo                     # 10-second interactive tour of Fractalpus
-fractalpus catalog                  # browse 50+ executable SmartScripts across 8 packs
+
+# Initialize this repo interactively (autonomy: careful | balanced | high | ultra-aggro)
+fractalpus init --interactive
+
+# Verify hooks, rules, and environment health
+fractalpus doctor
+```
+
+> [!NOTE]
+> **Windows PowerShell note:** Use a single line for the wheel install command (`pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.80/fractalpus-5.21.80-py3-none-any.whl`). Always download from [`releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) when checking for newer builds.
+
+### Already Installed? 60-Second Quickstart (Offline, $0)
+
+```bash
+fractalpus start       # detect local tools, write starter .ops/fractalpus.json, run tour
+fractalpus status      # live org state & active shifts
+fractalpus demo        # 10-second interactive tour of Fractalpus
+fractalpus catalog     # browse executable SmartScripts across bundled packs
 ```
 
 | Profile | Gear | Parallelism | Autopilot | Auto-Upgrade | Release Train | Ghost Hands |
@@ -187,7 +121,106 @@ fractalpus catalog                  # browse 50+ executable SmartScripts across 
 | `high` | `high` | `#unlimited` disjoint | On | Off | Off | On |
 | `ultra-aggro` | `overdrive` | `#unlimited` disjoint | On | On | On | On |
 
-> **Upgrade anytime:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest release wheel). Continuous micro-releases ship cleanly to every downstream repo.
+> **Upgrade anytime:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest GitHub Release wheel). Continuous micro-releases ship cleanly to every downstream repo.
+
+---
+
+## Daily & Power Recipes
+
+Once installed, open a fresh chat in your repository (Antigravity, Claude Code, Codex, Cursor, Windsurf, or Gemini CLI) and pick the level that fits your task:
+
+**Beginner — One Command:**
+
+```text
+/fractalpus <what you want to build, fix, or ship>
+```
+
+**Everyday Workflow:**
+
+```text
+/plan <interview repo & lock disjoint Epic plan>
+/megaswarm <build & verify slices in parallel>
+/anti-monkey-paw <hostile audit for shortcuts>
+/guide <inspect live repo & recommend the next command>
+/swarm-status <health, active work & blockers>
+/update <upgrade cleanly & verify doctor passes>
+```
+
+**Power-User & Tokenmaxxer:**
+
+```text
+/ambitionmaxx <engage max-ambition standards>
+/exorcise <audit repo & purge cruft, stubs, dead rules>
+/prompts <browse, inject, or pin Prompt Vault entries>
+/setup <configure org, autonomy profile & optional keys>
+```
+
+<details>
+<summary><strong>Copy-Paste Playbooks: Brownfield, Greenfield, Tokenmaxxer &amp; Exorcism</strong></summary>
+
+**Existing Project (Brownfield — Full Vision to Shipped Reality):**
+
+```text
+/fractalpus /ambitionmaxx
+@prompt:AmbitionMaxx
+
+Do NOT jump straight into coding. Run the full 4-phase loop on this repo:
+1. Phase 1 — Recover Intent & Repo Truth: Run `/exorcise` to purge legacy
+   cruft, dead stubs, and artificial caps, and fan out parallel read-only scouts
+   to map what works end-to-end vs. what is broken.
+2. Phase 2 — Frozen Plan: Run `/plan` to explore frontier unlocks and lock a
+   strictly disjoint GitHub Epic & Sub-Issue plan.
+3. Phase 3 — Parallel Execution: Run `/megaswarm` to build and verify every
+   slice in parallel worktrees and stream-merge green PRs, rotating shifts
+   cleanly.
+4. Phase 4 — Hostile Audit & Release: Run `/anti-monkey-paw` and verify live
+   until cleanly merged. Pause only for logins, MFA, CAPTCHAs, payments, or
+   pivots.
+```
+
+**New Project (Greenfield — Idea to Shipped Product):**
+
+```text
+/fractalpus /ambitionmaxx
+@prompt:AmbitionMaxx
+
+Let's take my new project idea from scratch to a shipped product:
+1. Run `/plan` to explore high-leverage unlocks and lock my exact vision and
+   definition of "done" into a strictly disjoint GitHub Epic & Sub-Issue
+   roadmap.
+2. Run `/megaswarm` to build and verify every slice end-to-end in parallel
+   worktrees (branch -> PR -> green CI -> stream-merge).
+3. Run `/anti-monkey-paw` for a hostile quality audit and verify live before
+   closing out.
+```
+
+**Optional Addendum — Tokenmaxxer / Ultra-Aggro Gearing:**
+
+```text
+Use `--autonomy ultra-aggro` (`overdrive` gear, `#unlimited` disjoint parallel
+fan-out, autopilot ON, auto-upgrade ON, release train ON, Ghost Hands ON) and
+place worktrees on a high-free-space drive if needed. Anchor our ethos across
+compactions and shift handoffs with `/prompts` `@prompt:AmbitionMaxx`. Never
+invent artificial worker, tab, or concurrency caps — govern fan-out strictly by
+disjoint file ownership and real backpressure.
+```
+
+**Optional Addendum — De-Sandbagging & Repo Exorcism:**
+
+```text
+Run an aggressive `/exorcise` audit during Phase 1 before planning new work:
+push a safe git archive tag, then hunt down and purge legacy overly cautious
+caps, mock-tautologies, half-wired stubs, and obsolete rules left behind by
+prior AI runs. Follow up with `/anti-monkey-paw` and `/ambitionmaxx` so we
+build only what serves my real vision.
+```
+
+</details>
+
+*Run `/fractalpus` from any normal agent chat to bootstrap a dedicated pinned project lead (`[L0]`) — it checks setup, recovers intent or interviews you if needed, and fans out parallel work.*
+
+> [!TIP]
+> **For Coding Agents:** Read [`llms.txt`](llms.txt) for the compact machine contract, [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) for the interactive onboarding interview, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
 
 ### Model Gearing — `(Recommended)` `$20`-Plan Default Preset
 
@@ -213,15 +246,16 @@ L0 Project Lead (strategy & ground-truth)
                 └── Native /swarm Workers (disjoint file ownership)
 ```
 
-1. **Disjoint `#unlimited` Worktrees & Adaptive Topology:** Complex multi-subsystem epics run the strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> /swarm` org with `one writer per file` in isolated git worktrees. Focused fixes and isolated disjoint codemods take the **1-hop sniper fast lane** (`fractalpus bus launch-sniper`) with zero multi-tier overhead.
-2. **4-System Architecture:**
+1. **Builds Itself & Any Repo You Point It At:** Fractalpus uses its own multi-tier worktree topology, CI gates, and continuous micro-release loop to evolve itself daily — and drops straight into any greenfield or brownfield repository to ship features, fixes, migrations, and docs the exact same way.
+2. **Disjoint `#unlimited` Worktrees & Adaptive Topology:** Complex multi-subsystem epics run the strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> /swarm` org with `one writer per file` in isolated git worktrees. Focused fixes and isolated disjoint codemods take the **1-hop sniper fast lane** (`fractalpus bus launch-sniper`) with zero multi-tier overhead.
+3. **4-System Architecture:**
    - **System-0 (Pure-Blood `fractalpus-native`, `<5ms`, `$0`):** Deterministic policy, disjoint-glob locks, routing, and SHA-256-sealed **SmartScripts v2** workflows.
-   - **System-1 (Optional Hosted `jev-1.16.0`):** Fast calibrated visual grounding, triage, and semantic classification.
+   - **System-1 (Optional Hosted `jev-1.16.0`):** Fast calibrated visual grounding, triage, and semantic classification (see [`docs/guide/JEV-SETUP.md`](docs/guide/JEV-SETUP.md)).
    - **System-2 (Optional DeepSeek V4.1-1214 `:floor`):** Low-cost structured planning and synthesis.
    - **Multi-Tier Antigravity & Codex Swarms:** Frontier models plan, review, and verify while faster models execute disjoint slices in parallel.
-3. **Emergent Adaptive Human-Facing Skills:** Interactive skills (`/fractalpus`, `/setup`, `/podcast`, `/feedback`, `/exorcise`) inspect your real repository context first, then generate tailored multi-round `ask_question` prompts instead of rigid boilerplate forms.
-4. **Lossless Shift Handoffs & Continuous Micro-Releases:** Fresh sessions pick up cleanly from structured handoffs before context decays, and `fractalpus upgrade` keeps downstream repos current with zero friction.
-5. **Safety & Honesty Rails:** Every change lands through feature branches, PRs, and green CI with zero committed secrets and real end-to-end verification.
+4. **Emergent Adaptive Human-Facing Skills:** Interactive skills (`/fractalpus`, `/setup`, `/podcast`, `/feedback`, `/exorcise`) inspect your real repository context first, then generate tailored multi-round questions instead of rigid boilerplate forms.
+5. **Lossless Shift Handoffs & Continuous Micro-Releases:** Fresh sessions pick up cleanly from structured handoffs before context decays, and `fractalpus upgrade` keeps downstream repos current with zero friction.
+6. **Safety & Honesty Rails:** Every change lands through feature branches, PRs, and green CI with zero committed secrets and real end-to-end verification.
 
 ---
 
@@ -286,8 +320,8 @@ We genuinely love hearing how Fractalpus behaves in your real-world repositories
 **Copy-Paste Downstream L0 Prompt (paste directly into your Fractalpus `[L0]` project chat):**
 
 ```text
-Run [feedback](slashCommand;feedback) in this repository to help improve
-Fractalpus upstream (`josh-p-dev/Fractalpus`).
+Run `/feedback` in this repository to help improve Fractalpus upstream
+(`josh-p-dev/Fractalpus`).
 
 1. Run an emergent adaptive feedback interview with me — let me choose depth,
    gearing, focus areas (wins, friction, bugs, feature ideas), and redaction
@@ -310,6 +344,7 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
 
 | Document | Purpose |
 | :--- | :--- |
+| [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | Interactive onboarding & lifecycle interview router for all coding agents |
 | [`docs/guide/FIRST-5-MINUTES.md`](docs/guide/FIRST-5-MINUTES.md) | 5-minute hands-on launch guide (`fractalpus demo`, `/fractalpus`, `fractalpus catalog`) |
 | [`docs/guide/PODCAST-STUDIO.md`](docs/guide/PODCAST-STUDIO.md) | `/podcast` Studio Engine guide (modular SmartScripts + Local/Cloud TTS providers) |
 | [`docs/README.md`](docs/README.md) | Complete documentation hub organized by reader journey |
@@ -332,9 +367,9 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
 | **Bundled Skills** | `48` (`16` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `92` | `scripts/*.py` |
-| **Core Python Modules** | `2301` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `2307` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `109` | `fractalpus-native/*/package.blood` |
-| **Registered Organ Probes** | `12` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
+| **Registered Organ Probes** | `13` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `180/280` · L1–L3 `600/800` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |

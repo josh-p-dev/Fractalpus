@@ -3,14 +3,28 @@ name: setup
 description: Configure this repo, API keys, model presets, and gear limits. (Fractalpus)
 ---
 
-# [setup](slashCommand;setup) — Repo Init, API Keys, Model Presets & Gear Limits
+# setup — Repo Init, API Keys, Model Presets & Gear Limits
 
 ## Delegate-By-Level (Fractalpus-Native)
 - **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run setup-and-heal`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
 
-One unified onboarding and configuration hub for Fractalpus: initialize any repository non-interactively, store optional API keys echo-free, and tune model tiers, automatic gear shifting, and gear envelopes with reversible dry-run diffs.
+One unified, warm, plain-English onboarding and configuration hub for Fractalpus: check install state first, initialize any repository cleanly, store optional API keys echo-free, and tune model tiers and speed presets with reversible dry-run diffs.
+
+**Why Fractalpus stands out (for beginners & power users):** It builds itself continuously with real tests and safety checks, and can build any project you point it at. Beginners can start in plain English at `$0` offline with zero API keys; power users can unlock parallel workstreams, optional cloud keys, and reusable automation recipes.
 
 **Works out of the box at `$0`:** All local orchestration and deterministic SmartScripts run offline with zero API keys required. Hosted `jev-1.16.0` (Typesafe AI) and OpenRouter `:floor` routing are optional paid/keyed enhancements.
+
+## If Fractalpus Isn't Installed Yet (Any Agent Harness)
+
+1. Check install state first:
+   ```bash
+   fractalpus --version
+   ```
+2. If the CLI is missing, install from **GitHub Releases** (`https://github.com/josh-p-dev/Fractalpus/releases/latest`) — pick the release archive/installer matching your OS (Windows, macOS, or Linux). **Never** tell users to run `git clone` and **never** use broken PyPI install commands for Fractalpus.
+3. Adapt to your host coding harness (Antigravity, Claude Code, Codex, Cursor, Windsurf, or Gemini CLI) and walk through setup interactively **with** the user in warm, plain English — avoid dumping internal jargon.
+4. Once installed, run `fractalpus start` for a friendly, offline `$0` readiness tour (works in any terminal or agent harness).
+
+> **Plain-English guidance:** Speak naturally without internal jargon (no raw IDs, tier codes, or harness-specific syntax leaks). In Antigravity you can share clickable handoff links; in other harnesses, give the matching plain CLI command (e.g., `fractalpus init`, `fractalpus status`, `fractalpus doctor`).
 
 ## 0. Live Repo & Learned Prefs Inspection First
 
@@ -150,10 +164,11 @@ fractalpus peer-review enable claude-code    # Explicit opt-in (or: fractalpus i
 
 For parallel disjoint worktree builders, see [claude-sniper](slashCommand;claude-sniper) (`fractalpus claude-pool`).
 
-## 1-Tap Handoffs
+## 1-Tap Handoffs (Harness-Adaptive)
 
+In Antigravity you can share clickable links below; in Claude Code, Codex, Cursor, Windsurf, Gemini CLI, or a terminal, share the matching plain CLI command instead:
 - [fractalpus](slashCommand;fractalpus) — Launch a dedicated pinned `[L0]` project lead on the configured repo.
-- [swarm-status](slashCommand;swarm-status) — Inspect live health, effective model tiers, and `doctor` status.
+- [swarm-status](slashCommand;swarm-status) — Inspect live health, effective model tiers, and `doctor` status (`fractalpus status`).
 - [plan](slashCommand;plan) — Brainstorm ideas, recover original intent, or build a disjoint GitHub roadmap.
 - [ghost-hands](slashCommand;ghost-hands) — Put hosted `jev-1.16.0` visual grounding and automation to work.
 - [megaswarm](slashCommand;megaswarm) — Dispatch parallel disjoint workstreams with your new gearing profile.

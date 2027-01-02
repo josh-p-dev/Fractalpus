@@ -108,6 +108,40 @@ _TIER_TO_WIRE_MESH: dict[str, str] = {
     "worker": "L4",
 }
 
+_EFFORT_RANK: dict[str, int] = {
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "xhigh": 4,
+}
+
+
+def _model_capability_rank(model: str | None) -> int | None:
+    """Derive ordinal capability rank dynamically from family and effort suffix tokens."""
+    low = str(model or "").strip().lower().replace("(", " ").replace(")", " ")
+    if not low:
+        return None
+    tokens = [tok for tok in re.split(r"[\s_\-]+", low) if tok]
+    if not tokens:
+        return None
+    family_base = 0
+    if "neon" in tokens:
+        family_base = 40
+    elif "carbon" in tokens:
+        family_base = 30
+    elif "helium" in tokens:
+        family_base = 10
+    elif "flash" in tokens:
+        family_base = 5
+    else:
+        return None
+    effort_bonus = 0
+    for tok in reversed(tokens):
+        if tok in _EFFORT_RANK:
+            effort_bonus = _EFFORT_RANK[tok] * 10
+            break
+    return family_base + effort_bonus
+
 
 def _normalize_wire_mesh_gear(gear: str | None) -> str:
     """Normalize gear aliases (balanced->cruise, turbo->overdrive) into valid wire-mesh gears."""
@@ -241,8 +275,9 @@ def _dispatch_wire_mesh_route(
     repo_root = pathlib.Path(cwd) if cwd is not None else pathlib.Path.cwd()
     try:
         # Windows cold-spawn of fractalpus-native.exe wire-mesh route takes ~1.4-3.3s
-        # under heavy load; 2.0s caused ~32% false native_timeout + breaker trips.
-        dispatcher = _NativeHotPathDispatcher(repo_root=repo_root, timeout_s=10.0)
+        # under heavy load (and higher under parallel launch bursts); 15.0s prevents
+        # false native_timeout + breaker trips while staying strictly bounded.
+        dispatcher = _NativeHotPathDispatcher(repo_root=repo_root, timeout_s=15.0)
         res = dispatcher.dispatch(
             "wire-mesh",
             argv,
@@ -787,14 +822,7 @@ def route_model_for_role(
             )
             auto_tx_model = ""
 
-    if (
-        econ_telemetry.get("calibrated") is False
-        and auto_tx_model
-        and (
-            str(tx_dict.get("source") or "").strip().lower() == "jev_hosted"
-            or bool(str(requested_gear or "").strip())
-        )
-    ):
+    if econ_telemetry.get("calibrated") is False and auto_tx_model:
         economy_model = ""
         econ_telemetry["applied"] = False
         econ_telemetry["fallback_reason"] = "uncalibrated_cold_start"
@@ -857,6 +885,59 @@ def route_model_for_role(
 
     _validate_child(model, allow_l0=allow_l0, cwd=cwd)
 
+    eff_gear_pre = _normalize_wire_mesh_gear(
+        (
+            str(tx_dict.get("selected_gear") or tx_dict.get("gear") or "")
+            if isinstance(tx_dict, dict)
+            else ""
+        )
+        or (
+            str(gear_info.get("gear") or "")
+            if isinstance(gear_info, dict)
+            else ""
+        )
+        or str(requested_gear or "cruise")
+    )
+    auto_tx_clamp_reason: str | None = None
+    auto_tx_clamped_from: str | None = None
+    if (
+        not is_explicit_pin
+        and norm_lvl != "l0"
+        and norm_role not in norm_overrides
+        and (economy_model or auto_tx_model)
+    ):
+        tier_cfg_key = (
+            "worker"
+            if (norm_lvl == "worker" or norm_role == "chief_of_staff")
+            else norm_lvl
+        )
+        raw_tier_cfg_model = str(models_cfg.get(tier_cfg_key) or "").strip()
+        if raw_tier_cfg_model:
+            resolved_tier_cfg_model = config_loader.resolve_model_alias(
+                raw_tier_cfg_model, cfg
+            )
+            try:
+                _validate_child(resolved_tier_cfg_model, allow_l0=allow_l0, cwd=cwd)
+            except Exception:
+                resolved_tier_cfg_model = ""
+            if resolved_tier_cfg_model and resolved_tier_cfg_model.lower() != model.lower():
+                auto_rank = _model_capability_rank(model)
+                cfg_rank = _model_capability_rank(resolved_tier_cfg_model)
+                if eff_gear_pre == "overdrive" and (
+                    auto_rank is None or cfg_rank is None or auto_rank < cfg_rank
+                ):
+                    auto_tx_clamped_from = model
+                    auto_tx_clamp_reason = "auto_tx_clamped_below_models_cfg"
+                    model = resolved_tier_cfg_model
+                elif (
+                    auto_rank is not None
+                    and cfg_rank is not None
+                    and auto_rank < cfg_rank
+                ):
+                    auto_tx_clamped_from = model
+                    auto_tx_clamp_reason = "auto_tx_clamped_below_models_cfg"
+                    model = resolved_tier_cfg_model
+
     rfv_dict: dict[str, Any] | None = None
     feature_hash = ""
     risk_high = False
@@ -897,7 +978,7 @@ def route_model_for_role(
             cfg=cfg,
             cwd=cwd,
             validate_fn=_validate_child,
-            pass_model_hint=(norm_lvl == "l0" or norm_role in norm_overrides),
+            pass_model_hint=bool(model),
             emit_ledger=bool(emit_ledger),
         )
         engine = str(mesh_res.get("engine") or "python")
@@ -1040,6 +1121,8 @@ def route_model_for_role(
         "engine": "native" if engine == "native" else "python",
         "topology": mesh_topology,
         "fallback_reason": mesh_fallback_reason,
+        "auto_tx_clamp_reason": auto_tx_clamp_reason,
+        "auto_tx_clamped_from": auto_tx_clamped_from,
         "tier_pin_applied": bool(mesh_res.get("tier_pin_applied", False)),
         "tier_pin_reason": mesh_res.get("tier_pin_reason"),
         "native_stderr": str(mesh_res.get("native_stderr") or ""),

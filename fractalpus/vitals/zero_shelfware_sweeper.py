@@ -362,6 +362,41 @@ def _append_jsonl_durable(path: Path, entries: list[dict[str, Any]]) -> None:
         os.fsync(fh.fileno())
 
 
+def run_post_wave_crystallization(
+    traces: Sequence[Any],
+    *,
+    repo_root: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+    min_occurrences: int = 2,
+    min_distinct_sessions: int = 2,
+    skill_id: str | None = None,
+    broadcast_path: Path | str | None = None,
+    run_shadow_verify: bool = True,
+) -> dict[str, Any]:
+    """Compile repeated post-wave workflow traces into a runnable SmartScript and record ledger telemetry."""
+    from fractalpus.smartscripts.cerebellum_cells.compiler.auto_compiler import (
+        auto_compile_and_publish_to_primary_root,
+    )
+
+    resolved_ledger = _resolve_ledger_path(ledger_path, repo_root=repo_root)
+    publish_result = auto_compile_and_publish_to_primary_root(
+        sequences=traces,
+        repo_root=repo_root,
+        min_occurrences=min_occurrences,
+        min_distinct_sessions=min_distinct_sessions,
+        skill_id=skill_id,
+        broadcast_path=broadcast_path,
+        ledger_path=resolved_ledger,
+        run_shadow_verify=run_shadow_verify,
+    )
+    adoption = summarize_smartscript_adoption(resolved_ledger, repo_root=repo_root)
+    return {
+        "crystallization": publish_result,
+        "smartscript_adoption": adoption,
+        "newly_crystallized_count": adoption["newly_crystallized_count"],
+    }
+
+
 def run_activation_sweep(
     commands_dir: Path | str | None = None,
     ledger_path: Path | str | None = None,
@@ -369,6 +404,8 @@ def run_activation_sweep(
     provenance: str = "live_execution",
     repo_root: Path | str | None = None,
     probe_runner: Callable[[str, CommandSpec], dict[str, Any]] | None = None,
+    post_wave_traces: Sequence[Any] | None = None,
+    min_crystallization_occurrences: int = 2,
 ) -> dict[str, Any]:
     """Run safe read-only activation probes across all discovered command organs."""
     if not isinstance(provenance, str) or provenance not in CANONICAL_PROVENANCES:
@@ -448,6 +485,15 @@ def run_activation_sweep(
     effective_count = sum(1 for r in results if r["ok"])
     failed_count = len(results) - effective_count
 
+    post_wave_crystallization: dict[str, Any] | None = None
+    if post_wave_traces:
+        post_wave_crystallization = run_post_wave_crystallization(
+            post_wave_traces,
+            repo_root=repo_root,
+            ledger_path=resolved_ledger,
+            min_occurrences=min_crystallization_occurrences,
+        )
+
     shelfware = classify_shelfware(
         commands_dir=commands_dir,
         ledger_path=resolved_ledger,
@@ -455,7 +501,7 @@ def run_activation_sweep(
     )
     anti_monkey_paw_report = audit_organ_sources([Path(__file__)])
 
-    return {
+    payload: dict[str, Any] = {
         "ok": failed_count == 0,
         "provenance": provenance,
         "ledger_path": str(resolved_ledger),
@@ -468,6 +514,9 @@ def run_activation_sweep(
         "shelfware": shelfware,
         "anti_monkey_paw_audit": anti_monkey_paw_report.to_dict(),
     }
+    if post_wave_crystallization is not None:
+        payload["post_wave_crystallization"] = post_wave_crystallization
+    return payload
 
 
 def _to_finite_float(value: Any) -> float | None:

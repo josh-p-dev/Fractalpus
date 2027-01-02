@@ -28,6 +28,114 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
 )
 
 
+def _read_json_safe(cli: Any, path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = cli._read_json(path)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _detect_model_shadow_warnings(
+    cli: Any,
+    *,
+    target: Path,
+    updated_tiers: dict[str, str],
+    effective_cfg: dict[str, Any],
+    repo_dir: Path | None,
+) -> list[str]:
+    """Return explicit warnings when higher-precedence config/env/override layers shadow set model tiers."""
+    warnings: list[str] = []
+    target_resolved = target.resolve()
+    role_overrides = cli._get_resolved_role_overrides(effective_cfg)
+    higher_layers: list[tuple[str, dict[str, Any]]] = []
+
+    if repo_dir is not None:
+        for rel in (".ops/ORG_CONFIG.json", ".ops/fractalpus.json", ".ops/fractalpus.local.json"):
+            cand = (repo_dir / rel).resolve()
+            if cand != target_resolved and cand.is_file():
+                higher_layers.append((str(cand), _read_json_safe(cli, cand)))
+
+    env_cfg_raw = os.environ.get("FRACTALPUS_CONFIG", "").strip()
+    if env_cfg_raw:
+        env_cfg_path = Path(env_cfg_raw).expanduser().resolve()
+        if env_cfg_path != target_resolved and env_cfg_path.is_file():
+            higher_layers.append((f"$FRACTALPUS_CONFIG ({env_cfg_path})", _read_json_safe(cli, env_cfg_path)))
+
+    for tier, new_val in updated_tiers.items():
+        env_key = f"FRACTALPUS_MODEL_{tier.upper()}"
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val and env_val != new_val:
+            warnings.append(
+                f"tier '{tier}' set to {new_val!r} is shadowed by env {env_key}={env_val!r}"
+            )
+        for label, layer_cfg in higher_layers:
+            layer_models = layer_cfg.get("models")
+            if isinstance(layer_models, dict):
+                layer_val = layer_models.get(tier)
+                if isinstance(layer_val, str) and layer_val.strip() and layer_val.strip() != new_val:
+                    warnings.append(
+                        f"tier '{tier}' set to {new_val!r} is shadowed by {label} ({layer_val.strip()!r})"
+                    )
+        if tier in role_overrides and role_overrides[tier] != new_val:
+            warnings.append(
+                f"tier '{tier}' set to {new_val!r} may be shadowed by role_overrides['{tier}']={role_overrides[tier]!r}"
+            )
+    return warnings
+
+
+def _detect_gear_shadow_warnings(
+    cli: Any,
+    *,
+    target: Path,
+    to_gear: str,
+    scope: str,
+    effective_cfg: dict[str, Any],
+    repo_dir: Path | None,
+) -> list[str]:
+    """Return explicit warnings when higher-precedence config or explicit models shadow a gear change."""
+    warnings: list[str] = []
+    target_resolved = target.resolve()
+    if repo_dir is not None:
+        for rel in (".ops/ORG_CONFIG.json", ".ops/fractalpus.json", ".ops/fractalpus.local.json"):
+            cand = (repo_dir / rel).resolve()
+            if cand != target_resolved and cand.is_file():
+                layer_cfg = _read_json_safe(cli, cand)
+                layer_gs = layer_cfg.get("gear_state")
+                if isinstance(layer_gs, dict):
+                    layer_g = str(layer_gs.get("active_gear") or layer_gs.get("default") or "").strip().lower()
+                    if layer_g and layer_g != to_gear:
+                        warnings.append(
+                            f"gear '{to_gear}' is shadowed by {cand} gear_state ({layer_g!r})"
+                        )
+    env_cfg_raw = os.environ.get("FRACTALPUS_CONFIG", "").strip()
+    if env_cfg_raw:
+        env_cfg_path = Path(env_cfg_raw).expanduser().resolve()
+        if env_cfg_path != target_resolved and env_cfg_path.is_file():
+            layer_cfg = _read_json_safe(cli, env_cfg_path)
+            layer_gs = layer_cfg.get("gear_state")
+            if isinstance(layer_gs, dict):
+                layer_g = str(layer_gs.get("active_gear") or layer_gs.get("default") or "").strip().lower()
+                if layer_g and layer_g != to_gear:
+                    warnings.append(
+                        f"gear '{to_gear}' is shadowed by $FRACTALPUS_CONFIG ({layer_g!r})"
+                    )
+    gs_cfg = effective_cfg.get("gear_state") if isinstance(effective_cfg.get("gear_state"), dict) else {}
+    scopes = gs_cfg.get("scopes") if isinstance(gs_cfg.get("scopes"), dict) else {}
+    if scope == "org" and scopes:
+        active_scoped = [
+            f"{k}={v.get('gear') if isinstance(v, dict) else v}"
+            for k, v in scopes.items()
+        ]
+        if active_scoped:
+            warnings.append(
+                f"org gear '{to_gear}' may be shadowed by scoped override(s): {', '.join(active_scoped)}"
+            )
+    return warnings
+
+
 def cmd_models_show(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
@@ -40,22 +148,87 @@ def cmd_models_show(args: argparse.Namespace) -> int:
         if config_loader_mod is not None
         else None
     )
+    resolve_model_fn = (
+        getattr(config_loader_mod, "resolve_model", None)
+        if config_loader_mod is not None
+        else None
+    )
+    resolve_alias_fn = (
+        getattr(config_loader_mod, "resolve_model_alias", None)
+        if config_loader_mod is not None
+        else None
+    )
     explicit_models = cli._get_models_dict(cfg)
+    base_models = cli._get_models_dict(cli._load_base_config(plugin_root))
+    active_gear = ""
+    gear_scope = ""
+    gear_models: dict[str, str] = {}
     if callable(resolve_gear_models_fn):
         gear_info = resolve_gear_models_fn(repo_dir, cfg=cfg, plugin_root=plugin_root)
-        gear_models = gear_info.get("models") if isinstance(gear_info, dict) else None
-        if isinstance(gear_models, dict):
-            base_models = cli._get_models_dict(cli._load_base_config(plugin_root))
-            merged = dict(gear_models)
-            if explicit_models != base_models:
-                merged.update(
-                    {k: v for k, v in explicit_models.items() if isinstance(v, str) and v.strip()}
+        if isinstance(gear_info, dict):
+            active_gear = str(gear_info.get("gear") or "").strip().lower()
+            gear_scope = str(gear_info.get("scope") or "").strip()
+            raw_gm = gear_info.get("models")
+            if isinstance(raw_gm, dict):
+                gear_models = {
+                    k: v.strip()
+                    for k, v in raw_gm.items()
+                    if isinstance(v, str) and v.strip()
+                }
+
+    ordered_tiers = list(dict.fromkeys([*gear_models.keys(), *explicit_models.keys()]))
+    merged: dict[str, str] = {}
+    tier_sources: dict[str, str] = {}
+    shadow_warnings: list[str] = []
+    for tier in ordered_tiers:
+        exp_val = explicit_models.get(tier, "")
+        exp_clean = exp_val.strip() if isinstance(exp_val, str) else ""
+        base_val = base_models.get(tier, "")
+        base_clean = base_val.strip() if isinstance(base_val, str) else ""
+        gear_val = gear_models.get(tier, "")
+        is_explicit_override = bool(exp_clean) and exp_clean != base_clean
+
+        if is_explicit_override:
+            if callable(resolve_model_fn):
+                try:
+                    resolved_val = str(resolve_model_fn(tier, cfg=cfg)).strip()
+                except ValueError:
+                    resolved_val = (
+                        str(resolve_alias_fn(exp_clean, cfg)).strip()
+                        if callable(resolve_alias_fn)
+                        else exp_clean
+                    )
+            else:
+                resolved_val = (
+                    str(resolve_alias_fn(exp_clean, cfg)).strip()
+                    if callable(resolve_alias_fn)
+                    else exp_clean
                 )
-            models = cli._with_l3_model_defaults(merged)
-        else:
-            models = cli._with_l3_model_defaults(explicit_models)
-    else:
-        models = cli._with_l3_model_defaults(explicit_models)
+            merged[tier] = resolved_val
+            tier_sources[tier] = "explicit_config"
+            if gear_val and gear_val != resolved_val:
+                shadow_warnings.append(
+                    f"tier '{tier}': explicit config {resolved_val!r} shadows active gear '{active_gear}' ({gear_val!r})"
+                )
+        elif gear_val:
+            resolved_gear_val = (
+                str(resolve_alias_fn(gear_val, cfg)).strip()
+                if callable(resolve_alias_fn)
+                else gear_val
+            )
+            merged[tier] = resolved_gear_val
+            tier_sources[tier] = f"active_gear:{active_gear}" if active_gear else "active_gear"
+        elif exp_clean:
+            merged[tier] = (
+                str(resolve_alias_fn(exp_clean, cfg)).strip()
+                if callable(resolve_alias_fn)
+                else exp_clean
+            )
+            tier_sources[tier] = "base_config"
+
+    models = cli._with_l3_model_defaults(merged)
+    for tier in models:
+        tier_sources.setdefault(tier, "default_fallback")
     role_overrides = cli._get_resolved_role_overrides(cfg)
     banned = cli._get_banned_list(cfg)
     if args.json:
@@ -63,6 +236,10 @@ def cmd_models_show(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "models": models,
+                    "active_gear": active_gear,
+                    "gear_scope": gear_scope,
+                    "tier_sources": tier_sources,
+                    "shadow_warnings": shadow_warnings,
                     "role_overrides": role_overrides,
                     "banned_models": cfg.get("banned_models", {}),
                 },
@@ -70,9 +247,14 @@ def cmd_models_show(args: argparse.Namespace) -> int:
             )
         )
         return 0
-    print("Effective Fractalpus model tiers:")
+    header = "Effective Fractalpus model tiers"
+    if active_gear:
+        header += f" (active_gear={active_gear}, scope={gear_scope or 'org'})"
+    print(f"{header}:")
     for tier, model in models.items():
-        print(f"  {tier:18s}: {model}")
+        src = tier_sources.get(tier, "")
+        suffix = f"  [{src}]" if src else ""
+        print(f"  {tier:18s}: {model}{suffix}")
     print(f"  {'banned':18s}: {', '.join(banned) if banned else '(none)'}")
     if role_overrides:
         print("Role overrides:")
@@ -80,6 +262,8 @@ def cmd_models_show(args: argparse.Namespace) -> int:
             print(f"  {role:18s}-> {model}")
     else:
         print("Role overrides: (none)")
+    for warn in shadow_warnings:
+        print(f"warning: {warn}")
     return 0
 
 
@@ -202,6 +386,7 @@ def cmd_models_set(args: argparse.Namespace) -> int:
     config_loader_mod = cli._load_script_module("config_loader", plugin_root=plugin_root)
     is_model_banned_fn = getattr(config_loader_mod, "is_model_banned", None) if config_loader_mod is not None else None
 
+    updated_tiers: dict[str, str] = {}
     for cli_attr, cfg_key in cli._MODEL_KEY_MAP.items():
         val = getattr(args, cli_attr, None)
         if val is not None:
@@ -240,6 +425,7 @@ def cmd_models_set(args: argparse.Namespace) -> int:
                     )
                     return 1
             models[cfg_key] = cleaned
+            updated_tiers[cfg_key] = cleaned
             changed = True
     cfg[models_key] = models
 
@@ -257,6 +443,16 @@ def cmd_models_set(args: argparse.Namespace) -> int:
             print(f"  {tier:18s}: {model}")
     banned = cli._get_banned_list(cfg)
     print(f"  {'banned':18s}: {', '.join(banned) if banned else '(none)'}")
+    inferred_repo = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    eff_cfg = cli._load_effective_config(repo_dir=inferred_repo, config_path=None)
+    for warn in _detect_model_shadow_warnings(
+        cli,
+        target=target,
+        updated_tiers=updated_tiers,
+        effective_cfg=eff_cfg,
+        repo_dir=inferred_repo,
+    ):
+        print(f"warning: {warn}", file=sys.stderr)
     return 0
 
 
@@ -436,14 +632,29 @@ def cmd_gear_set(args: argparse.Namespace) -> int:
             code=2,
         )
     cli._atomic_write_json(target, cfg)
+    inferred_repo = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    shadow_warnings = _detect_gear_shadow_warnings(
+        cli,
+        target=target,
+        to_gear=str(receipt["to_gear"]),
+        scope=str(receipt["scope"]),
+        effective_cfg=effective_cfg,
+        repo_dir=inferred_repo,
+    )
+    if shadow_warnings:
+        receipt["shadow_warnings"] = shadow_warnings
     if args.json:
         print(json.dumps(receipt, indent=2, sort_keys=True))
+        for warn in shadow_warnings:
+            print(f"warning: {warn}", file=sys.stderr)
         return 0
     print(
         f"set gear {receipt['to_gear']} for scope={receipt['scope']} "
         f"(from={receipt['from_gear']}, envelope=[{receipt['min_gear']}, {receipt['max_gear']}], "
         f"override={receipt['override']}, clamped={receipt['clamped']}) -> {target}"
     )
+    for warn in shadow_warnings:
+        print(f"warning: {warn}", file=sys.stderr)
     return 0
 
 

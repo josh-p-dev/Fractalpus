@@ -1,8 +1,10 @@
 # Fractalpus (`v5.21.80`) — Agent-Native Setup & Configuration Reference
 
-**Plain-English intro:** If you've ever watched a single AI coding session lose the plot halfway through a big feature, overwrite its own work, or burn tokens re-explaining the repo, Fractalpus fixes that. It turns any repository into a coordinated multi-agent team with strict file ownership, automatic context recovery, built-in safety guardrails, and GitHub Issues as shared memory — using pure Python 3.10+ stdlib with zero third-party dependencies.
+**Plain-English intro:** If you've ever watched a single AI coding session lose the plot halfway through a big feature, overwrite its own work, or burn tokens re-explaining the repo, Fractalpus fixes that. **Two things make it different:** Fractalpus **builds itself continuously** (autonomous feature waves, living docs, scar memory, and RSI loops), and it **builds any project you point it at** (Python, TypeScript, Rust, or Go) by turning any coding agent into a coordinated multi-agent team with strict file ownership, automatic context recovery, built-in safety guardrails, and GitHub Issues as shared memory — using pure Python 3.10+ stdlib with zero third-party dependencies.
 
-This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v5.21.80`** (*Octopus fractalis agenticus*).
+This guide is for both human maintainers and autonomous AI agents (**Antigravity, Claude Code, Codex, Cursor, Windsurf, and Gemini CLI**) installing, configuring, and verifying **Fractalpus `v5.21.80`** (*Octopus fractalis agenticus*).
+
+> **For Uninstalled Users:** Don't run `fractalpus start` yet — start with the **1-click copy prompt** in [`../README.md`](../README.md) or [`guide/FIRST-5-MINUTES.md`](guide/FIRST-5-MINUTES.md). Paste it into any coding agent you already use, and it adapts to your OS and harness automatically using the latest GitHub Release.
 
 > **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](guide/AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details. Humans can also kick off a dedicated `[L0]` project lead from any normal Antigravity chat with `/fractalpus <goal>`.
 
@@ -15,43 +17,37 @@ This guide is for both human maintainers and autonomous AI agents (Antigravity, 
 - **Python 3.10+** (pure stdlib — zero third-party packages required)
 - **Git** (for feature-branch/PR workflow and `worktree` hygiene)
 - **GitHub CLI (`gh`)** *(optional, recommended)* — enables `fractalpus board` Epics, Sub-Issues, `audit`, and `fractalpus doctor` board checks
-- **Antigravity / Codex / compatible harness** supporting `hooks.json` lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`)
+- **Any supported coding-agent harness:** Antigravity, Claude Code, Codex, Cursor, Windsurf, or Gemini CLI
 
 ---
 
-## 2. Cross-OS Installation
-
-### Self-Contained Wheel Install (Recommended — Zero Clone)
+## 2. Cross-OS Installation (GitHub Release — Never `git clone` for Users)
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v5.21.80` Release Wheel (One-Liner):**
+> **Installation Rule:** End users and onboarding agents install **exclusively from GitHub Releases** ([`releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest)) — **never** instruct users to run `git clone`, and **never** use `pip install fractalpus` (the package is distributed via GitHub Releases, not PyPI).
+
+**Install the Latest Release Wheel (Recommended — Zero Clone, Zero Third-Party Deps):**
 
 ```bash
+# Latest release page: https://github.com/josh-p-dev/Fractalpus/releases/latest
 pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.80/fractalpus-5.21.80-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
 
-**Option B — Track `main` Directly:**
+*(Contributors hacking on Fractalpus itself should follow [`../CONTRIBUTING.md`](../CONTRIBUTING.md) for local development setup.)*
 
-```bash
-pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
-fractalpus install --mode copy
-fractalpus doctor --repo /path/to/your-repo
-```
+### 6-Harness Setup Matrix
 
-### Editable Local Clone (For Contributors)
-
-Clone the repository and install the `fractalpus` console entry point (zero runtime dependencies):
-
-```bash
-git clone https://github.com/josh-p-dev/Fractalpus.git
-cd Fractalpus
-pip install -e .
-```
-
-*(If you skip `pip install -e .`, invoke any command directly via `python -m fractalpus.cli <command>`.)*
+| Harness | Install & Plugin Wiring | Cross-Harness Rules / Hooks | Notes |
+| :--- | :--- | :--- | :--- |
+| **Antigravity** | `fractalpus install --mode copy` (auto-targets `~/.gemini/config/plugins/fractalpus` or custom `--target`) | Native `hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), `rules/AGENTS.md`, `skills/*/SKILL.md` | Full 4-tier topology, `/fractalpus` slash commands, pinned `[L0]`/`[L1]` conversations |
+| **Claude Code** | Release wheel + `fractalpus install --mode copy` + `fractalpus discover --export-bridges --harnesses claude` | `AGENTS.md` + exported Claude bridge instructions & CLI workflows (`fractalpus`) | Optional peer reviewer via `claude` CLI (`fractalpus peer-review`) |
+| **Codex** | Release wheel + `fractalpus init --auto --codex-hooks` + `fractalpus discover --export-bridges --harnesses codex` | Portable `.codex/hooks.json` + `.codex/run_hook.py` (zero hardcoded machine paths) | Optional peer sniper via `codex` CLI (`scripts/invoke_astra_portable.py`) |
+| **Cursor** | Release wheel + `fractalpus discover --export-bridges --harnesses cursor` | `AGENTS.md` + exported Cursor bridge rules & `fractalpus` CLI | Uses the same `.ops/fractalpus.json` contract and safety rails |
+| **Windsurf** | Release wheel + `fractalpus discover --export-bridges --harnesses generic` | `AGENTS.md` + generic cross-harness bridge rules & `fractalpus` CLI | Same zero-dependency CLI, board, and verification gates |
+| **Gemini CLI** | Release wheel + `fractalpus discover --export-bridges --harnesses generic` | `AGENTS.md` + generic cross-harness bridge rules & `fractalpus` CLI | Same zero-dependency CLI, board, and verification gates |
 
 ### Link or Copy Into Your Plugins Directory
 
@@ -112,7 +108,7 @@ Files stamped by `fractalpus init`:
 - **Universal Stack-Aware Auto-Profiler (`<3s` via `init --auto` / `stack-profile`):** Zero-config discovery across root and nested monorepo package manifests (**Python / TS / Rust / Go**), auto-wiring `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeding `merge_train.high_risk_globs` routed through `scripts/ci_router.py` and consumed by `merge_train.assess_risk`. Run `fractalpus stack-profile --summary` for a compact `<2KB` single-line JSON repo profile or `fractalpus stack-profile --pre-pr-plan` for a deterministic stack-adaptive pre-PR verification plan. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
 - **Offline-safe diagnostics (`fractalpus doctor`):** Reports detected repository binaries on `PATH` under `repo_toolchains` (`PASS`/`WARN`) and surfaces optional accelerators (`jev`, `astra`) under `accelerators` as `ready` or `degraded_offline_safe` (advisory only — never `FAIL`). Pass `--fix` to auto-fix `.ops/fractalpus.lock.json` version drift and orphaned staging directories.
 - **Capability discovery & bridges (`fractalpus discover`):** Probes agent harnesses, toolchains, and primitive gaps, and exports/checks idempotent cross-harness bridges (`--export-bridges [--harnesses codex,claude,cursor,generic] [--dry-run] [--check]`). See [`CROSS_HARNESS_DISCOVERY.md`](guide/CROSS_HARNESS_DISCOVERY.md).
-- **Flagship `models.l0` & `eco` gear defaults:** `models.l0` defaults to **`Orchestrator · Carbon High`** (`Orchestrator (Carbon)` / `gemini-4-carbon-high`). Under `gears.eco`, `l0` currently routes to `gemini-4-neon-xhigh`, `l1` to `gemini-4-neon-high` / `gemini-helium-high`, `l2` / `l3` / `worker` to `gemini-helium-medium`, `peer_sniper` to `gemini-4-neon-medium`, and `native_verifier` to `gemini-4-neon-high`.
+- **Flagship `models.l0` & `eco` gear defaults (`fractalpus.config.json`):** Active model slugs for every tier (`l0`, `l1`, `l2`, `l3`, `l3_subagent`, `worker`, `peer_sniper`) and gear (`eco`, `cruise`, `high`, `overdrive`) live exclusively in [`../fractalpus.config.json`](../fractalpus.config.json) (and are read at runtime via `scripts/config_loader.py`). Run `fractalpus models show` or `fractalpus gear show` to inspect your resolved effective models (`models.peer_sniper_enabled: false` by default).
 
 ### 4-System Yin-Yang Keys (`OpenRouter + Jev` — `[HIGHLY RECOMMENDED]`)
 
@@ -151,7 +147,7 @@ Fractalpus `v5.21.80` exposes **241 top-level `fractalpus` commands**. Always in
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
-`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 134 top-level and backward-compatible legacy commands documented in the complete table below.
+`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all **241** top-level and backward-compatible legacy commands documented in the complete table below.
 
 | Group | Domain Verb | Purpose |
 | :--- | :--- | :--- |
@@ -560,18 +556,18 @@ All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.c
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `l0` | `string` | `"gemini-4-carbon-high"` | Executive coordinator model (**Central Mantle** — flagship `Orchestrator · Carbon High` / `Orchestrator (Carbon)`) |
-| `l1` | `string` | `"gemini-4-neon-high"` | Domain lead / shift lead model (**Primary Arms**) |
-| `l2` | `string` | `"gemini-4-neon-medium"` | Coordination & execution lead model (**Sub-Branches**) |
-| `l3` | `string` | `"gemini-helium-high"` | Mode A scoped `L3` execution & verification lead model |
-| `l3_subagent` | `string` | `"gemini-helium-medium"` | Default atomic subagent model spawned by `L3` (`L4` leaf) |
-| `worker` | `string` | `"gemini-helium-medium"` | Default leaf `/swarm` worker model (`L4` leaf) |
-| `subagent` | `string` | `"gemini-helium-medium"` | Default leaf subagent model (`L4` leaf) |
-| `peer_sniper` | `string` | `"gemini-4-neon-medium"` | Cross-harness read-only red-team / audit peer model |
+| `l0` | `string` | `see fractalpus.config.json` | Executive coordinator model (**Central Mantle** — run `fractalpus models show`) |
+| `l1` | `string` | `see fractalpus.config.json` | Domain lead / shift lead model (**Primary Arms**) |
+| `l2` | `string` | `see fractalpus.config.json` | Coordination & execution lead model (**Sub-Branches**) |
+| `l3` | `string` | `see fractalpus.config.json` | Mode A scoped `L3` execution & verification lead model |
+| `l3_subagent` | `string` | `see fractalpus.config.json` | Default atomic subagent model spawned by `L3` (`L4` leaf) |
+| `worker` | `string` | `see fractalpus.config.json` | Default leaf `/swarm` worker model (`L4` leaf) |
+| `subagent` | `string` | `see fractalpus.config.json` | Default leaf subagent model (`L4` leaf) |
+| `peer_sniper` | `string` | `see fractalpus.config.json` | Cross-harness read-only red-team / audit peer model (`peer_sniper_enabled: false`) |
 | `peer_sniper_effort` | `enum` | `"high"` | One of `low`, `medium`, `high`, `xhigh`, `max` |
-| `allowed_l0_models` | `string[]` | `["gemini-4-neon-xhigh", "gemini-neon-xhigh", "gemini-4-neon-high", "gemini-neon-high", "gemini-4-carbon-high", "gemini-carbon-high"]` | Explicit allowlist for `L0` |
-| `allowed_child_models` | `string[]` | `["gemini-4-neon-high", "gemini-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"]` | Explicit allowlist for `L1`/`L2`/`L3`/`l3_subagent`/`worker`/`subagent` |
-| `allowed_peer_sniper_models` | `string[]` | `["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gpt-6.3-astra"]` | Explicit allowlist for peer sniper |
+| `allowed_l0_models` | `string[]` | `see fractalpus.config.json` | Explicit allowlist for `L0` (loaded via `scripts/config_loader.py`) |
+| `allowed_child_models` | `string[]` | `see fractalpus.config.json` | Explicit allowlist for `L1`/`L2`/`L3`/`l3_subagent`/`worker`/`subagent` |
+| `allowed_peer_sniper_models` | `string[]` | `see fractalpus.config.json` | Explicit allowlist for peer sniper (loaded via `scripts/config_loader.py`) |
 | `aliases` | `object` | `{}` | Optional shorthand alias -> canonical model slug map |
 | `role_overrides` | `object` | `{}` | Level-agnostic role -> model slug or tier alias map (respecting `banned_models` and `routing.respect_role_overrides`) |
 
@@ -612,10 +608,10 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `yellow_age_hours` / `red_age_hours` | `8.0` / `12.0` | Shift wall-clock age thresholds |
 | `yellow_transcript_mb` / `red_transcript_mb` | `16.0` / `24.0` | Transcript size thresholds |
 | `pcp_rotation_compactions` | `2` | Compaction count triggering `[SHIFT_ROTATION_TRIGGER]` |
-| `red_compactions` | `2` | Hard red compaction ceiling |
-| `max_pcp_chars` | `8192` | Budget for compiled `/pcp` overlay |
-| `max_single_pin_chars` / `max_pins_block_chars` | `400` / `1600` | Caps for pinned breadcrumbs |
-| `max_current_chars` | `4096` | Cap for `.ops/CURRENT.md` injected on `SessionStart` |
+| `red_compactions` | `3` | Hard red compaction ceiling |
+| `max_pcp_chars` | `32768` | Budget for compiled `/pcp` overlay |
+| `max_single_pin_chars` / `max_pins_block_chars` | `1600` / `6400` | Caps for pinned breadcrumbs |
+| `max_current_chars` | `16384` | Cap for `.ops/CURRENT.md` injected on `SessionStart` |
 | `by_level` | `{"L0": {"yellow_turns": 50, "red_turns": 60}, "L1": {"yellow_turns": 15, "red_turns": 20}, "L2": {"yellow_turns": 15, "red_turns": 20}, "L3": {"yellow_turns": 15, "red_turns": 20}}` | Optional per-tier overrides keyed case-insensitively by `L0`, `L1`, `L2`, `L3`, or `worker` |
 
 ### `github`
@@ -634,7 +630,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | :--- | :--- |
 | `planning` | `enabled` (`true`), `auto_research_before_plan` (`true`), `require_issue_plan` (`false`), `default_max_l2_per_l1` (`null`, `#unlimited` default) |
 | `routing` | `mode` (`"balanced"` \| `"budget-fast"` \| `"frontier-heavy"`), `allow_fallback` (`true`), `respect_role_overrides` (`true`) |
-| `chief_of_staff` | `enabled` (`true`), `role` (`"chief_of_staff"`), `default_model_tier` (`"worker"`), `allow_at_levels` (`["L0", "L1", "L2", "L3"]`) |
+| `chief_of_staff` | `enabled` (`true`), `role` (`"chief_of_staff"`), `default_model_tier` (`"l1"`), `allow_at_levels` (`["L0", "L1", "L2", "L3"]`) |
 
 ### Control Plane & Runtime Config Sections (Live in `v5.21.80`)
 
@@ -647,7 +643,7 @@ All six configuration sections below are schema-validated in `fractalpus.config.
 | `enabled` | `boolean` | `true` |
 | `stall_seconds` | `integer` | `420` |
 | `loop_threshold` | `integer` | `3` |
-| `max_restarts` | `integer` | `1` |
+| `max_restarts` | `integer` | `10` |
 | `restart_policy` | `string` | `"one_for_one"` |
 | `auto_escalate_model` | `boolean` | `true` |
 
@@ -657,8 +653,8 @@ All six configuration sections below are schema-validated in `fractalpus.config.
 | :--- | :--- | :--- |
 | `enabled` | `boolean` | `true` |
 | `path` | `string` | `".ops/graveyard.jsonl"` |
-| `inject_max_scars` | `integer` | `3` |
-| `inject_max_chars` | `integer` | `800` |
+| `inject_max_scars` | `integer` | `32` |
+| `inject_max_chars` | `integer` | `16384` |
 | `require_receipt_verified` | `boolean` | `true` |
 
 #### `contract_lock`
@@ -704,7 +700,7 @@ Ghost Hands is **default-ON** (`ghost_hands.enabled: true`): **Tier-A** runs aut
 | :--- | :--- | :--- |
 | `enabled` | `boolean` | `true` |
 | `kill_switch_path` | `string` | `".ops/ghost_hands_kill_switch"` |
-| `max_lease_ttl_sec` | `integer` | `120` |
+| `max_lease_ttl_sec` | `integer` | `3600` |
 | `allowed_tiers` | `string[]` | `["L0", "L1", "L2", "L3"]` |
 | `hwnd_allowlist` | `string[]` | `[]` |
 | `process_allowlist` | `string[]` | `[]` |
@@ -758,14 +754,14 @@ fractalpus preset balanced --repo /path/to/your-repo
 fractalpus preset frontier-heavy --repo /path/to/your-repo
 fractalpus preset budget-fast --repo /path/to/your-repo
 
-# Update specific tiers and/or bans atomically (flagship L0 = Orchestrator · Carbon High)
+# Update specific tiers and/or bans atomically (run `fractalpus models show` or read `fractalpus.config.json` for active slugs)
 fractalpus models set \
-  --l0 gemini-4-carbon-high \
-  --l1 gemini-4-neon-high \
-  --l2 gemini-4-neon-medium \
-  --l3 gemini-helium-high \
-  --l3-subagent gemini-helium-medium \
-  --worker gemini-helium-medium \
+  --l0 <l0-model-slug> \
+  --l1 <l1-model-slug> \
+  --l2 <l2-model-slug> \
+  --l3 <l3-model-slug> \
+  --l3-subagent <subagent-model-slug> \
+  --worker <worker-model-slug> \
   --ban legacy-model
 
 # Show final merged effective configuration
@@ -816,7 +812,7 @@ fractalpus models show --repo /path/to/your-repo --json
 ## 12. How Downstream Agents Use Fractalpus's Full Power
 
 1. **4-System Yin-Yang Stack:** `Blood S0` (`<5ms` `fractalpus-native`) + `Jev S1` (`jev-1.16.0` 3-outcome `act/escalate/hold` Legible Net & `fractalpus jev-craft`) + `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via `fractalpus intel`, SmartScripts `embedded_s2`, `fractalpus compose` Auto-Composer, and `HyperSquadRunner` 100–1,000 parallel micro-minds) + `Frontier L0–L4 Swarm` (`fractalpus bus launch --manifest` & 1-hop `fractalpus bus launch-sniper`).
-2. **Ghost Hands (`Ghost Hands v4`):** `fractalpus hands` / `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
+2. **Ghost Hands (`Ghost Hands v4`):** `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
 3. **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper`.
 4. **Shift-Left Quality, Speculative Coding Races & Media:** `fractalpus verify-falsify`, `fractalpus bon-mav race`, `fractalpus humanizer` (investigative zero-slop narrative), and `fractalpus podcast` (dual-voice zero-slop EBU R128 Kokoro audio).
 

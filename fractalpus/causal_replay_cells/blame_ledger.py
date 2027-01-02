@@ -7,8 +7,10 @@ Extracted from `fractalpus/causal_replay.py` (SING-18B #9804).
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -334,6 +336,7 @@ def _run_self_test() -> int:
 
 
 CAUSAL_BLAME_LEDGER_FILENAME = "causal_blame.jsonl"
+_DEFAULT_LEDGER_FILENAME = CAUSAL_BLAME_LEDGER_FILENAME
 CAUSAL_BLAME_SCHEMA_VERSION = "CausalBlameRecordV1"
 _LINE_NUM_RE = re.compile(r":\d+\b|\bline\s+\d+\b", re.IGNORECASE)
 _HEX_ADDR_RE = re.compile(r"\b0x[0-9a-f]+\b", re.IGNORECASE)
@@ -536,6 +539,21 @@ def build_retire_causal_blame_record(
     }
 
 
+def _resolve_ledger_filename() -> str:
+    """Honor runtime monkeypatches on ``fractalpus.causal_replay`` or this cell."""
+    facade = sys.modules.get("fractalpus.causal_replay")
+    if facade is None:
+        try:
+            facade = importlib.import_module("fractalpus.causal_replay")
+        except ImportError:
+            facade = None
+    if facade is not None:
+        facade_val = getattr(facade, "CAUSAL_BLAME_LEDGER_FILENAME", None)
+        if facade_val is not None and facade_val != _DEFAULT_LEDGER_FILENAME:
+            return str(facade_val)
+    return CAUSAL_BLAME_LEDGER_FILENAME
+
+
 def append_causal_blame_record(
     ops_dir: Path | str,
     record: Mapping[str, Any],
@@ -543,7 +561,11 @@ def append_causal_blame_record(
     ledger_path: Path | str | None = None,
 ) -> Path:
     """Append a sanitized causal blame record to ``causal_blame.jsonl``."""
-    target = Path(ledger_path) if ledger_path is not None else (Path(ops_dir) / CAUSAL_BLAME_LEDGER_FILENAME)
+    target = (
+        Path(ledger_path)
+        if ledger_path is not None
+        else (Path(ops_dir) / _resolve_ledger_filename())
+    )
     sanitized = _sanitize_value(dict(record))
     try:
         from fractalpus.storage_io import locked_append_jsonl
@@ -565,7 +587,11 @@ def load_causal_blame_records(
     ledger_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Load causal blame records from ``causal_blame.jsonl`` skipping corrupt lines."""
-    target = Path(ledger_path) if ledger_path is not None else (Path(ops_dir) / CAUSAL_BLAME_LEDGER_FILENAME)
+    target = (
+        Path(ledger_path)
+        if ledger_path is not None
+        else (Path(ops_dir) / _resolve_ledger_filename())
+    )
     if not target.is_file():
         return []
     out: list[dict[str, Any]] = []

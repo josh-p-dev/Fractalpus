@@ -1,14 +1,29 @@
 # Fractalpus (`5.21.80`)
 
-> **Multi-level agent organization OS** (*Octopus fractalis agenticus*). **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust Ghost Hands (`crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
-> **Start here:** Run `/fractalpus <goal>` in any normal Antigravity chat to bootstrap a dedicated `[L0]` project lead, or read [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
+## Agent Onboarding Entry Point (Read First — Install-State Check Required)
 
-## Quickstart & Release Wheel
+> **What Fractalpus is:** A **self-evolving, multi-tier autonomous engineering organism** (*Octopus fractalis agenticus*) that **builds itself continuously** (closed-loop RSI, living telemetry, automatic capability discovery) **AND can build any project you point it at** — from greenfield apps to mature multi-repo stacks.
+> **Start here for ANY agent (Antigravity, Claude Code, Codex, Cursor, Windsurf, Gemini CLI):**
+> 1. **Check install state FIRST** before running any `fractalpus` command:
+>    - macOS / Linux: `command -v fractalpus || python3 -m fractalpus --version`
+>    - Windows (PowerShell): `Get-Command fractalpus -ErrorAction SilentlyContinue; python -m fractalpus --version`
+> 2. **If not installed, follow [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md)** — the canonical install-first, harness-adaptive onboarding runbook.
+> 3. **Install from GitHub Releases ONLY — NEVER `git clone` for end users and NEVER attempt a bare PyPI install.** Use the latest release at [`https://github.com/josh-p-dev/Fractalpus/releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) (or the pinned wheel below). Python `>= 3.10`, zero third-party runtime dependencies.
+
+> **Architecture summary:** **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust Ghost Hands (`crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
+> **Canonical docs:** [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
+
+## Quickstart & Release Wheel (Install Before Running CLI)
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.80/fractalpus-5.21.80-py3-none-any.whl
-# Or latest release / git+https://github.com/josh-p-dev/Fractalpus.git: https://github.com/josh-p-dev/Fractalpus/releases/latest
-# Track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
+# Step 0: Check whether fractalpus is already installed FIRST
+command -v fractalpus || python3 -m fractalpus --version
+
+# Step 1: Install the latest GitHub Release wheel (NEVER git clone for end users; NOT on PyPI)
+# Latest release page: https://github.com/josh-p-dev/Fractalpus/releases/latest
+python3 -m pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.80/fractalpus-5.21.80-py3-none-any.whl
+
+# Step 2: Sync plugin assets & initialize interactively with the user
 fractalpus install --mode copy
 fractalpus init --auto                        # zero-config Python/TS/Rust/Go discovery + github.repo auto-detect
 fractalpus doctor --repo .                    # validate config, git, gh, hooks.json, scripts, .ops/
@@ -17,7 +32,7 @@ fractalpus vitals --assert-live               # anti-dormancy & borax_stub_audit
 fractalpus bus status --tree                  # hierarchy tree across active lanes
 fractalpus board board                        # GitHub Epics & Sub-Issues view
 fractalpus metrics --ops-dir .ops --markdown --out metrics.md
-fractalpus upgrade --from-github --ref main --auto-upgrade
+fractalpus upgrade --from-github --latest
 fractalpus upgrade --all-repos
 ```
 
@@ -29,7 +44,7 @@ fractalpus upgrade --all-repos
 ## Strict 4-Tier Architecture (`fractalpus.config.json`)
 
 - **Topology Law:** `L0` (`org_bus:L1`) -> `L1` (`org_bus:L2`) -> `L2` (`org_bus:L3`) -> `L3` (`swarm:subagent`, label `level:L3`, `--l3` / `--l3-subagent` model flags). `L4+` is rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`. Default concurrency caps are `#unlimited` (`null`) across all tiers — zero arbitrary slot caps; bounded only by disjoint ownership and backpressure.
-- **L2 Rule:** Under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), L2 ONLY delegates execution to Top-Level Mode A L3 leads (or isolated/disjoint 1-hop snipers via `fractalpus bus launch-sniper`; no arbitrary `sniper_max_files` cap).
+- **L2 Rule:** Under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), L2 ONLY delegates execution to Top-Level Mode A L3 leads (or isolated/disjoint 1-hop snipers via `fractalpus bus launch-sniper`, chosen by coupling and risk — never arbitrary file-count thresholds).
 - **Hooks & Recovery:** `hooks.json` wires 1-process-per-phase hooks (`hooks/session_start.py`, `hooks/fractal_topology_guard.py`, and `hooks/pcp_recovery_hook.py`, which restores PCP on `CHECKPOINT #1` and emits `[SHIFT_ROTATION_TRIGGER]` at `pcp_rotation_compactions: 2`).
 - **Push-First Comms v2:** Event-driven coordination via `bus send`, `bus directory`, `bus inbox`, and `bus done` over a logical `@role`/`#topic` directory with a singleton `autopilot` heartbeat — replacing legacy `bus watch` polling.
 - **Dual-Mode Native Blood Core & 3-Layer Anti-Brick Shield:** `fractalpus-native/` (Blood crates with typed `needs`/`fails` effects; live crate count synced below) separates runtime SHA-256 binary dispatch (`scripts/dual_mode_dispatch.py` with fail-closed Python fallback) from cutover Pareto verdict gating (`fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py` `NativeParetoOracle`). Hooks are protected by pure-stdlib Bucket-A rules, `python -I -S -B` isolation canaries (`fractalpus/hook_isolation_canary.py`), and atomic A/B rollback + watchdog (`fractalpus/autopilot/daemon_supervisor.py`).

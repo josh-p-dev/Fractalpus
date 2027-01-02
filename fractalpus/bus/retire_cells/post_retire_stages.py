@@ -311,7 +311,7 @@ def _settle_and_record_single_cid(
     eff_specialist_id = str(card.get("specialist_id") or ctx.get("specialist_id") or "").strip() or (
         f"{role_val}:{'+'.join(eff_overlay_ids)}" if eff_overlay_ids else role_val
     )
-    def _exec_bai_and_outcome_hooks() -> None:
+    def _exec_primary_outcome_recording() -> None:
         bai_mem_res = _record_active_bai_and_specialist_memory_on_retire(
             target_ops=target_ops, cid=cid, role_val=role_val, gear_val=gear_val,
             task_family=eff_task_family, overlay_ids=eff_overlay_ids, squad_id=eff_squad_id,
@@ -323,6 +323,8 @@ def _settle_and_record_single_cid(
             observation_id=f"retire:{cid}:{resolved_wave_id}",
         )
         result.setdefault("bai_racer_updates", []).append(bai_mem_res)
+
+    def _exec_secondary_outcome_hooks() -> None:
         hooks_res = _emit_retire_ss31_reopen_witness_hooks(
             target_ops=target_ops, repo_root=repo_root, cid=cid, five_state=five_state,
             task_family=eff_task_family, card=card, ctx=ctx, evidence=evidence,
@@ -334,10 +336,14 @@ def _settle_and_record_single_cid(
         if crit_env is not None:
             result.setdefault("critical_resynthesis_envelopes", []).append(crit_env)
 
+    # Critical outcome attribution (role_outcomes.jsonl, .auto_evolve_state.json,
+    # routing_ledger.jsonl, bandit_state.json) MUST run synchronously so short-lived
+    # CLI retire exits never kill daemon threads before outcomes hit disk.
+    _exec_primary_outcome_recording()
     if sync_telemetry or _has_direct_attr(ob, "_emit_retire_tier_outcome"):
-        _exec_bai_and_outcome_hooks()
+        _exec_secondary_outcome_hooks()
     else:
-        _defer_post_retire_task(_exec_bai_and_outcome_hooks, name=f"bus-retire-outcome-hooks-{cid[:8]}")
+        _defer_post_retire_task(_exec_secondary_outcome_hooks, name=f"bus-retire-outcome-hooks-{cid[:8]}")
         result["outcome_hooks_deferred"] = True
     shift_record: dict[str, Any] = {
         "conversation_id": cid, "budget_reservation_id": res_id, "level": level_val,
@@ -403,24 +409,29 @@ def _run_post_retire_tail_hooks(
             result["backlog_custody_transfer"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             _log_degraded_hook("integration_backlog_custody", exc, ops_dir=target_ops)
 
+    # Critical causal blame + Brier/Thompson feedback MUST run synchronously so
+    # retire receipts and defect signals are never dropped in a daemon thread.
+    if target_ops.exists() and shift_records:
+        try:
+            blame_report = _attribute_and_record_causal_blame_on_retire(
+                target_ops=target_ops, shift_records=shift_records,
+            )
+            result["causal_blame"] = blame_report
+            result["causal_blame_records_emitted"] = blame_report["blame_records_emitted"]
+            result["brier_outcomes_emitted"] = blame_report["brier_outcomes_emitted"]
+        except Exception as exc:
+            _log_degraded_hook("causal_blame", exc, ops_dir=target_ops)
+        if any(r.get("outcome_verified") for r in shift_records):
+            try:
+                result["thompson_updates"] = _update_thompson_bandit_on_retire(
+                    target_ops=target_ops, repo_root=repo_root, shift_records=shift_records,
+                )
+            except Exception as exc:
+                _log_degraded_hook("thompson_bandit", exc, ops_dir=target_ops)
+
     def _run_deferred_telemetry() -> None:
         if target_ops.exists() and shift_records:
-            try:
-                blame_report = _attribute_and_record_causal_blame_on_retire(
-                    target_ops=target_ops, shift_records=shift_records,
-                )
-                result["causal_blame"] = blame_report
-                result["causal_blame_records_emitted"] = blame_report["blame_records_emitted"]
-                result["brier_outcomes_emitted"] = blame_report["brier_outcomes_emitted"]
-            except Exception as exc:
-                _log_degraded_hook("causal_blame", exc, ops_dir=target_ops)
             if any(r.get("outcome_verified") for r in shift_records):
-                try:
-                    result["thompson_updates"] = _update_thompson_bandit_on_retire(
-                        target_ops=target_ops, repo_root=repo_root, shift_records=shift_records,
-                    )
-                except Exception as exc:
-                    _log_degraded_hook("thompson_bandit", exc, ops_dir=target_ops)
                 try:
                     result["pareto_bandit_updates"] = _update_pareto_bandit_on_retire(
                         target_ops=target_ops, shift_records=shift_records,

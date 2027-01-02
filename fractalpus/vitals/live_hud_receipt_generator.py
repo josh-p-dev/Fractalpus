@@ -549,6 +549,7 @@ def generate_smartscript_adoption_cockpit(
 
     tier_mix: dict[str, int] = {"S0": 0, "S1": 0, "S2": 0}
     total_events = 0
+    ss_hits = 0
     missed_count = 0
     crystallized_names: set[str] = set()
     token_uplift_sum = 0.0
@@ -556,6 +557,34 @@ def generate_smartscript_adoption_cockpit(
     has_token_uplift = False
     has_usd_uplift = False
     measured = False
+    seen_ss_ids: set[str] = set()
+
+    def _infer_gear(row: Mapping[str, Any]) -> str | None:
+        detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+        for source in (row, detail):
+            raw_gear = source.get("gear") or source.get("tier") or source.get("smartscript_tier")
+            if isinstance(raw_gear, str):
+                gear_key = raw_gear.strip().upper()
+                if gear_key in tier_mix:
+                    return gear_key
+        kind_val = str(row.get("kind") or "").strip().lower()
+        state_val = str(row.get("state") or "").strip().lower()
+        is_ss_event = (
+            (kind_val == "smartscript" and state_val in {"executed", "effective", "verified"})
+            or (row.get("success") is True and bool(row.get("skill_id")))
+        )
+        if not is_ss_event:
+            return None
+        hint = " ".join(
+            str(source.get(k) or "")
+            for source in (row, detail)
+            for k in ("execution_mode", "model", "s2_model", "s1_model")
+        ).lower()
+        if "system2" in hint or "deepseek" in hint or "s2" in hint.split("_"):
+            return "S2"
+        if "jev" in hint or "s1" in hint.split("_"):
+            return "S1"
+        return "S0"
 
     receipt_path = ops_dir / "smartscript_adoption_receipt.json"
     if receipt_path.is_file():
@@ -571,6 +600,9 @@ def generate_smartscript_adoption_cockpit(
                     val = raw_mix.get(gear)
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
                         tier_mix[gear] = int(val)
+            raw_hits = raw.get("ss_hits")
+            if isinstance(raw_hits, (int, float)) and not isinstance(raw_hits, bool):
+                ss_hits = max(ss_hits, int(raw_hits))
             raw_missed = raw.get("missed_smartscript_count")
             if isinstance(raw_missed, (int, float)) and not isinstance(raw_missed, bool):
                 missed_count = int(raw_missed)
@@ -605,12 +637,19 @@ def generate_smartscript_adoption_cockpit(
             if not isinstance(row, Mapping):
                 continue
             total_events += 1
-            raw_gear = row.get("gear") or row.get("tier") or row.get("smartscript_tier")
-            if isinstance(raw_gear, str):
-                gear_key = raw_gear.strip().upper()
-                if gear_key in tier_mix:
-                    tier_mix[gear_key] += 1
-                    measured = True
+            detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+            gear_key = _infer_gear(row)
+            if gear_key in tier_mix:
+                tier_mix[gear_key] += 1
+                ss_hits += 1
+                measured = True
+                for id_val in (
+                    row.get("execution_id"),
+                    row.get("event_id"),
+                    detail.get("receipt_id"),
+                ):
+                    if isinstance(id_val, str) and id_val.strip():
+                        seen_ss_ids.add(id_val.strip())
             event_name = str(row.get("event") or "").strip().lower()
             state_name = str(row.get("state") or "").strip().lower()
             if (
@@ -634,15 +673,87 @@ def generate_smartscript_adoption_cockpit(
                     crystallized_names.add(name.strip())
                     measured = True
             row_tok = row.get("pareto_token_uplift")
-            if isinstance(row_tok, (int, float)) and not isinstance(row_tok, bool):
+            if row_tok is None:
+                row_tok = detail.get("pareto_token_uplift")
+            if row_tok is None:
+                row_tok = detail.get("tokens_saved")
+            if isinstance(row_tok, (int, float)) and not isinstance(row_tok, bool) and row_tok > 0:
                 token_uplift_sum += float(row_tok)
                 has_token_uplift = True
                 measured = True
             row_usd = row.get("pareto_usd_uplift")
-            if isinstance(row_usd, (int, float)) and not isinstance(row_usd, bool):
+            if row_usd is None:
+                row_usd = detail.get("pareto_usd_uplift")
+            if row_usd is None:
+                row_usd = detail.get("usd_saved")
+            if isinstance(row_usd, (int, float)) and not isinstance(row_usd, bool) and row_usd > 0:
                 usd_uplift_sum += float(row_usd)
                 has_usd_uplift = True
                 measured = True
+
+    for rel_receipt in (
+        ops_dir / "smartscripts" / "exec_receipts.jsonl",
+        ops_dir / "smartscripts" / "receipts.jsonl",
+    ):
+        if not rel_receipt.is_file():
+            continue
+        try:
+            rec_lines = rel_receipt.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw_line in rec_lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, Mapping):
+                continue
+            if str(rec.get("execution_mode") or "").strip().lower() == "dry_run" or rec.get("dry_run") is True:
+                continue
+            if rec.get("success") is not True:
+                continue
+            rec_ids = [
+                str(rec.get(k)).strip()
+                for k in ("execution_id", "receipt_id")
+                if isinstance(rec.get(k), str) and str(rec.get(k)).strip()
+            ]
+            if rec_ids and any(rid in seen_ss_ids for rid in rec_ids):
+                continue
+            gear_key = _infer_gear(rec) or "S0"
+            tier_mix[gear_key] += 1
+            ss_hits += 1
+            total_events += 1
+            measured = True
+            for rid in rec_ids:
+                seen_ss_ids.add(rid)
+            tok_val = rec.get("tokens_saved")
+            if tok_val is None:
+                tok_val = rec.get("tokens_saved_est")
+            if isinstance(tok_val, (int, float)) and not isinstance(tok_val, bool) and tok_val > 0:
+                token_uplift_sum += float(tok_val)
+                has_token_uplift = True
+            usd_val = rec.get("usd_saved")
+            if isinstance(usd_val, (int, float)) and not isinstance(usd_val, bool) and usd_val > 0:
+                usd_uplift_sum += float(usd_val)
+                has_usd_uplift = True
+
+    cursor_path = ops_dir / "smartscripts" / "crystallizer_cursor.json"
+    if cursor_path.is_file():
+        try:
+            cursor_data = json.loads(cursor_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            cursor_data = None
+        if isinstance(cursor_data, Mapping):
+            for key in ("newly_crystallized_names", "crystallized", "activated_skills"):
+                vals = cursor_data.get(key)
+                if isinstance(vals, list):
+                    for item in vals:
+                        if isinstance(item, str) and item.strip():
+                            crystallized_names.add(item.strip())
+                            measured = True
 
     tier_total = tier_mix["S0"] + tier_mix["S1"] + tier_mix["S2"]
     denom = max(total_events, tier_total)
@@ -656,6 +767,7 @@ def generate_smartscript_adoption_cockpit(
         "generated_utc": now.isoformat(),
         "status": "MEASURED" if measured else "UNMEASURED",
         "adoption_pct": adoption_pct,
+        "ss_hits": ss_hits,
         "tier_mix": tier_mix,
         "pareto_token_uplift": round(token_uplift_sum, 3) if has_token_uplift else None,
         "pareto_usd_uplift": round(usd_uplift_sum, 6) if has_usd_uplift else None,

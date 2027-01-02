@@ -34,6 +34,9 @@ from fractalpus.autopilot.shift_staleness_watchdog import (
 from fractalpus.autopilot.shift_staleness_watchdog import run_shift_staleness_watchdog
 from fractalpus.ci.autonomous_ci_healer import run_ci_self_heal_tick
 from fractalpus.federation_v2.cross_repo_compounding_hub import CrossRepoCompoundingHub
+from fractalpus.release_train.micro_release_cadence import (
+    run_micro_release_cadence_tick,
+)
 from fractalpus.routing.s2_floor_arbitrage import (
     AdaptiveConcurrencyGovernor,
     HeadroomSnapshot,
@@ -410,6 +413,10 @@ class AutopilotTickOrganWiring:
         staleness_inbox_enqueuer: Callable[[str, dict[str, Any]], Any] | None = None,
         staleness_state_path: Path | str | None = None,
         staleness_debounce_seconds: float = DEFAULT_STALENESS_DEBOUNCE_SECONDS,
+        release_cadence_branch: str | None = None,
+        release_cadence_ci_provider: Callable[..., Any] | None = None,
+        release_cadence_auto_trigger: Callable[..., Any] | None = None,
+        release_cadence_alert_emitter: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Run all 3 wired organ phases, persist receipts atomically, and return the receipt."""
         now = _utc_now(now_utc)
@@ -608,6 +615,29 @@ class AutopilotTickOrganWiring:
             }
         staleness_phase["latency_ms"] = round((time.perf_counter() - p7_start) * 1000.0, 3)
 
+        # Phase 8: Non-blocking continuous micro-release cadence check (fail-open)
+        p8_start = time.perf_counter()
+        try:
+            release_cadence_phase = run_micro_release_cadence_tick(
+                self.repo_root,
+                branch=release_cadence_branch,
+                ci_provider=release_cadence_ci_provider,
+                auto_trigger=release_cadence_auto_trigger,
+                alert_emitter=release_cadence_alert_emitter,
+                now_utc=now,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-open organ phase
+            release_cadence_phase = {
+                "ok": False,
+                "due": False,
+                "reason": "cadence_tick_error",
+                "error": f"{type(exc).__name__}: {exc}",
+                "alert_emitted": False,
+                "triggered": False,
+                "deduplicated": False,
+            }
+        release_cadence_phase["latency_ms"] = round((time.perf_counter() - p8_start) * 1000.0, 3)
+
         total_latency_ms = round((time.perf_counter() - tick_start) * 1000.0, 3)
         hud_ms = float(hud_latency_ms or 0.0)
         smartscript_ms = float(heal_latency_ms or 0.0)
@@ -631,6 +661,7 @@ class AutopilotTickOrganWiring:
             "rsi_flywheel_ms": float(rsi_phase.get("latency_ms") or 0.0),
             "cross_repo_sync_ms": float(cross_repo_sync_phase.get("latency_ms") or 0.0),
             "shift_staleness_watchdog_ms": float(staleness_phase.get("latency_ms") or 0.0),
+            "release_cadence_ms": float(release_cadence_phase.get("latency_ms") or 0.0),
             "total_ms": float(total_latency_ms or 0.0),
         }
 
@@ -656,6 +687,7 @@ class AutopilotTickOrganWiring:
             "rsi_flywheel": rsi_phase,
             "cross_repo_smartscript_sync": cross_repo_sync_phase,
             "shift_staleness_watchdog": staleness_phase,
+            "release_cadence": release_cadence_phase,
             "phases": {
                 "hud_refresh": hud_phase,
                 "smartscript_auto_heal": heal_phase,
@@ -664,6 +696,7 @@ class AutopilotTickOrganWiring:
                 "rsi_flywheel": rsi_phase,
                 "cross_repo_smartscript_sync": cross_repo_sync_phase,
                 "shift_staleness_watchdog": staleness_phase,
+                "release_cadence": release_cadence_phase,
             },
         }
 
@@ -691,6 +724,9 @@ class AutopilotTickOrganWiring:
             "cross_repo_imported_count": int(cross_repo_sync_phase.get("imported_count", 0) or 0),
             "shift_staleness_stale_count": int(staleness_phase.get("stale_count", 0) or 0),
             "shift_staleness_alerted_count": int(staleness_phase.get("alerted_count", 0) or 0),
+            "release_cadence_due": bool(release_cadence_phase.get("due", False)),
+            "release_cadence_reason": str(release_cadence_phase.get("reason") or ""),
+            "release_cadence_triggered": bool(release_cadence_phase.get("triggered", False)),
         }
         _append_history_line(self.history_path, history_summary)
         return receipt

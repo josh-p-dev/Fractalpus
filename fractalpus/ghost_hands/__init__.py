@@ -15,7 +15,7 @@ cold imports:
 
 from __future__ import annotations
 
-import importlib
+from types import ModuleType
 from typing import Any
 
 _SUBMODULES: frozenset[str] = frozenset(
@@ -304,14 +304,50 @@ __all__ = [
 ]
 
 
+def _load_submodule(mod_name: str) -> ModuleType:
+    """Lazily import a sibling submodule using static AST-visible imports.
+
+    Uses ``import pkg.submod as mod`` (never ``from pkg import submod``) so
+    Python does not recursively re-enter ``__getattr__`` while the submodule is
+    not yet bound in package globals.
+    """
+    if mod_name == "browser_farm":
+        import fractalpus.ghost_hands.browser_farm as mod
+    elif mod_name == "closed_loop_agent":
+        import fractalpus.ghost_hands.closed_loop_agent as mod
+    elif mod_name == "hardware_choreographer":
+        import fractalpus.ghost_hands.hardware_choreographer as mod
+    elif mod_name == "mosaic_recorder":
+        import fractalpus.ghost_hands.mosaic_recorder as mod
+    elif mod_name == "native_focus_guard_bridge":
+        import fractalpus.ghost_hands.native_focus_guard_bridge as mod
+    elif mod_name == "native_hdesk_lease_bridge":
+        import fractalpus.ghost_hands.native_hdesk_lease_bridge as mod
+    elif mod_name == "native_yield_gate_bridge":
+        import fractalpus.ghost_hands.native_yield_gate_bridge as mod
+    elif mod_name == "orchestrator":
+        import fractalpus.ghost_hands.orchestrator as mod
+    elif mod_name == "perception":
+        import fractalpus.ghost_hands.perception as mod
+    elif mod_name == "safety_walls":
+        import fractalpus.ghost_hands.safety_walls as mod
+    elif mod_name == "seat_runtime":
+        import fractalpus.ghost_hands.seat_runtime as mod
+    elif mod_name == "world_state":
+        import fractalpus.ghost_hands.world_state as mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no submodule {mod_name!r}")
+    return mod
+
+
 def __getattr__(name: str) -> Any:
     if name in _SUBMODULES:
-        mod = importlib.import_module(f".{name}", package=__name__)
+        mod = _load_submodule(name)
         globals()[name] = mod
         return mod
     mod_name = _SYMBOL_TO_MODULE.get(name)
     if mod_name is not None:
-        mod = importlib.import_module(f".{mod_name}", package=__name__)
+        mod = _load_submodule(mod_name)
         val = getattr(mod, name)
         globals()[name] = val
         return val

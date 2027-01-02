@@ -27,10 +27,9 @@ _REGISTER_CELLS: list[str] | None = None
 
 def _get_shared_module() -> ModuleType:
     """Lazily import ``fractalpus.bus_cells._shared`` without top-level package cycles."""
-    mod = sys.modules.get(f"{__name__}._shared")
-    if mod is not None:
-        return mod
-    return importlib.import_module("._shared", package=__name__)
+    import fractalpus.bus_cells._shared as shared_mod
+
+    return shared_mod
 
 __all__ = [
     "discover_cell_names",

@@ -6,7 +6,7 @@ during concurrent cold imports.
 
 from __future__ import annotations
 
-import importlib
+from types import ModuleType
 from typing import Any
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
@@ -154,12 +154,44 @@ __all__ = [
 ]
 
 
+def _load_submodule(mod_name: str) -> ModuleType:
+    """Lazily import a sibling submodule using static AST-visible imports.
+
+    Uses ``import pkg.submod as mod`` (never ``from pkg import submod``) so
+    Python does not recursively re-enter ``__getattr__`` while the submodule is
+    not yet bound in package globals.
+    """
+    if mod_name == "activation_receipt":
+        import fractalpus.upgrade_cells.activation_receipt as mod
+    elif mod_name == "bin_pruner":
+        import fractalpus.upgrade_cells.bin_pruner as mod
+    elif mod_name == "canary_rollback":
+        import fractalpus.upgrade_cells.canary_rollback as mod
+    elif mod_name == "dirty_install_healer":
+        import fractalpus.upgrade_cells.dirty_install_healer as mod
+    elif mod_name == "local_main_sync":
+        import fractalpus.upgrade_cells.local_main_sync as mod
+    elif mod_name == "monotonic_guard":
+        import fractalpus.upgrade_cells.monotonic_guard as mod
+    elif mod_name == "native_bin_parity":
+        import fractalpus.upgrade_cells.native_bin_parity as mod
+    elif mod_name == "native_epoch_stamp_bridge":
+        import fractalpus.upgrade_cells.native_epoch_stamp_bridge as mod
+    elif mod_name == "shadow_eviction":
+        import fractalpus.upgrade_cells.shadow_eviction as mod
+    elif mod_name == "stale_egg_info_eviction":
+        import fractalpus.upgrade_cells.stale_egg_info_eviction as mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no submodule {mod_name!r}")
+    return mod
+
+
 def __getattr__(name: str) -> Any:
     entry = _EXPORT_MAP.get(name)
     if entry is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = entry
-    mod = importlib.import_module(f".{mod_name}", package=__name__)
+    mod = _load_submodule(mod_name)
     val = getattr(mod, attr_name)
     globals()[name] = val
     return val

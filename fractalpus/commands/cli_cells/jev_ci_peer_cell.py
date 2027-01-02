@@ -438,11 +438,18 @@ def cmd_peer_review_status(args: argparse.Namespace) -> int:
     if not isinstance(providers, dict):
         providers = {}
         result["providers"] = providers
-    cc_info = providers.get("claude-code")
-    if not isinstance(cc_info, dict):
-        cc_info = {}
+    cc_legacy = providers.pop("claude-code", None)
+    cc_existing = providers.get("claude_code")
+    cc_info: dict[str, Any] = {}
+    if isinstance(cc_legacy, dict):
+        cc_info.update(cc_legacy)
+    if isinstance(cc_existing, dict):
+        cc_info.update(cc_existing)
     cc_info.setdefault("enabled", cc_enabled)
     cc_info.setdefault("available", bool(claude_path))
+    cc_info.setdefault("cli_available", bool(claude_path))
+    cc_info.setdefault("effort", None)
+    cc_info.setdefault("default_model", None)
     cc_info["binary_path"] = claude_path
     cc_info["consent_status"] = "granted" if cc_enabled else "unasked"
     cc_info["next_step"] = (
@@ -450,7 +457,7 @@ def cmd_peer_review_status(args: argparse.Namespace) -> int:
         if cc_enabled
         else "fractalpus peer-review enable claude-code"
     )
-    providers["claude-code"] = cc_info
+    providers["claude_code"] = cc_info
 
     if getattr(args, "json", False):
         print(json.dumps(result, indent=2))
@@ -458,7 +465,7 @@ def cmd_peer_review_status(args: argparse.Namespace) -> int:
         for name, info in providers.items():
             if isinstance(info, dict):
                 extra = ""
-                if name == "claude-code":
+                if name == "claude_code":
                     extra = (
                         f" binary={info.get('binary_path') or 'not-found'}"
                         f" consent={info.get('consent_status')}"

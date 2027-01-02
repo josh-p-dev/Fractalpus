@@ -177,6 +177,7 @@ class RoutingEconomy:
         banned_substrings: Sequence[str] | None = None,
         state_path: str | Path | None = None,
         config: Mapping[str, Any] | None = None,
+        negative_ledger_path: str | Path | None = None,
     ) -> None:
         self.mode: str = str(mode or "active").strip().lower()
         self.banned_substrings = tuple(banned_substrings) if banned_substrings is not None else None
@@ -190,6 +191,11 @@ class RoutingEconomy:
             self.arms = DEFAULT_ARMS
         self.dual = LagrangianBudgetDual(total_budget=total_budget)
         self._racer = NormalMixtureBAIRacer([a.arm_id for a in self.arms])
+        self.negative_ledger_path: str | None = (
+            str(negative_ledger_path).strip()
+            if negative_ledger_path is not None and str(negative_ledger_path).strip()
+            else None
+        )
         self._state_path = Path(state_path) if state_path is not None else None
         if self._state_path is not None:
             if self._state_path.is_file():
@@ -209,6 +215,8 @@ class RoutingEconomy:
             return
         if "mode" in raw:
             self.mode = str(raw["mode"] or "active").strip().lower()
+        if raw.get("negative_ledger_path") and not self.negative_ledger_path:
+            self.negative_ledger_path = str(raw["negative_ledger_path"]).strip() or None
         if isinstance(raw.get("dual"), Mapping):
             self.dual = LagrangianBudgetDual.from_dict(raw["dual"])
         if isinstance(raw.get("bai_racer"), Mapping):
@@ -317,6 +325,7 @@ class RoutingEconomy:
     ) -> int:
         """Read real failure/bounce entries from a JSONL negative ledger into the racer."""
         path = Path(negative_ledger_path)
+        self.negative_ledger_path = str(path)
         if not path.is_file():
             return 0
         count = 0
@@ -380,6 +389,7 @@ class RoutingEconomy:
             "mode": self.mode,
             "dual": self.dual.to_dict(),
             "bai_racer": self._racer.to_dict(),
+            "negative_ledger_path": self.negative_ledger_path,
         }
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")

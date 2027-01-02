@@ -3,11 +3,105 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from fractalpus.bus.retire_cells.attribution import _has_utilization_veto
 from fractalpus.bus.retire_cells.common import _log_degraded_hook, _utc_now_iso
+
+_FAIL_OR_BOUNCE_VERDICTS = frozenset(
+    {"fail", "failed", "failure", "bounce", "bounced", "ci_bounce", "rejected", "error", "rolled_back"}
+)
+
+
+def _read_git_head_sha(path: pathlib.Path | None) -> str:
+    """Best-effort git HEAD SHA lookup for a worktree/repo directory."""
+    if path is None or not path.exists():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+            if sha:
+                return sha
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _extract_retire_routing_metadata(
+    *,
+    evidence: Mapping[str, Any],
+    five_state: str,
+    card: Mapping[str, Any] | None = None,
+    worktree_path: pathlib.Path | None = None,
+    repo_root: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Extract real model, candidate_sha, and PR/CI bounce verdict from card, DONE.json, and git HEAD."""
+    done_data = evidence.get("done_sentinel_data")
+    done_map: Mapping[str, Any] = done_data if isinstance(done_data, Mapping) else {}
+    card_map: Mapping[str, Any] = card if isinstance(card, Mapping) else {}
+
+    def _first_non_empty(keys: Sequence[str], *sources: Mapping[str, Any]) -> str:
+        for src in sources:
+            for k in keys:
+                val = src.get(k)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return ""
+
+    model = _first_non_empty(
+        ("model", "model_id", "resolved_model", "model_name"),
+        evidence,
+        done_map,
+        card_map,
+    )
+    candidate_sha = _first_non_empty(
+        ("candidate_sha", "commit_sha", "head_sha", "pr_head_sha", "sha"),
+        evidence,
+        done_map,
+        card_map,
+    )
+    if not candidate_sha:
+        wt_candidate = worktree_path
+        if wt_candidate is None:
+            raw_wt = _first_non_empty(("worktree_path", "worktree"), card_map, done_map, evidence)
+            if raw_wt:
+                wt_candidate = pathlib.Path(raw_wt)
+        candidate_sha = _read_git_head_sha(wt_candidate) or _read_git_head_sha(repo_root)
+
+    raw_verdict = _first_non_empty(
+        ("verifier_verdict", "pr_verdict", "ci_verdict", "ci_status", "verdict"),
+        evidence,
+        done_map,
+        card_map,
+    ).lower()
+
+    ci_bounced = bool(
+        evidence.get("ci_bounced") is True
+        or done_map.get("ci_bounced") is True
+        or card_map.get("ci_bounced") is True
+        or evidence.get("first_pass_ci") is False
+        or done_map.get("first_pass_ci") is False
+        or raw_verdict in _FAIL_OR_BOUNCE_VERDICTS
+        or five_state in {"VERIFIED_FAIL", "ROLLED_BACK"}
+    )
+    done_present = bool(done_map) or bool(evidence.get("done_sentinel_found") is True)
+    return {
+        "model": model,
+        "candidate_sha": candidate_sha,
+        "verdict": raw_verdict or five_state.lower(),
+        "ci_bounced": ci_bounced,
+        "done_present": done_present,
+    }
+
 
 def _record_active_bai_and_specialist_memory_on_retire(
     *,
@@ -28,6 +122,8 @@ def _record_active_bai_and_specialist_memory_on_retire(
     utilized_behavior_verified: bool = True,
     attribution_rejected: bool = False,
     observation_id: str = "",
+    card: Mapping[str, Any] | None = None,
+    worktree_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Forward specialist/persona/placebo identity to ONE live ACTIVE NormalMixtureBAIRacer + specialist_memory.
 
@@ -53,8 +149,83 @@ def _record_active_bai_and_specialist_memory_on_retire(
         out["bai_racer_skipped_reason"] = "attribution_rejected"
         return out
 
-    eff_reward = float(evidence.get("reward_scalar") or (1.0 if five_state == "VERIFIED_PASS" else 0.0))
+    meta = _extract_retire_routing_metadata(
+        evidence=evidence,
+        five_state=five_state,
+        card=card,
+        worktree_path=worktree_path,
+        repo_root=target_ops.parent,
+    )
+    out["model"] = meta["model"]
+    out["candidate_sha"] = meta["candidate_sha"]
+    out["ci_bounced"] = meta["ci_bounced"]
+    out["done_present"] = meta["done_present"]
+
+    raw_reward = evidence.get("reward_scalar")
+    if raw_reward is not None and not isinstance(raw_reward, bool):
+        eff_reward = float(raw_reward)
+    elif meta["ci_bounced"]:
+        eff_reward = 0.0
+    elif five_state == "VERIFIED_PASS" and evidence.get("outcome_verified") is True and meta["done_present"]:
+        eff_reward = 1.0
+    else:
+        eff_reward = 0.0
     fallback_arm = f"{specialist_id}|{','.join(overlay_ids) or 'base'}|{gear_val or 'active'}"
+
+    # 0. Persist non-hollow routing_ledger.jsonl row + live negative ledger bounce ingestion
+    try:
+        ledger_path = target_ops / "routing_ledger.jsonl"
+        neg_ledger_path = target_ops / "routing_negative_ledger.jsonl"
+        if meta["model"] or meta["candidate_sha"] or meta["ci_bounced"]:
+            ledger_row: dict[str, Any] = {
+                "timestamp_utc": _utc_now_iso(),
+                "conversation_id": cid,
+                "role": role_val,
+                "gear": gear_val,
+                "task_family": task_family,
+                "model": meta["model"],
+                "candidate_sha": meta["candidate_sha"],
+                "verdict": meta["verdict"],
+                "five_state": five_state,
+                "ci_bounced": bool(meta["ci_bounced"]),
+                "done_present": bool(meta["done_present"]),
+                "reward_scalar": eff_reward if (meta["done_present"] or meta["ci_bounced"] or raw_reward is not None) else None,
+            }
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            with ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(ledger_row, sort_keys=True, ensure_ascii=False) + "\n")
+            out["routing_ledger_recorded"] = True
+
+        if meta["ci_bounced"]:
+            from fractalpus.routing_economy import record_routing_economy_outcome
+
+            neg_row: dict[str, Any] = {
+                "timestamp_utc": _utc_now_iso(),
+                "conversation_id": cid,
+                "model": meta["model"],
+                "candidate_sha": meta["candidate_sha"],
+                "verdict": meta["verdict"],
+                "five_state": five_state,
+                "quality": 0.0,
+                "reward_scalar": 0.0,
+                "reason": "ci_bounce_or_failed_verdict",
+            }
+            neg_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            with neg_ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(neg_row, sort_keys=True, ensure_ascii=False) + "\n")
+            econ_res = record_routing_economy_outcome(
+                ops_dir=target_ops,
+                model=meta["model"],
+                tier=gear_val,
+                quality=None,
+                verified=None,
+                context={"role": role_val, "task_family": task_family, "ci_bounced": True},
+                negative_ledger_path=neg_ledger_path,
+            )
+            out["negative_ledger_path"] = str(neg_ledger_path)
+            out["negative_ledger_ingested"] = int(econ_res.get("negative_ledger_ingested") or 0)
+    except (OSError, ValueError, TypeError, ImportError) as exc:
+        _log_degraded_hook("routing_economy.retire_negative_ledger", exc, ops_dir=target_ops)
 
     # 1. Closed-loop RoleOutcomeV1 + bandit posterior + capability ledger attribution
     out["role_outcome_recorded"] = False

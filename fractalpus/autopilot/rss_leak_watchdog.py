@@ -18,6 +18,8 @@ from typing import Any
 
 _SCHEMA_VERSION = "1.0"
 _VALID_ACTIONS = frozenset({"healthy", "observe", "rotate_daemon"})
+_VALID_PRESSURE_LEVELS = frozenset({"low", "moderate", "high", "critical"})
+_GIB_BYTES = float(1024**3)
 
 
 def _parse_utc_datetime(value: datetime | str, *, name: str) -> datetime:
@@ -210,6 +212,214 @@ class RSSWatchdogVerdict:
             reason=raw["reason"],
             schema_version=raw.get("schema_version", _SCHEMA_VERSION),
         )
+
+
+def detect_host_memory_bytes() -> tuple[int, int]:
+    """Detect ``(total_bytes, available_bytes)`` host physical RAM via stdlib probes."""
+    if os.name == "nt":
+        try:
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total = int(stat.ullTotalPhys)
+                avail = int(stat.ullAvailPhys)
+                if total > 0 and avail >= 0:
+                    return total, min(avail, total)
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            total = 0
+            avail: int | None = None
+            mem_free = 0
+            buffers = 0
+            cached = 0
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                key = parts[0]
+                if key == "MemTotal:":
+                    total = int(parts[1]) * 1024
+                elif key == "MemAvailable:":
+                    avail = int(parts[1]) * 1024
+                elif key == "MemFree:":
+                    mem_free = int(parts[1]) * 1024
+                elif key == "Buffers:":
+                    buffers = int(parts[1]) * 1024
+                elif key == "Cached:":
+                    cached = int(parts[1]) * 1024
+            if total > 0:
+                resolved_avail = avail if avail is not None else (mem_free + buffers + cached)
+                return total, max(0, min(resolved_avail, total))
+        except (OSError, ValueError):
+            pass
+
+    total_only = detect_total_host_ram_bytes()
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            avail_pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+            avail_val = max(0, page_size * avail_pages)
+            return total_only, min(avail_val, total_only)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    raise RuntimeError("Unable to detect available physical host RAM via stdlib probes")
+
+
+@dataclass(frozen=True)
+class HostMemoryPressure:
+    """Proportional host RAM-pressure backpressure snapshot (zero static caps)."""
+
+    available_ram_gb: float
+    total_ram_gb: float
+    used_ratio: float
+    pressure_level: str
+    recommended_parallel_budget: int
+    cpu_count: int
+    rss_pressure_ratio: float
+    observed_utc: str
+    schema_version: str = _SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _require_finite_float(self.available_ram_gb, name="available_ram_gb")
+        _require_finite_float(self.total_ram_gb, name="total_ram_gb")
+        if self.total_ram_gb <= 0.0:
+            raise ValueError("total_ram_gb must be > 0")
+        _require_finite_float(self.used_ratio, name="used_ratio")
+        if not isinstance(self.pressure_level, str) or self.pressure_level not in _VALID_PRESSURE_LEVELS:
+            raise ValueError(f"pressure_level must be one of {sorted(_VALID_PRESSURE_LEVELS)}")
+        _require_non_negative_int(
+            self.recommended_parallel_budget, name="recommended_parallel_budget"
+        )
+        _require_positive_int(self.cpu_count, name="cpu_count")
+        _require_finite_float(self.rss_pressure_ratio, name="rss_pressure_ratio")
+        observed_dt = _parse_utc_datetime(self.observed_utc, name="observed_utc")
+        object.__setattr__(self, "observed_utc", _format_utc_iso(observed_dt))
+        if not isinstance(self.schema_version, str) or not self.schema_version.strip():
+            raise ValueError("schema_version must be a non-blank string")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "available_ram_gb": self.available_ram_gb,
+            "total_ram_gb": self.total_ram_gb,
+            "used_ratio": self.used_ratio,
+            "pressure_level": self.pressure_level,
+            "recommended_parallel_budget": self.recommended_parallel_budget,
+            "cpu_count": self.cpu_count,
+            "rss_pressure_ratio": self.rss_pressure_ratio,
+            "observed_utc": self.observed_utc,
+            "schema_version": self.schema_version,
+        }
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> HostMemoryPressure:
+        if not isinstance(raw, Mapping):
+            raise TypeError("HostMemoryPressure payload must be a mapping")
+        return cls(
+            available_ram_gb=raw["available_ram_gb"],
+            total_ram_gb=raw["total_ram_gb"],
+            used_ratio=raw["used_ratio"],
+            pressure_level=raw["pressure_level"],
+            recommended_parallel_budget=raw["recommended_parallel_budget"],
+            cpu_count=raw["cpu_count"],
+            rss_pressure_ratio=raw.get("rss_pressure_ratio", 0.0),
+            observed_utc=raw["observed_utc"],
+            schema_version=raw.get("schema_version", _SCHEMA_VERSION),
+        )
+
+
+def evaluate_host_memory_pressure(
+    *,
+    available_ram_bytes: int | None = None,
+    total_ram_bytes: int | None = None,
+    cpu_count: int | None = None,
+    rss_pressure_bytes: int = 0,
+    per_worker_ram_gb: float = 1.0,
+    observed_utc: datetime | str | None = None,
+) -> HostMemoryPressure:
+    """Compute smooth RAM-pressure backpressure from live or injected telemetry.
+
+    Governed strictly by measured free RAM, host capacity, CPU count, and RSS
+    pressure — zero hardcoded concurrency ceilings are applied.
+    """
+    if available_ram_bytes is None or total_ram_bytes is None:
+        detected_total, detected_avail = detect_host_memory_bytes()
+        resolved_total = (
+            _require_positive_int(total_ram_bytes, name="total_ram_bytes")
+            if total_ram_bytes is not None
+            else detected_total
+        )
+        resolved_avail = (
+            _require_non_negative_int(available_ram_bytes, name="available_ram_bytes")
+            if available_ram_bytes is not None
+            else detected_avail
+        )
+    else:
+        resolved_total = _require_positive_int(total_ram_bytes, name="total_ram_bytes")
+        resolved_avail = _require_non_negative_int(available_ram_bytes, name="available_ram_bytes")
+
+    resolved_avail = min(resolved_avail, resolved_total)
+    resolved_rss = _require_non_negative_int(rss_pressure_bytes, name="rss_pressure_bytes")
+    worker_gb = _require_finite_float(per_worker_ram_gb, name="per_worker_ram_gb")
+    if worker_gb <= 0.0:
+        raise ValueError("per_worker_ram_gb must be > 0")
+
+    if cpu_count is None:
+        resolved_cpu = max(1, os.cpu_count() or 1)
+    else:
+        resolved_cpu = _require_positive_int(cpu_count, name="cpu_count")
+
+    avail_gb = resolved_avail / _GIB_BYTES
+    total_gb = resolved_total / _GIB_BYTES
+    used_ratio = max(0.0, min(1.0, 1.0 - (resolved_avail / resolved_total)))
+    rss_ratio = max(0.0, min(1.0, resolved_rss / resolved_total))
+    effective_pressure = max(used_ratio, rss_ratio)
+
+    if effective_pressure >= 0.90 or avail_gb < 1.0:
+        pressure_level = "critical"
+    elif effective_pressure >= 0.75:
+        pressure_level = "high"
+    elif effective_pressure >= 0.50:
+        pressure_level = "moderate"
+    else:
+        pressure_level = "low"
+
+    if resolved_avail == 0:
+        recommended_budget = 0
+    else:
+        headroom_weight = max(0.05, 1.0 - effective_pressure)
+        raw_budget = (avail_gb / worker_gb) * headroom_weight
+        recommended_budget = max(1, math.floor(raw_budget))
+
+    ts_value = observed_utc if observed_utc is not None else datetime.now(timezone.utc)
+    return HostMemoryPressure(
+        available_ram_gb=round(avail_gb, 3),
+        total_ram_gb=round(total_gb, 3),
+        used_ratio=round(used_ratio, 4),
+        pressure_level=pressure_level,
+        recommended_parallel_budget=recommended_budget,
+        cpu_count=resolved_cpu,
+        rss_pressure_ratio=round(rss_ratio, 4),
+        observed_utc=_format_utc_iso(_parse_utc_datetime(ts_value, name="observed_utc")),
+    )
 
 
 def detect_total_host_ram_bytes() -> int:
@@ -429,8 +639,11 @@ def evaluate_rss_leak_watchdog(
 
 
 __all__ = [
+    "HostMemoryPressure",
     "RSSSample",
     "RSSWatchdogVerdict",
+    "detect_host_memory_bytes",
     "detect_total_host_ram_bytes",
+    "evaluate_host_memory_pressure",
     "evaluate_rss_leak_watchdog",
 ]

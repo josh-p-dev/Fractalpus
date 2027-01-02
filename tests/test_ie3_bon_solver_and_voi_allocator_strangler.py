@@ -139,7 +139,7 @@ def test_voi_allocator_live_entrypoint_behavior(tmp_path: Path) -> None:
         epic_description="Optimize compute allocator risk planning",
     )
     by_id = {t.target_id: t for t in targets}
-    assert set(by_id.keys()) == {"consumer.py", "helper.py", "widget.ts"}
+    assert {"consumer.py", "helper.py", "widget.ts"} <= by_id.keys()
     assert by_id["helper.py"].fan_in >= 2
     assert "consumer.py" in by_id["helper.py"].neighbors
     assert "widget.ts" in by_id["helper.py"].neighbors

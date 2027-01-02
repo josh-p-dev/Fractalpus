@@ -991,6 +991,158 @@ def _summarize_status_rows(
     }
 
 
+def _normalize_summary_level(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return "unknown"
+    upper = text.upper()
+    if upper in ("L0", "L1", "L2", "L3"):
+        return upper
+    return text.lower()
+
+
+def _is_card_retired_local(card: dict[str, Any]) -> bool:
+    status_l = str(card.get("status") or card.get("run_state") or "").strip().lower()
+    title_u = str(card.get("title") or "").upper()
+    return (
+        status_l in ("retired", "archived")
+        or bool(card.get("retired"))
+        or bool(card.get("retired_utc"))
+        or bool(card.get("archived"))
+        or "[SHIFT-ENDED]" in title_u
+    )
+
+
+def _card_has_matching_done_local(card: dict[str, Any]) -> bool:
+    raw_dp = card.get("done_sentinel")
+    if not raw_dp:
+        return False
+    dp = pathlib.Path(str(raw_dp))
+    if not dp.is_file():
+        return False
+    payload, had_err = _read_json_dict_bom_safe_checked(dp)
+    if had_err or payload is None:
+        return False
+    expected_cid = str(card.get("conversation_id") or "").strip()
+    actual_cid = str(payload.get("conversation_id") or "").strip()
+    return not (expected_cid and actual_cid and expected_cid != actual_cid)
+
+
+def _plural_lanes(count: int, noun: str = "lane") -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _derive_swarm_next_action(
+    *,
+    active: int,
+    completed: int,
+    blocked: int,
+    retired: int,
+    unresolved: int,
+    parse_errors: int,
+) -> str:
+    if blocked > 0:
+        return f"Unblock or inspect {_plural_lanes(blocked, 'blocked/stalled lane')}."
+    if parse_errors > 0:
+        return f"Repair {_plural_lanes(parse_errors, 'unreadable shift card file')}."
+    if unresolved > 0:
+        return f"Check {_plural_lanes(unresolved, 'unresolved lane')} with missing status."
+    if active > 0:
+        return f"Monitor {_plural_lanes(active, 'active lane')} until completion receipts arrive."
+    if completed > 0:
+        return "Review completed lane receipts and retire finished shifts."
+    if retired > 0:
+        return "All tracked lanes are retired; ready to launch the next mission."
+    return "No shift lanes recorded yet; launch a mission to populate fleet health."
+
+
+def build_swarm_summary(
+    *,
+    repo_root: pathlib.Path | str | None = None,
+    shifts_dir: pathlib.Path | str | None = None,
+    rows: list[dict[str, Any]] | None = None,
+    parse_errors: int = 0,
+) -> dict[str, Any]:
+    """Aggregate local shift cards or status rows into a plain-English fleet health summary.
+
+    Reads local files only (BOM-safe UTF-8) and performs zero live RPC calls.
+    """
+    eff_parse_errors = max(0, int(parse_errors))
+    if rows is None:
+        eff_shifts_dir = (
+            pathlib.Path(shifts_dir)
+            if shifts_dir is not None and str(shifts_dir).strip()
+            else None
+        )
+        cards_by_cid, loaded_errors = _load_shift_cards_with_errors(
+            eff_shifts_dir,
+            repo_root=repo_root,
+        )
+        eff_parse_errors += max(0, int(loaded_errors))
+        source_rows = [
+            {
+                "conversation_id": str(card.get("conversation_id") or cid).strip(),
+                "level": card.get("pcp_level") or card.get("level") or "",
+                "status": card.get("status") or card.get("run_state") or "",
+                "retired": _is_card_retired_local(card),
+                "has_done": _card_has_matching_done_local(card),
+            }
+            for cid, card in sorted(
+                cards_by_cid.items(),
+                key=lambda item: (str(item[1].get("slot") or ""), str(item[0])),
+            )
+            if isinstance(card, dict)
+        ]
+    else:
+        source_rows = [r for r in rows if isinstance(r, dict)]
+
+    active_n = completed_n = blocked_n = retired_n = unresolved_n = 0
+    by_level: dict[str, int] = {}
+    for row in source_rows:
+        st_u = str(row.get("status") or row.get("run_state") or "").strip().upper()
+        if row.get("retired") or st_u in ("RETIRED", "ARCHIVED"):
+            retired_n += 1
+            continue
+        if row.get("has_done") or st_u in ("DONE", "COMPLETED", "FINISHED", "SUCCEEDED"):
+            completed_n += 1
+        elif st_u.startswith("ERR") or st_u in (
+            "FAILED",
+            "ERROR",
+            "CRASHED",
+            "BLOCKED",
+            "STALLED",
+            "TIMED_OUT",
+        ):
+            blocked_n += 1
+        elif st_u in ("UNKNOWN", "UNLAUNCHED", "MISSING", ""):
+            unresolved_n += 1
+        else:
+            active_n += 1
+            lvl = _normalize_summary_level(row.get("level"))
+            by_level[lvl] = by_level.get(lvl, 0) + 1
+
+    next_action = _derive_swarm_next_action(
+        active=active_n,
+        completed=completed_n,
+        blocked=blocked_n,
+        retired=retired_n,
+        unresolved=unresolved_n,
+        parse_errors=eff_parse_errors,
+    )
+    return {
+        "total": len(source_rows),
+        "active": active_n,
+        "completed": completed_n,
+        "blocked": blocked_n,
+        "retired": retired_n,
+        "unresolved": unresolved_n,
+        "parse_errors": eff_parse_errors,
+        "by_level": dict(sorted(by_level.items())),
+        "next_action": next_action,
+        "observed_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def cmd_prune_cards(args: argparse.Namespace) -> int:
     ob = resolve_org_bus()
     rc = ob.org_bus_supervisor.cmd_prune_cards(

@@ -526,6 +526,27 @@ def _current_session_item(payload: dict[str, Any], item: Any, *, inline: bool) -
     return bool(current_conversation and conversation == current_conversation)
 
 
+def _iter_trajectory_log_paths(ops_dir: Path) -> list[tuple[str, Path]]:
+    """Yield trajectory log paths including live ``trajectory_wal.jsonl`` and any shards."""
+    logs: list[tuple[str, Path]] = []
+    wal_path = ops_dir / "trajectory_wal.jsonl"
+    if wal_path.is_file():
+        logs.append(("trajectory_wal.jsonl", wal_path))
+    shard_dir = ops_dir / "trajectory_wal"
+    if shard_dir.is_dir():
+        for shard in sorted(shard_dir.glob("*.jsonl")):
+            if shard.is_file() and not shard.name.startswith("."):
+                logs.append((f"trajectory_wal/{shard.name}", shard))
+    for shard in sorted(ops_dir.glob("trajectory_wal.*.jsonl")):
+        if shard.is_file() and not shard.name.startswith("."):
+            logs.append((shard.name, shard))
+    for rel_name in ("trajectory.jsonl", "tool_trajectory.jsonl"):
+        p = ops_dir / rel_name
+        if p.is_file():
+            logs.append((rel_name, p))
+    return logs
+
+
 def _collect_trajectory_commands(ops_dir: Path, payload: dict[str, Any], deadline: float) -> list[str]:
     commands: list[str] = []
     for key in ("commands", "trajectory", "tool_calls", "steps", "events"):
@@ -546,10 +567,10 @@ def _collect_trajectory_commands(ops_dir: Path, payload: dict[str, Any], deadlin
     if single_cmd:
         commands.append(single_cmd)
 
-    for rel_name in ("trajectory.jsonl", "tool_trajectory.jsonl"):
+    for _rel_name, log_path in _iter_trajectory_log_paths(ops_dir):
         if _budget_exceeded(deadline):
             break
-        for rec in _read_tail_jsonl(ops_dir / rel_name):
+        for rec in _read_tail_jsonl(log_path):
             if not _current_session_item(payload, rec, inline=False):
                 continue
             cmd = _extract_command_from_item(rec)
@@ -642,7 +663,7 @@ def _phase_trajectory_compression(
         "tier_a_verified": 0, "tier_b_blocked": 0, "effective": 0, "latency_ms": 0.0,
     }
     commands = _collect_trajectory_commands(ops_dir, payload, deadline)
-    if _budget_exceeded(deadline):
+    if _budget_exceeded(deadline) or not commands:
         return (0, 0, 0, brain_res)
 
     t_b0 = time.monotonic()
@@ -653,14 +674,10 @@ def _phase_trajectory_compression(
         brain_res["invoked"] = True
         with suppress(Exception):
             compress_fn = getattr(brain, "compress_trajectory", None)
-            if callable(compress_fn) and commands and time.monotonic() < brain_deadline:
+            if callable(compress_fn) and time.monotonic() < brain_deadline:
                 res = compress_fn(ops_dir=ops_dir, commands=commands)
                 if isinstance(res, int) and res > 0:
                     brain_res["compressed"] = res
-
-    if not commands:
-        brain_res["latency_ms"] = round((time.monotonic() - t_b0) * 1000.0, 2)
-        return (0, 0, 0, brain_res)
 
     counts: Counter[str] = Counter()
     for cmd in commands:
@@ -889,10 +906,10 @@ def _extract_scar_candidates(ops_dir: Path, payload: dict[str, Any], deadline: f
             if isinstance(rc, int) and rc != 0 and not res.get("stderr") and not res.get("error"):
                 _add(f"{key}.exit_code", f"exit_code={rc}")
 
-    for rel_name in ("trajectory.jsonl", "tool_trajectory.jsonl"):
+    for rel_name, log_path in _iter_trajectory_log_paths(ops_dir):
         if _budget_exceeded(deadline):
             break
-        for rec in _read_tail_jsonl(ops_dir / rel_name):
+        for rec in _read_tail_jsonl(log_path):
             if not _current_session_item(payload, rec, inline=False):
                 continue
             if rec.get("stderr"):
@@ -907,6 +924,10 @@ def _extract_scar_candidates(ops_dir: Path, payload: dict[str, Any], deadline: f
                     cmd = _extract_command_from_item(rec)
                     detail = f"exit_code={rc} cmd={cmd}" if cmd else f"exit_code={rc}"
                     _add(f"{rel_name}.exit_code", detail)
+                elif rec.get("is_error") is True:
+                    cmd = _extract_command_from_item(rec)
+                    detail = f"is_error=true cmd={cmd}" if cmd else "is_error=true"
+                    _add(f"{rel_name}.is_error", detail)
 
     return found
 
@@ -1003,8 +1024,9 @@ def _phase_s2_trace_distillation(
 
     force_enabled = os.environ.get("FRACTALPUS_STOP_ENABLE_S2", "").strip() == "1"
     remaining = deadline - time.monotonic()
-    if not force_enabled and remaining < 0.5:
-        return {"invoked": False, "persisted": False, "reason": "budget_below_500ms"}
+    min_s2_budget_s = 0.05
+    if not force_enabled and remaining < min_s2_budget_s:
+        return {"invoked": False, "persisted": False, "reason": "budget_below_50ms"}
 
     traces: list[Any] = []
     max_traces = 20
@@ -1037,10 +1059,17 @@ def _phase_s2_trace_distillation(
             break
 
     if len(traces) < max_traces:
-        for rel_name in ("graveyard.jsonl", "trajectory.jsonl", "tool_trajectory.jsonl"):
+        graveyard_path = ops_dir / "graveyard.jsonl"
+        if graveyard_path.is_file():
+            for rec in reversed(_read_tail_jsonl(graveyard_path)):
+                _add_trace(rec)
+                if len(traces) >= max_traces:
+                    break
+    if len(traces) < max_traces:
+        for _rel_name, log_path in _iter_trajectory_log_paths(ops_dir):
             if len(traces) >= max_traces:
                 break
-            for rec in reversed(_read_tail_jsonl(ops_dir / rel_name)):
+            for rec in reversed(_read_tail_jsonl(log_path)):
                 _add_trace(rec)
                 if len(traces) >= max_traces:
                     break
@@ -1053,7 +1082,7 @@ def _phase_s2_trace_distillation(
     if not callable(distill_fn):
         return {"invoked": False, "persisted": False, "reason": "hook_accelerators_unavailable"}
 
-    timeout_s = min(3.0, max(0.5, remaining))
+    timeout_s = min(3.0, max(0.05, remaining))
     kwargs: dict[str, Any] = {"timeout_seconds": timeout_s}
     try:
         sig = inspect.signature(distill_fn)
@@ -1247,11 +1276,6 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
     with suppress(Exception), _journal_lock(ops_dir / "graveyard.jsonl", deadline):
         scars_harvested = _phase_scar_harvest(ops_dir, data, event_type, now_iso, deadline)
 
-    # Phase B2: Optional S2 trace semantic distillation (fail-open, budget-gated).
-    s2_res: dict[str, Any] = {}
-    with suppress(Exception):
-        s2_res = _phase_s2_trace_distillation(ops_dir, data, now_iso, deadline)
-
     # Phase C: Bounded local bi-temporal memory/pheromone rollup.
     with suppress(Exception), _journal_lock(ops_dir / "pheromones.jsonl", deadline):
         rollup_updated, local_only, federation_emitted = _phase_memory_rollup(
@@ -1265,6 +1289,11 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
             federation_consent_granted,
             deadline,
         )
+
+    # Phase B2: Optional S2 trace semantic distillation (fail-open, budget-gated).
+    s2_res: dict[str, Any] = {}
+    with suppress(Exception):
+        s2_res = _phase_s2_trace_distillation(ops_dir, data, now_iso, deadline)
 
     effective = int(tier_a_promoted + tier_b_queued + scars_harvested)
     is_productive = effective >= 1

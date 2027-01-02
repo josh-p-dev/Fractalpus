@@ -1,0 +1,1104 @@
+namespace organ_graph_s0
+
+@derive(Eq, Show, std.Json)
+pub struct Rule2Violation {
+    pub rule: str,
+    pub file: str,
+    pub line: u64,
+    pub organ_id: str,
+    pub message: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OrganGraphReceipt {
+    pub ok: bool,
+    pub modules_scanned: u64,
+    pub edges_count: u64,
+    pub reachable_count: u64,
+    pub orphans: Vec<str>,
+    pub rule2_violations: Vec<Rule2Violation>,
+    pub engine: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OrganGraphHealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub version: str,
+    pub engine: str,
+    pub unsafe_free: bool,
+}
+
+priv struct ModuleEntry {
+    pub mod_id: str,
+    pub rel_path: str,
+    pub abs_path: str,
+    pub source: str,
+}
+
+priv struct ImportInfo {
+    pub edges: Vec<str>,
+    pub rule2_violations: Vec<Rule2Violation>,
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(to_lower_ascii(bytes[i]))
+    }
+    match (try out.to_str()) {
+        .Ok(res) => res,
+        .Err(_) => s.clone(),
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || is_ascii_digit(b) || b == 95u8
+}
+
+priv fn is_module_char(b: u8) -> bool {
+    is_ident_byte(b) || b == 46u8
+}
+
+priv fn normalize_slashes(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+priv fn basename_of(rel_path: str) -> str {
+    let norm = normalize_slashes(rel_path)
+    let parts = norm.split("/")
+    if parts.is_empty() {
+        return norm
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn dirname_of(rel_path: str) -> str {
+    let norm = normalize_slashes(rel_path)
+    let parts = norm.split("/")
+    if parts.len() <= 1u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..(parts.len() - 1u64) {
+        if i > 0u64 {
+            out.push_str("/")
+        }
+        out.push_str(parts[i])
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn is_test_rel_path(rel_path: str) -> bool {
+    let norm = ascii_lower_str(normalize_slashes(rel_path))
+    let name = basename_of(norm)
+    if name.starts_with("test_") || name.ends_with("_test.py") {
+        return true
+    }
+    let parts = norm.split("/")
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        if part == "test" || part == "tests" || part == "__pycache__" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_static_exempt_python(rel_path: str) -> bool {
+    let norm = normalize_slashes(rel_path)
+    if is_test_rel_path(norm) {
+        return true
+    }
+    let name = basename_of(norm)
+    if name == "types.py"
+        || name == "models.py"
+        || name == "schema.py"
+        || name == "constants.py"
+        || name == "__init__.py"
+        || name == "__main__.py"
+    {
+        return true
+    }
+    name.starts_with("_")
+}
+
+priv fn is_skipped_dir_name(name: str) -> bool {
+    name == ".git"
+        || name == "__pycache__"
+        || name == ".worktrees"
+        || name == "worktrees"
+        || name == ".ops"
+        || name == "build"
+        || name == "dist"
+        || name == "node_modules"
+        || name == ".pytest_cache"
+        || name == ".mypy_cache"
+        || name == ".ruff_cache"
+        || name == ".venv"
+        || name == "venv"
+        || name == "target"
+        || name.ends_with(".egg-info")
+}
+
+priv fn leading_indent(line: str) -> u64 {
+    let b = std.bytes.of_str(line)
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn split_lines(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || bytes[i] == 10u8 {
+            let end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let slice_res = try std.text.from_utf8_slice(bytes[start..end])
+            match slice_res {
+                .Ok(s) => out.push(s),
+                .Err(_) => out.push(""),
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn bytes_to_lossy_str(data: [u8]) -> str {
+    let n = data.len()
+    let start: u64 = if n >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    match (try std.text.from_utf8_slice(data[start..n])) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn find_opt(hay: str, needle: str) -> Option<u64> {
+    match (try hay.find(needle)) {
+        .Ok(pos) => .Some(pos),
+        .Err(_) => .None,
+    }
+}
+
+priv fn path_to_module_id(rel_path: str) -> str {
+    let norm = normalize_slashes(rel_path)
+    if !norm.ends_with(".py") {
+        return ""
+    }
+    let no_ext = norm[0u64..(norm.len() - 3u64)].clone()
+    if no_ext.ends_with("/__init__") {
+        let pkg = no_ext[0u64..(no_ext.len() - 9u64)].clone()
+        return pkg.replace("/", ".").clone()
+    }
+    if no_ext == "__init__" {
+        return ""
+    }
+    no_ext.replace("/", ".").clone()
+}
+
+priv fn parent_module_id(mod_id: str) -> str {
+    let parts = mod_id.split(".")
+    if parts.len() <= 1u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..(parts.len() - 1u64) {
+        if i > 0u64 {
+            out.push_str(".")
+        }
+        out.push_str(parts[i])
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn module_package(rel_path: str, mod_id: str) -> str {
+    let norm = normalize_slashes(rel_path)
+    if norm == "__init__.py" || norm.ends_with("/__init__.py") {
+        return mod_id.clone()
+    }
+    parent_module_id(mod_id)
+}
+
+priv fn resolve_relative_import(pkg: str, level: u64, module_tail: str) -> str {
+    if level == 0u64 {
+        return module_tail.clone()
+    }
+    let parts: Vec<str> = []
+    if !pkg.is_empty() {
+        let split_p = pkg.split(".")
+        for i in 0u64..split_p.len() {
+            if !split_p[i].is_empty() {
+                parts.push(split_p[i].clone())
+            }
+        }
+    }
+    let up = if level > 1u64 { level - 1u64 } else { 0u64 }
+    if up > parts.len() {
+        return ""
+    }
+    let keep = parts.len() - up
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..keep {
+        if i > 0u64 {
+            out.push_str(".")
+        }
+        out.push_str(parts[i])
+    }
+    if !module_tail.is_empty() {
+        if keep > 0u64 {
+            out.push_str(".")
+        }
+        out.push_str(module_tail)
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn resolve_target_module(candidate: str, known: Map<str, u64>) -> str {
+    if candidate.is_empty() {
+        return ""
+    }
+    let cur = candidate.clone()
+    while !cur.is_empty() {
+        if known.contains(cur) {
+            return cur
+        }
+        cur = parent_module_id(cur)
+    }
+    ""
+}
+
+priv fn is_entrypoint_reachability_root(rel_path: str) -> bool {
+    let norm = normalize_slashes(rel_path)
+    if norm.starts_with("fractalpus/commands/") {
+        return true
+    }
+    if norm.starts_with("fractalpus/cli") && norm.ends_with(".py") {
+        let rest = norm[11u64..norm.len()]
+        if !rest.contains("/") {
+            return true
+        }
+    }
+    if norm.starts_with("fractalpus/mcp_server/") {
+        return true
+    }
+    if norm.starts_with("fractalpus/autopilot/subsystems/") {
+        return true
+    }
+    if norm.starts_with("hooks/") {
+        return true
+    }
+    norm.starts_with("scripts/")
+}
+
+priv fn is_same_package_init_barrel_edge(src_mod: str, src_rel: str, dst_mod: str, dst_rel: str) -> bool {
+    let src_norm = normalize_slashes(src_rel)
+    if !(src_norm == "__init__.py" || src_norm.ends_with("/__init__.py")) {
+        return false
+    }
+    let src_dir = dirname_of(src_norm)
+    if src_dir.is_empty() {
+        return false
+    }
+    let dst_dir = dirname_of(normalize_slashes(dst_rel))
+    if dst_dir == src_dir {
+        return true
+    }
+    dst_mod.starts_with("$src_mod.")
+}
+
+priv fn strip_inline_comment_outside_quotes(line: str) -> str {
+    let b = std.bytes.of_str(line)
+    let n = b.len()
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 92u8 && (in_sq || in_dq) && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if c == 39u8 && !in_dq {
+            in_sq = !in_sq
+        } else if c == 34u8 && !in_sq {
+            in_dq = !in_dq
+        } else if c == 35u8 && !in_sq && !in_dq {
+            return line[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn count_triple_quotes(line: str, quote_byte: u8) -> u64 {
+    let b = std.bytes.of_str(line)
+    let n = b.len()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if b[i] == quote_byte && b[i + 1u64] == quote_byte && b[i + 2u64] == quote_byte {
+            count += 1u64
+            i += 3u64
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn is_type_checking_header(trimmed: str) -> bool {
+    if !trimmed.starts_with("if ") {
+        return false
+    }
+    let body = trimmed[3u64..trimmed.len()].trim()
+    body == "TYPE_CHECKING:" || body == "typing.TYPE_CHECKING:"
+}
+
+priv fn is_def_line(trimmed: str) -> bool {
+    trimmed.starts_with("def ") || trimmed.starts_with("async def ")
+}
+
+priv fn extract_def_name(trimmed: str) -> str {
+    let after = if trimmed.starts_with("async def ") {
+        trimmed[10u64..trimmed.len()]
+    } else if trimmed.starts_with("def ") {
+        trimmed[4u64..trimmed.len()]
+    } else {
+        return ""
+    }
+    let b = std.bytes.of_str(after)
+    let i: u64 = 0u64
+    while i < b.len() && is_ident_byte(b[i]) {
+        i += 1u64
+    }
+    if i == 0u64 {
+        return ""
+    }
+    after[0u64..i].clone()
+}
+
+priv fn extract_first_str_literal(after_paren: str) -> Option<str> {
+    let s = after_paren.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let b = std.bytes.of_str(s)
+    let q = b[0u64]
+    if q != 34u8 && q != 39u8 {
+        return .None
+    }
+    let i: u64 = 1u64
+    while i < b.len() && b[i] != q {
+        if b[i] == 92u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    if i >= b.len() {
+        return .None
+    }
+    .Some(s[1u64..i].clone())
+}
+
+priv fn extract_call_arg_literal(line: str, fn_name: str) -> Option<str> {
+    let needle = "$fn_name("
+    match find_opt(line, needle) {
+        .None => .None,
+        .Some(pos) => {
+            if pos > 0u64 {
+                let prev = std.bytes.of_str(line)[pos - 1u64]
+                if is_ident_byte(prev) {
+                    return .None
+                }
+            }
+            let after = line[pos + needle.len()..line.len()]
+            extract_first_str_literal(after)
+        }
+    }
+}
+
+priv fn has_call_with_non_literal(line: str, fn_name: str) -> bool {
+    let needle = "$fn_name("
+    match find_opt(line, needle) {
+        .None => false,
+        .Some(pos) => {
+            if pos > 0u64 {
+                let prev = std.bytes.of_str(line)[pos - 1u64]
+                if is_ident_byte(prev) {
+                    return false
+                }
+            }
+            let after = line[pos + needle.len()..line.len()].trim()
+            if after.is_empty() || after.starts_with(")") {
+                return false
+            }
+            let b = std.bytes.of_str(after)[0u64]
+            b != 34u8 && b != 39u8
+        }
+    }
+}
+
+priv fn record_unique(mut vec: Vec<str>, item: str) {
+    if item.is_empty() {
+        return
+    }
+    for i in 0u64..vec.len() {
+        if vec[i] == item {
+            return
+        }
+    }
+    vec.push(item.clone())
+}
+
+priv fn covers_target(imports: [str], target: str) -> bool {
+    let prefix = "$target."
+    for i in 0u64..imports.len() {
+        let imp = imports[i]
+        if imp == target || imp.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_import_names(names_raw: str, base: str, known: Map<str, u64>, mut edges: Vec<str>, mut imp_syms: Vec<str>) {
+    let cleaned = names_raw.replace("(", " ").replace(")", " ").replace("\\", " ")
+    let items = cleaned.split(",")
+    for i in 0u64..items.len() {
+        let tok = items[i].trim()
+        if tok.is_empty() || tok == "*" {
+            continue
+        }
+        let b = std.bytes.of_str(tok)
+        let j: u64 = 0u64
+        while j < b.len() && is_ident_byte(b[j]) {
+            j += 1u64
+        }
+        if j == 0u64 {
+            continue
+        }
+        let name = tok[0u64..j]
+        let full = if base.is_empty() { name.clone() } else { "$base.$name" }
+        record_unique(mut imp_syms, full)
+        if known.contains(full) {
+            record_unique(mut edges, full)
+        }
+    }
+}
+
+priv fn parse_import_list(list_raw: str, known: Map<str, u64>, mut edges: Vec<str>, mut imp_syms: Vec<str>) {
+    let cleaned = list_raw.replace("\\", " ")
+    let items = cleaned.split(",")
+    for i in 0u64..items.len() {
+        let tok = items[i].trim()
+        if tok.is_empty() {
+            continue
+        }
+        let b = std.bytes.of_str(tok)
+        let j: u64 = 0u64
+        while j < b.len() && is_module_char(b[j]) {
+            j += 1u64
+        }
+        if j == 0u64 {
+            continue
+        }
+        let mod_name = tok[0u64..j].clone()
+        record_unique(mut imp_syms, mod_name)
+        let resolved = resolve_target_module(mod_name, known)
+        if !resolved.is_empty() {
+            record_unique(mut edges, resolved)
+        }
+    }
+}
+
+priv fn flush_rule2_scope(
+    rel_path: str,
+    lookups: [(u64, str)],
+    mod_imports: [str],
+    scope_imports: [str],
+    has_var_loader: bool,
+    mut violations: Vec<Rule2Violation>,
+) {
+    if has_var_loader {
+        return
+    }
+    for i in 0u64..lookups.len() {
+        let (line_no, target) = lookups[i]
+        if covers_target(mod_imports, target) || covers_target(scope_imports, target) {
+            continue
+        }
+        violations.push(Rule2Violation {
+            rule: "sys_modules_dead_wiring",
+            file: rel_path.clone(),
+            line: line_no,
+            organ_id: target.clone(),
+            message: "Dead sys.modules-only wiring: sys.modules.get('$target') has no real import / importlib fallback in scope.",
+        })
+    }
+}
+
+priv fn analyze_module_source(
+    mod_id: str,
+    rel_path: str,
+    source: str,
+    known: Map<str, u64>,
+) -> ImportInfo {
+    let pkg = module_package(rel_path, mod_id)
+    let lines = split_lines(source)
+    let edges: Vec<str> = []
+    let violations: Vec<Rule2Violation> = []
+
+    let mod_imports: Vec<str> = []
+    let mod_lookups: Vec<(u64, str)> = []
+    let mod_var_loader = false
+
+    let in_fn = false
+    let fn_indent: u64 = 0u64
+    let fn_skip_facade = false
+    let fn_imports: Vec<str> = []
+    let fn_lookups: Vec<(u64, str)> = []
+    let fn_var_loader = false
+
+    let in_tc = false
+    let tc_indent: u64 = 0u64
+
+    let in_docstring = false
+    let doc_quote: u8 = 0u8
+
+    let in_paren_from = false
+    let paren_from_base = ""
+
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let raw = lines[i]
+        let line_no = i + 1u64
+
+        // Track triple-quoted docstrings / multiline string literals
+        if in_docstring {
+            let cnt = count_triple_quotes(raw, doc_quote)
+            if cnt % 2u64 == 1u64 {
+                in_docstring = false
+            }
+            i += 1u64
+            continue
+        }
+
+        let no_comment = strip_inline_comment_outside_quotes(raw)
+        let trimmed = no_comment.trim()
+        if trimmed.is_empty() {
+            i += 1u64
+            continue
+        }
+
+        // Enter/skip standalone triple-quoted string literals
+        if trimmed.starts_with("\"\"\"") || trimmed.starts_with("r\"\"\"") {
+            let cnt = count_triple_quotes(trimmed, 34u8)
+            if cnt % 2u64 == 1u64 {
+                in_docstring = true
+                doc_quote = 34u8
+            }
+            i += 1u64
+            continue
+        }
+        if trimmed.starts_with("'''") || trimmed.starts_with("r'''") {
+            let cnt = count_triple_quotes(trimmed, 39u8)
+            if cnt % 2u64 == 1u64 {
+                in_docstring = true
+                doc_quote = 39u8
+            }
+            i += 1u64
+            continue
+        }
+
+        let indent = leading_indent(raw)
+
+        // Continue parenthesized `from pkg import (\n a, b \n)`
+        if in_paren_from {
+            let names_part = if trimmed.contains(")") {
+                in_paren_from = false
+                match find_opt(trimmed, ")") {
+                    .Some(cp) => trimmed[0u64..cp].clone(),
+                    .None => trimmed.clone(),
+                }
+            } else {
+                trimmed.clone()
+            }
+            if !in_tc {
+                if in_fn {
+                    parse_import_names(names_part, paren_from_base, known, mut edges, mut fn_imports)
+                } else {
+                    parse_import_names(names_part, paren_from_base, known, mut edges, mut mod_imports)
+                }
+            }
+            i += 1u64
+            continue
+        }
+
+        // Exit `if TYPE_CHECKING:` block on dedent
+        if in_tc && indent <= tc_indent {
+            in_tc = false
+        }
+
+        // Flush function scope on dedent
+        if in_fn && indent <= fn_indent {
+            if !fn_skip_facade {
+                flush_rule2_scope(rel_path, fn_lookups.view_of(), mod_imports.view_of(), fn_imports.view_of(), fn_var_loader, mut violations)
+            }
+            in_fn = false
+            fn_skip_facade = false
+            fn_imports.clear()
+            fn_lookups.clear()
+            fn_var_loader = false
+        }
+
+        if is_type_checking_header(trimmed) {
+            in_tc = true
+            tc_indent = indent
+            i += 1u64
+            continue
+        }
+
+        if is_def_line(trimmed) {
+            if indent == 0u64 {
+                in_fn = true
+                fn_indent = indent
+                fn_skip_facade = extract_def_name(trimmed) == "get_facade_module"
+                fn_imports.clear()
+                fn_lookups.clear()
+                fn_var_loader = false
+            }
+            i += 1u64
+            continue
+        }
+
+        if in_tc {
+            i += 1u64
+            continue
+        }
+
+        // Parse `from X import Y`
+        if trimmed.starts_with("from ") {
+            let after_from = trimmed[5u64..trimmed.len()].trim()
+            match find_opt(after_from, " import ") {
+                .Some(imp_pos) => {
+                    let mod_spec = after_from[0u64..imp_pos].trim()
+                    let names_spec = after_from[imp_pos + 8u64..after_from.len()].trim()
+
+                    let mb = std.bytes.of_str(mod_spec)
+                    let level: u64 = 0u64
+                    while level < mb.len() && mb[level] == 46u8 {
+                        level += 1u64
+                    }
+                    let tail = if level < mb.len() { mod_spec[level..mb.len()].clone() } else { "" }
+                    let base = if level > 0u64 {
+                        resolve_relative_import(pkg, level, tail)
+                    } else {
+                        mod_spec.clone()
+                    }
+                    if !base.is_empty() {
+                        if in_fn {
+                            record_unique(mut fn_imports, base)
+                        } else {
+                            record_unique(mut mod_imports, base)
+                        }
+                        let resolved_base = resolve_target_module(base, known)
+                        if !resolved_base.is_empty() {
+                            record_unique(mut edges, resolved_base)
+                        }
+                    }
+                    if names_spec.starts_with("(") && !names_spec.contains(")") {
+                        in_paren_from = true
+                        paren_from_base = base.clone()
+                        let first_part = names_spec[1u64..names_spec.len()]
+                        if in_fn {
+                            parse_import_names(first_part, base, known, mut edges, mut fn_imports)
+                        } else {
+                            parse_import_names(first_part, base, known, mut edges, mut mod_imports)
+                        }
+                    } else {
+                        if in_fn {
+                            parse_import_names(names_spec, base, known, mut edges, mut fn_imports)
+                        } else {
+                            parse_import_names(names_spec, base, known, mut edges, mut mod_imports)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            i += 1u64
+            continue
+        }
+
+        // Parse `import X, Y as Z`
+        if trimmed.starts_with("import ") {
+            let list_spec = trimmed[7u64..trimmed.len()].trim()
+            if in_fn {
+                parse_import_list(list_spec, known, mut edges, mut fn_imports)
+            } else {
+                parse_import_list(list_spec, known, mut edges, mut mod_imports)
+            }
+            i += 1u64
+            continue
+        }
+
+        // Dynamic imports: importlib.import_module("..."), __import__("..."), spec_from_file_location("...")
+        let dyn_fns = ["import_module", "__import__", "spec_from_file_location"]
+        for d in 0u64..dyn_fns.len() {
+            let dfn = dyn_fns[d]
+            if trimmed.contains("$dfn(") {
+                match extract_call_arg_literal(trimmed, dfn) {
+                    .Some(lit) => {
+                        if in_fn {
+                            record_unique(mut fn_imports, lit)
+                        } else {
+                            record_unique(mut mod_imports, lit)
+                        }
+                        if dfn != "spec_from_file_location" {
+                            let resolved_dyn = resolve_target_module(lit, known)
+                            if !resolved_dyn.is_empty() {
+                                record_unique(mut edges, resolved_dyn)
+                            }
+                        }
+                    }
+                    .None => {
+                        if has_call_with_non_literal(trimmed, dfn) {
+                            if in_fn {
+                                fn_var_loader = true
+                            } else {
+                                mod_var_loader = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rule 2: sys.modules.get("fractalpus...")
+        if trimmed.contains("sys.modules.get(") {
+            match find_opt(trimmed, "sys.modules.get(") {
+                .Some(pos) => {
+                    let after = trimmed[pos + 16u64..trimmed.len()]
+                    match extract_first_str_literal(after) {
+                        .Some(lit) => {
+                            if lit.starts_with("fractalpus") {
+                                if in_fn {
+                                    fn_lookups.push((line_no, lit))
+                                } else {
+                                    mod_lookups.push((line_no, lit))
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        i += 1u64
+    }
+
+    if in_fn && !fn_skip_facade {
+        flush_rule2_scope(rel_path, fn_lookups.view_of(), mod_imports.view_of(), fn_imports.view_of(), fn_var_loader, mut violations)
+    }
+    flush_rule2_scope(rel_path, mod_lookups.view_of(), [], mod_imports.view_of(), mod_var_loader, mut violations)
+
+    ImportInfo {
+        edges,
+        rule2_violations: violations,
+    }
+}
+
+priv fn walk_py_files(base_dir: str, rel_prefix: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let stack_abs: Vec<str> = [base_dir.clone()]
+    let stack_rel: Vec<str> = [rel_prefix.clone()]
+
+    while !stack_abs.is_empty() {
+        let abs_dir = match (try stack_abs.pop()) { .Ok(v) => v, .Err(_) => continue }
+        let rel_dir = match (try stack_rel.pop()) { .Ok(v) => v, .Err(_) => "" }
+
+        let entries_res = try std.sys.Fs.list(abs_dir)
+        let entries = match entries_res {
+            .Ok(es) => es,
+            .Err(_) => continue,
+        }
+        for i in 0u64..entries.len() {
+            let entry = entries[i]
+            let name = entry.name.clone()
+            let child_abs = std.path.join(abs_dir, name)
+            let child_rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+            match entry.kind {
+                .Dir => {
+                    if is_skipped_dir_name(name) {
+                        continue
+                    }
+                    stack_abs.push(child_abs)
+                    stack_rel.push(child_rel)
+                }
+                .File => {
+                    if name.ends_with(".py") && !is_test_rel_path(child_rel) {
+                        out.push((child_rel, child_abs))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn has_valid_wiring_exemption(source: str) -> bool {
+    let low = ascii_lower_str(source)
+    low.contains("# wiring-exempt:") && low.contains("reason=") && low.contains("expiry=")
+}
+
+priv fn matches_explicit_entrypoint(rel_path: str, mod_id: str, entrypoints: [str]) -> bool {
+    let norm_rel = normalize_slashes(rel_path)
+    for i in 0u64..entrypoints.len() {
+        let ep = normalize_slashes(entrypoints[i])
+        if ep == norm_rel || ep == mod_id || norm_rel.ends_with("/$ep") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn analyze_modules(entries: [ModuleEntry], explicit_entrypoints: [str]) -> OrganGraphReceipt {
+    let known: Map<str, u64> = Map.new()
+    for i in 0u64..entries.len() {
+        known.insert(entries[i].mod_id.clone(), i)
+    }
+
+    let n = entries.len()
+    let adj: Vec<Vec<u64>> = []
+    for _i in 0u64..n {
+        let row: Vec<u64> = []
+        adj.push(row)
+    }
+
+    let edges_count: u64 = 0u64
+    let all_rule2: Vec<Rule2Violation> = []
+
+    for i in 0u64..n {
+        let m = entries[i]
+        let info = analyze_module_source(m.mod_id, m.rel_path, m.source, known)
+        for v in 0u64..info.rule2_violations.len() {
+            all_rule2.push(info.rule2_violations[v].clone())
+        }
+        for e in 0u64..info.edges.len() {
+            let target_id = info.edges[e]
+            if target_id == m.mod_id {
+                continue
+            }
+            match known.lookup(target_id) {
+                .Some(tidx) => {
+                    let target_m = entries[tidx]
+                    if is_same_package_init_barrel_edge(m.mod_id, m.rel_path, target_m.mod_id, target_m.rel_path) {
+                        continue
+                    }
+                    let row = adj[i]
+                    let dup = for k in 0u64..row.len() {
+                        if row[k] == tidx {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !dup {
+                        adj[i].push(tidx)
+                        edges_count += 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    // BFS reachability from live entrypoints
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u64> = []
+    let use_explicit = !explicit_entrypoints.is_empty()
+
+    for i in 0u64..n {
+        let m = entries[i]
+        let is_root = if use_explicit {
+            matches_explicit_entrypoint(m.rel_path, m.mod_id, explicit_entrypoints)
+        } else {
+            is_entrypoint_reachability_root(m.rel_path)
+        }
+        if is_root {
+            visited[i] = true
+            queue.push(i)
+        }
+    }
+
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        let nbrs = adj[cur]
+        for k in 0u64..nbrs.len() {
+            let nxt = nbrs[k]
+            if !visited[nxt] {
+                visited[nxt] = true
+                queue.push(nxt)
+            }
+        }
+    }
+
+    let reachable_count: u64 = 0u64
+    let orphans: Vec<str> = []
+
+    for i in 0u64..n {
+        let m = entries[i]
+        if !m.rel_path.starts_with("fractalpus/") {
+            continue
+        }
+        if is_static_exempt_python(m.rel_path) {
+            continue
+        }
+        let is_root = if use_explicit {
+            matches_explicit_entrypoint(m.rel_path, m.mod_id, explicit_entrypoints)
+        } else {
+            is_entrypoint_reachability_root(m.rel_path)
+        }
+        if is_root {
+            reachable_count += 1u64
+            continue
+        }
+        if has_valid_wiring_exemption(m.source) {
+            continue
+        }
+        if visited[i] {
+            reachable_count += 1u64
+        } else {
+            orphans.push(m.rel_path.clone())
+        }
+    }
+
+    orphans.sort()
+
+    OrganGraphReceipt {
+        ok: orphans.is_empty() && all_rule2.is_empty(),
+        modules_scanned: n,
+        edges_count,
+        reachable_count,
+        orphans,
+        rule2_violations: all_rule2,
+        engine: "organ_graph_s0",
+    }
+}
+
+pub fn scan_repo(repo_root: str, explicit_entrypoints: [str]) -> OrganGraphReceipt needs { std.sys.Fs } {
+    let root = if repo_root.is_empty() { "." } else { repo_root }
+    let base_dirs = ["fractalpus", "hooks", "scripts"]
+    let files: Vec<(str, str)> = []
+
+    for i in 0u64..base_dirs.len() {
+        let d = base_dirs[i]
+        let abs = std.path.join(root, d)
+        let exists = std.sys.Fs.exists(abs) catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            walk_py_files(abs, d, mut files)
+        }
+    }
+
+    let entries: Vec<ModuleEntry> = []
+    for i in 0u64..files.len() {
+        let (rel, full) = files[i]
+        let mod_id = path_to_module_id(rel)
+        if mod_id.is_empty() {
+            continue
+        }
+        let raw_opt: Option<Vec<u8>> = try {
+            let bytes = std.sys.Fs.read(full)?
+            .Some(bytes)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match raw_opt {
+            .Some(bytes) => {
+                entries.push(ModuleEntry {
+                    mod_id,
+                    rel_path: rel.clone(),
+                    abs_path: full.clone(),
+                    source: bytes_to_lossy_str(bytes.view_of()),
+                })
+            }
+            .None => {}
+        }
+    }
+
+    analyze_modules(entries.view_of(), explicit_entrypoints)
+}
+
+pub fn smoke_check() -> bool {
+    let entries: Vec<ModuleEntry> = [
+        ModuleEntry {
+            mod_id: "scripts.entry",
+            rel_path: "scripts/entry.py",
+            abs_path: "scripts/entry.py",
+            source: "from fractalpus.core import helper\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.core",
+            rel_path: "fractalpus/core.py",
+            abs_path: "fractalpus/core.py",
+            source: "def helper():\n    return 1\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.orphan",
+            rel_path: "fractalpus/orphan.py",
+            abs_path: "fractalpus/orphan.py",
+            source: "def dead():\n    return 0\n",
+        },
+    ]
+    let r = analyze_modules(entries.view_of(), [])
+    !r.ok && r.reachable_count == 1u64 && r.orphans.len() == 1u64 && r.orphans[0u64] == "fractalpus/orphan.py" && r.edges_count == 1u64
+}
+
+pub fn health_json() -> str {
+    std.json.encode(OrganGraphHealthReceipt {
+        ok: smoke_check(),
+        package: "organ_graph_s0",
+        version: "0.1.0",
+        engine: "organ_graph_s0",
+        unsafe_free: true,
+    })
+}

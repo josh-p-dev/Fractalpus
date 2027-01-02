@@ -1,0 +1,139 @@
+namespace organ_graph_s0
+
+test "smoke_check passes cleanly" {
+    assert smoke_check()
+}
+
+test "reachability ignores TYPE_CHECKING, comments, docstrings, and __init__ barrel edges" {
+    let entries: Vec<ModuleEntry> = [
+        ModuleEntry {
+            mod_id: "scripts.main",
+            rel_path: "scripts/main.py",
+            abs_path: "scripts/main.py",
+            source: "\"\"\"\nfrom fractalpus.doc_fake import x\n\"\"\"\n# from fractalpus.comment_fake import y\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from fractalpus.tc_only import z\nfrom fractalpus.pkg import api\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.pkg",
+            rel_path: "fractalpus/pkg/__init__.py",
+            abs_path: "fractalpus/pkg/__init__.py",
+            source: "from .barrel_only import stuff\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.pkg.api",
+            rel_path: "fractalpus/pkg/api.py",
+            abs_path: "fractalpus/pkg/api.py",
+            source: "import importlib\nmod = importlib.import_module(\"fractalpus.dyn_leaf\")\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.pkg.barrel_only",
+            rel_path: "fractalpus/pkg/barrel_only.py",
+            abs_path: "fractalpus/pkg/barrel_only.py",
+            source: "def stuff():\n    return 1\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.dyn_leaf",
+            rel_path: "fractalpus/dyn_leaf.py",
+            abs_path: "fractalpus/dyn_leaf.py",
+            source: "def leaf():\n    return 2\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.tc_only",
+            rel_path: "fractalpus/tc_only.py",
+            abs_path: "fractalpus/tc_only.py",
+            source: "def tc():\n    return 3\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.doc_fake",
+            rel_path: "fractalpus/doc_fake.py",
+            abs_path: "fractalpus/doc_fake.py",
+            source: "x = 1\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.comment_fake",
+            rel_path: "fractalpus/comment_fake.py",
+            abs_path: "fractalpus/comment_fake.py",
+            source: "y = 1\n",
+        },
+    ]
+
+    let r = analyze_modules(entries.view_of(), [])
+    assert !r.ok
+    assert r.reachable_count == 2u64
+    assert r.orphans.len() == 4u64
+    assert r.orphans[0u64] == "fractalpus/comment_fake.py"
+    assert r.orphans[1u64] == "fractalpus/doc_fake.py"
+    assert r.orphans[2u64] == "fractalpus/pkg/barrel_only.py"
+    assert r.orphans[3u64] == "fractalpus/tc_only.py"
+}
+
+test "rule2 detects sys.modules.get without import fallback and allows with fallback" {
+    let entries: Vec<ModuleEntry> = [
+        ModuleEntry {
+            mod_id: "scripts.bad",
+            rel_path: "scripts/bad.py",
+            abs_path: "scripts/bad.py",
+            source: "import sys\ndef f():\n    return sys.modules.get(\"fractalpus.ghost\")\n",
+        },
+        ModuleEntry {
+            mod_id: "scripts.good",
+            rel_path: "scripts/good.py",
+            abs_path: "scripts/good.py",
+            source: "import sys\ndef f():\n    m = sys.modules.get(\"fractalpus.real\")\n    if m is None:\n        import fractalpus.real as m\n    return m\n",
+        },
+        ModuleEntry {
+            mod_id: "fractalpus.real",
+            rel_path: "fractalpus/real.py",
+            abs_path: "fractalpus/real.py",
+            source: "def ok():\n    return True\n",
+        },
+    ]
+
+    let r = analyze_modules(entries.view_of(), [])
+    assert !r.ok
+    assert r.rule2_violations.len() == 1u64
+    assert r.rule2_violations[0u64].rule == "sys_modules_dead_wiring"
+    assert r.rule2_violations[0u64].file == "scripts/bad.py"
+    assert r.rule2_violations[0u64].line == 3u64
+    assert r.rule2_violations[0u64].organ_id == "fractalpus.ghost"
+    assert r.orphans.is_empty()
+}
+
+test "scan_repo and run_cli_args strict exit codes and JSON output" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("organ-graph-s0-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let scripts_dir = std.path.join(root, "scripts")
+        let fp_dir = std.path.join(root, "fractalpus")
+        std.sys.Fs.make_dir_all(scripts_dir)?
+        std.sys.Fs.make_dir_all(fp_dir)?
+
+        let init_py = std.path.join(fp_dir, "__init__.py")
+        std.sys.Fs.write_atomic(init_py, std.bytes.of_str("").view_of())?
+
+        let live_py = std.path.join(fp_dir, "live_mod.py")
+        std.sys.Fs.write_atomic(live_py, std.bytes.of_str("def run():\n    return 1\n").view_of())?
+
+        let entry_py = std.path.join(scripts_dir, "entry.py")
+        std.sys.Fs.write_atomic(entry_py, std.bytes.of_str("from fractalpus.live_mod import run\n").view_of())?
+
+        provide { std.sys.Stdio.Capture } {
+            let c_clean = run_cli_args(["--json", "--strict", "--root", root.clone()])
+            assert c_clean == 0u8
+
+            let orphan_py = std.path.join(fp_dir, "orphan_mod.py")
+            std.sys.Fs.write_atomic(orphan_py, std.bytes.of_str("def dead():\n    return 0\n").view_of())?
+
+            let c_nonstrict = run_cli_args(["--json", "--root", root.clone()])
+            assert c_nonstrict == 0u8
+
+            let c_strict = run_cli_args(["--json", "--strict", "--root", root.clone()])
+            assert c_strict == 1u8
+
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"engine\":\"organ_graph_s0\"")
+            assert out.contains("\"ok\":true")
+            assert out.contains("\"fractalpus/orphan_mod.py\"")
+        }
+    }
+}

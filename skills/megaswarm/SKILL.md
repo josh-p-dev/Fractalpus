@@ -43,6 +43,11 @@ Invoke `fractalpus.skill_prefs.emergent_interview` and `fractalpus.skill_prefs.p
 2. **Independent Verification Per Lane:** Each lane runs its scoped tests, linters, and live checks, attaching command receipts to its PR or handoff report.
 3. **Stream-Merge Green Disjoint PRs:** As lanes turn green, stream-merge continuously via `fractalpus train run` so finished work lands without waiting for slower unrelated lanes. Re-verify integration after merges.
 
+## Advanced / Power-User Options
+
+- **Dry-Run Ownership Inspection:** Inspect file-ownership cones directly with `fractalpus architect cones . --json` before launching parallel lanes.
+- **Stream-Merge Control:** Trigger or inspect continuous disjoint PR merges with `fractalpus train run`.
+
 ## 1-Tap Handoffs
 
 - Monitor active lanes, branches, and merge trains: [swarm-status](slashCommand;swarm-status)

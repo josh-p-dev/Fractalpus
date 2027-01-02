@@ -60,6 +60,11 @@ For each recommended superpower, provide:
 - **1-tap launch command** (exact `slashCommand;<cmd>` trigger, CLI command, SmartScript call, or `@prompt:` preset)
 - **Expected outcome** (what it produces or verifies)
 
+## Advanced / Power-User Options
+
+- **Direct Surface Catalog JSON:** Run `python -m fractalpus.capability_discovery --surface-catalog --repo-root .` directly to inspect raw stack signals, `.ops/` usage ledger, bundled skills, SmartScripts, and `@prompt:` presets.
+- **Saved Discovery Preferences:** Tune discovery defaults in `.ops/skill_prefs.json` via `fractalpus skill-config set guide --scope repo --set key=value`.
+
 ## Guardrails
 - **Plain English by Default:** Speak in crisp, friendly, plain human English without leaking internal jargon.
 - **No machine-local paths or secrets:** Keep commands portable and relative to the repo root (`.`).

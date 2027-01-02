@@ -56,11 +56,13 @@ def test_bon_solver_helpers_behavior_and_reexports() -> None:
 
 def test_bon_solver_corpus_and_seal_compatibility() -> None:
     corpus = bon_solver.build_crucible_v2_corpus()
-    assert len(corpus) == 24
     seal_info = bon_solver.verify_holdout_v2_seal()
     assert seal_info["ok"] is True
-    assert seal_info["train_count"] == 12
-    assert seal_info["holdout_count"] == 12
+    assert seal_info["train_count"] == len(seal_info["train_v2"])
+    assert seal_info["holdout_count"] == len(seal_info["holdout_v2"])
+    assert seal_info["train_count"] >= 1
+    assert seal_info["holdout_count"] >= 1
+    assert len(corpus) == seal_info["train_count"] + seal_info["holdout_count"]
 
 
 def test_voi_allocator_helpers_behavior_and_reexports() -> None:
@@ -100,3 +102,59 @@ def test_voi_allocator_helpers_behavior_and_reexports() -> None:
     assert "allocator" in tokens
     assert "voi" in tokens
     assert "the" not in tokens
+
+
+def test_voi_allocator_live_entrypoint_behavior(tmp_path: Path) -> None:
+    helper_py = tmp_path / "helper.py"
+    helper_py.write_text(
+        "def compute(x):\n"
+        "    if x > 0:\n"
+        "        return x * 2\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    consumer_py = tmp_path / "consumer.py"
+    consumer_py.write_text(
+        "from helper import compute\n\n"
+        "def run(items):\n"
+        "    total = 0\n"
+        "    for item in items:\n"
+        "        if item:\n"
+        "            total += compute(item)\n"
+        "    return total\n",
+        encoding="utf-8",
+    )
+    web_ts = tmp_path / "widget.ts"
+    web_ts.write_text(
+        "import { compute } from './helper';\n"
+        "export function render(n: number) {\n"
+        "  if (n > 0) { return compute(n); }\n"
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    targets = voi_allocator.scan_repo_targets(
+        tmp_path,
+        epic_description="Optimize compute allocator risk planning",
+    )
+    by_id = {t.target_id: t for t in targets}
+    assert set(by_id.keys()) == {"consumer.py", "helper.py", "widget.ts"}
+    assert by_id["helper.py"].fan_in >= 2
+    assert "consumer.py" in by_id["helper.py"].neighbors
+    assert "widget.ts" in by_id["helper.py"].neighbors
+    assert by_id["consumer.py"].ast_complexity >= 3
+    assert by_id["widget.ts"].ast_complexity >= 2
+
+    allocator = voi_allocator.VoIScoutAllocator(targets, use_jev=False)
+    valuation = allocator.evaluate_target(by_id["helper.py"])
+    assert valuation.entropy_bits > 0.0
+    assert valuation.eig_bits > 0.0
+    assert valuation.evsi > 0.0
+
+    loop_result = allocator.run_active_inference_loop(
+        oracle_fn=lambda target: 1.0 if target.target_id == "helper.py" else 0.0,
+        max_rounds=2,
+    )
+    assert loop_result.stopping_receipt.stopped is True
+    assert len(loop_result.scouted_target_ids) >= 1

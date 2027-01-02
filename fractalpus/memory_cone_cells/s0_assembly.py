@@ -18,7 +18,7 @@ from fractalpus.memory_cells.cone_and_tablet_helpers import (
     _parse_positive_int,
     _trim_word_boundary,
 )
-from fractalpus.memory_cone_cells.cache_and_queries import _PprCandidate
+from fractalpus.memory_cone_cells.cache_and_queries import _get_facade, _PprCandidate
 from fractalpus.stigmergic_board.privacy import sanitize_public_text
 
 if TYPE_CHECKING:
@@ -109,11 +109,13 @@ def resolve_memory_cone_s0_binary(repo_root: str | Path | None = None) -> Path |
                 return candidate
         return None
 
+    facade = _get_facade()
+    plugin_root = getattr(facade, "_PLUGIN_ROOT", _PLUGIN_ROOT)
     roots: list[Path] = []
     if repo_root is not None:
         roots.append(Path(repo_root))
-    if _PLUGIN_ROOT not in roots:
-        roots.append(_PLUGIN_ROOT)
+    if plugin_root not in roots:
+        roots.append(plugin_root)
 
     for root in roots:
         for rel_dir in _MEMORY_CONE_S0_REL_CANDIDATES:
@@ -191,7 +193,9 @@ def assemble_cone_block_s0(
             header_str, glob_list, item_list, budget, "native_blood_disabled"
         )
 
-    bin_path = resolve_memory_cone_s0_binary(repo_root=repo_root)
+    facade = _get_facade()
+    resolver = getattr(facade, "resolve_memory_cone_s0_binary", resolve_memory_cone_s0_binary)
+    bin_path = resolver(repo_root=repo_root)
     if bin_path is None:
         return _assemble_cone_block_python(
             header_str, glob_list, item_list, budget, "memory_cone_s0_not_found"
@@ -205,8 +209,9 @@ def assemble_cone_block_s0(
         ",".join(glob_list),
         "|".join(item_list),
     ]
+    sp = getattr(facade, "subprocess", subprocess)
     try:
-        proc = subprocess.run(
+        proc = sp.run(
             cmd,
             capture_output=True,
             text=True,
@@ -400,9 +405,11 @@ def _try_native_memory_ppr(
             sub_argv.extend(["--as-of", str(as_of)])
         sub_argv.append(profile.query_text)
 
+        facade = _get_facade()
+        sp = getattr(facade, "subprocess", subprocess)
         try:
             argv = dispatcher._build_argv_for_domain(exe, "memory", sub_argv)
-            proc = subprocess.run(
+            proc = sp.run(
                 argv,
                 capture_output=True,
                 timeout=timeout_s,

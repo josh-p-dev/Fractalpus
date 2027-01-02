@@ -202,3 +202,33 @@ def test_sqlite_and_json_pheromone_query_and_cache_coherence(tmp_path: Path) -> 
     )
     assert res2.cache_hit is True
     assert res2.block == res1.block
+
+
+def test_facade_subprocess_and_monkeypatch_overrides(tmp_path: Path, monkeypatch) -> None:
+    assert hasattr(mci, "subprocess")
+    assert mci.subprocess is subprocess
+
+    monkeypatch.setattr(mci, "resolve_memory_cone_s0_binary", lambda repo_root=None: None)
+    res = mci.assemble_cone_block_s0("[Cone]", ["fractalpus/**"], ["item"], repo_root=tmp_path)
+    assert res["native_used"] is False
+    assert res["fallback_reason"] == "memory_cone_s0_not_found"
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "revoked_capsules.json").write_text(json.dumps(["cap-x"]), encoding="utf-8")
+
+    custom_ops: dict = {}
+    custom_rev: dict = {}
+    orig_ops = mci._OPS_CACHE
+    orig_rev = mci._REVOCATION_CACHE
+    try:
+        mci._OPS_CACHE = custom_ops
+        mci._REVOCATION_CACHE = custom_rev
+        mci._load_ops_state_cached(ops_dir)
+        mci._load_disk_revocations(ops_dir)
+    finally:
+        mci._OPS_CACHE = orig_ops
+        mci._REVOCATION_CACHE = orig_rev
+    assert str(ops_dir.resolve()) in custom_ops
+    assert str(ops_dir.resolve()) in custom_rev
+

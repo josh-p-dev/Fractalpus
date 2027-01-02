@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import sqlite3
+import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -32,6 +34,17 @@ _DEFAULT_JSON_PHEROMONE_DECAY = 0.05
 
 # Process-local cache keyed by resolved ops_dir string.
 _CACHE_LOCK = threading.Lock()
+
+
+def _get_facade() -> Any | None:
+    """Resolve the backward-compatible facade module for runtime monkeypatch parity."""
+    mod = sys.modules.get("fractalpus.memory_cone_injector")
+    if mod is not None:
+        return mod
+    try:
+        return importlib.import_module("fractalpus.memory_cone_injector")
+    except ImportError:
+        return None
 
 
 @dataclass
@@ -189,9 +202,12 @@ def _compute_ops_signature(ops_dir: Path) -> tuple[tuple[str, int, int], ...]:
 def _load_ops_state_cached(ops_dir: Path) -> tuple[_CachedOpsState, bool]:
     cache_key = str(ops_dir.resolve())
     sig = _compute_ops_signature(ops_dir)
+    facade = _get_facade()
+    cache_lock = getattr(facade, "_CACHE_LOCK", _CACHE_LOCK)
+    ops_cache = getattr(facade, "_OPS_CACHE", _OPS_CACHE)
 
-    with _CACHE_LOCK:
-        existing = _OPS_CACHE.get(cache_key)
+    with cache_lock:
+        existing = ops_cache.get(cache_key)
         if existing is not None and existing.signature == sig:
             return existing, True
 
@@ -304,8 +320,8 @@ def _load_ops_state_cached(ops_dir: Path) -> tuple[_CachedOpsState, bool]:
         json_pheromones=tuple(json_pheromones),
         ppr_cache={},
     )
-    with _CACHE_LOCK:
-        _OPS_CACHE[cache_key] = new_state
+    with cache_lock:
+        ops_cache[cache_key] = new_state
     return new_state, False
 
 
@@ -332,8 +348,11 @@ def _load_sqlite_rows_cached(db_path: Path) -> tuple[dict[str, Any], ...]:
     """
     cache_key = str(db_path.resolve())
     sig = _sqlite_db_sig(db_path)
-    with _CACHE_LOCK:
-        cached = _SQLITE_CACHE.get(cache_key)
+    facade = _get_facade()
+    cache_lock = getattr(facade, "_CACHE_LOCK", _CACHE_LOCK)
+    sqlite_cache = getattr(facade, "_SQLITE_CACHE", _SQLITE_CACHE)
+    with cache_lock:
+        cached = sqlite_cache.get(cache_key)
         if cached is not None and cached[0] == sig:
             return cached[1]
 
@@ -381,8 +400,8 @@ def _load_sqlite_rows_cached(db_path: Path) -> tuple[dict[str, Any], ...]:
         )
 
     result = tuple(parsed_rows)
-    with _CACHE_LOCK:
-        _SQLITE_CACHE[cache_key] = (sig, result)
+    with cache_lock:
+        sqlite_cache[cache_key] = (sig, result)
     return result
 
 

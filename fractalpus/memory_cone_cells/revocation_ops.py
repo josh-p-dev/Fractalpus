@@ -11,6 +11,7 @@ from fractalpus.memory_cone_cells.cache_and_queries import (
     _CACHE_LOCK,
     _REVOCATION_CACHE,
     _REVOCATION_REL_PATHS,
+    _get_facade,
     _stat_sig,
 )
 from fractalpus.research.bitemporal_pyramid import BiTemporalRecord
@@ -40,8 +41,11 @@ def _load_disk_revocations(
             present.append(cand)
     sig_tuple = tuple(sorted(sigs, key=lambda item: item[0]))
     cache_key = str(ops_dir.resolve())
-    with _CACHE_LOCK:
-        cached = _REVOCATION_CACHE.get(cache_key)
+    facade = _get_facade()
+    cache_lock = getattr(facade, "_CACHE_LOCK", _CACHE_LOCK)
+    rev_cache = getattr(facade, "_REVOCATION_CACHE", _REVOCATION_CACHE)
+    with cache_lock:
+        cached = rev_cache.get(cache_key)
         if cached is not None and cached[0] == sig_tuple:
             return cached[1], cached[2], cached[3], cached[4], sig_tuple
 
@@ -127,8 +131,8 @@ def _load_disk_revocations(
 
     cids_f = frozenset(revoked_cids)
     kids_f = frozenset(revoked_kids)
-    with _CACHE_LOCK:
-        _REVOCATION_CACHE[cache_key] = (sig_tuple, cids_f, kids_f, signer_map, corrupt)
+    with cache_lock:
+        rev_cache[cache_key] = (sig_tuple, cids_f, kids_f, signer_map, corrupt)
     return cids_f, kids_f, signer_map, corrupt, sig_tuple
 
 

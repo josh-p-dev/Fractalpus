@@ -197,3 +197,35 @@ def test_probe_ram_telemetry_returns_well_formed_dict() -> None:
     assert "total_gb" in ram
     assert "free_gb" in ram
     assert "source" in ram
+
+
+def test_command_spec_argparse_dispatch(tmp_path: Path, capsys) -> None:
+    import argparse
+
+    from fractalpus.commands.worktree_pool_cmd import COMMAND_SPEC
+
+    repo = _init_repo(tmp_path)
+    ops_dir = repo / ".ops"
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    COMMAND_SPEC.register_parser(subparsers)
+
+    args = parser.parse_args(
+        [
+            "worktree-pool",
+            "status",
+            "--repo-root",
+            str(repo),
+            "--ops-dir",
+            str(ops_dir),
+            "--json",
+        ]
+    )
+    rc = COMMAND_SPEC.handler(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ready_count"] == 0
+    assert payload["claimed_count"] == 0
+    assert "free_disk_gb" in payload
+    assert "ram" in payload

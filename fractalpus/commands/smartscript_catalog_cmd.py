@@ -219,13 +219,16 @@ def _emit(payload: Any, *, as_json: bool, text: str) -> None:
 def _cmd_list(args: argparse.Namespace) -> int:
     from fractalpus.smartscripts.library import discover_library_packs
 
-    packs = discover_library_packs(category=args.category, tag=args.tag)
-    if bool(getattr(args, "explain", False)) and not bool(args.json):
+    category = getattr(args, "category", None)
+    tag = getattr(args, "tag", None)
+    as_json = bool(getattr(args, "json", False))
+    packs = discover_library_packs(category=category, tag=tag)
+    if bool(getattr(args, "explain", False)) and not as_json:
         summary, cache_hit = summarize_catalog_cached(packs)
         text = _format_explain_steps(
             "fractalpus catalog list",
             [
-                f"Filters: category={args.category or 'any'}, tag={args.tag or 'any'}",
+                f"Filters: category={category or 'any'}, tag={tag or 'any'}",
                 f"Lookup source: catalog summary cache ({'hit' if cache_hit else 'miss'}, sha384)",
                 f"Matched {summary.get('count', len(packs))} pack(s) across {len(summary.get('categories', []))} category/ies",
                 "Emit pack ID, category, cost tier, and description",
@@ -244,7 +247,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         text = "No SmartScript packs found."
     _emit(
         {"ok": True, "count": len(packs), "gear_summary": gear_counts, "packs": packs},
-        as_json=bool(args.json),
+        as_json=as_json,
         text=text,
     )
     return 0
@@ -382,6 +385,8 @@ def cmd_catalog(args: argparse.Namespace) -> int:
     handler = getattr(args, "catalog_handler", None)
     if callable(handler):
         return int(handler(args))
+    if not getattr(args, "catalog_action", None):
+        return _cmd_list(args)
     print("usage: fractalpus catalog {list,search,inspect,run,materialize,doctor}", file=sys.stderr)
     return 2
 
@@ -393,7 +398,8 @@ def register_parser(
         "catalog",
         help="Discover, inspect, run, materialize, and verify SmartScript library packs.",
     )
-    p.set_defaults(func=cmd_catalog)
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p.set_defaults(func=cmd_catalog, category=None, tag=None, explain=False)
     sub = p.add_subparsers(dest="catalog_action")
 
     p_list = sub.add_parser("list", help="List discovered SmartScript packs.")

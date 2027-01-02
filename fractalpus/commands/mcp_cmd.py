@@ -108,18 +108,12 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
         "--json", action="store_true", dest="as_json", help="Emit JSON output"
     )
 
-    parser.set_defaults(func=cmd_mcp)
+    parser.set_defaults(func=cmd_mcp, repo_root=None, profile=None, native=False)
     return parser
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
-    action = getattr(args, "mcp_action", None)
-    if not action:
-        print(
-            "Usage: fractalpus mcp {serve|list-tools|call|install|gh-action-gen}",
-            file=sys.stderr,
-        )
-        return 2
+    action = getattr(args, "mcp_action", None) or "serve"
 
     if action == "install":
         return cmd_mcp_install(args)
@@ -132,18 +126,19 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
         want_native = bool(getattr(args, "native", False))
         profile = getattr(args, "profile", None)
+        repo_root = getattr(args, "repo_root", None)
         if want_native or is_native_first_enabled():
             forwarded = ["mcp", "serve"]
             if want_native:
                 forwarded.append("--native")
-            if getattr(args, "repo_root", None):
-                forwarded.extend(["--repo-root", str(args.repo_root)])
+            if repo_root:
+                forwarded.extend(["--repo-root", str(repo_root)])
             if profile:
                 forwarded.extend(["--profile", str(profile)])
             native_rc = try_native_cli_hotpath(forwarded)
             if native_rc is not None:
                 return int(native_rc)
-        return serve_stdio(repo_root=args.repo_root, profile=profile)
+        return serve_stdio(repo_root=repo_root, profile=profile)
 
     if action == "list-tools":
         active_profile = resolve_profile(getattr(args, "profile", None))

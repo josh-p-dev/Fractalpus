@@ -207,6 +207,17 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_plugin_root() -> Any:
+    """Resolve plugin root via canonical ``fractalpus._paths.get_plugin_root()``.
+
+    Handles bundled wheel payload (``fractalpus/_plugin_root``), env overrides
+    (``FRACTALPUS_ROOT``/``PLUGIN_ROOT``), and editable/repo checkouts cleanly.
+    """
+    from fractalpus._paths import get_plugin_root
+
+    return get_plugin_root()
+
+
 def _run_start_dry_run_receipt(
     repo_root: str,
     *,
@@ -222,7 +233,7 @@ def _run_start_dry_run_receipt(
 
     start_time = time.monotonic()
     resolved_root = Path(repo_root).resolve()
-    plugin_root = _wiz._plugin_root()
+    plugin_root = _resolve_plugin_root()
     warnings: list[str] = []
 
     mode = "non_interactive" if (non_interactive or as_json) else "dry_run"
@@ -310,13 +321,20 @@ def cmd_start(args: argparse.Namespace) -> int:
             as_json=as_json,
         )
     else:
-        receipt = run_start_wizard(
-            repo_root=repo_root,
-            non_interactive=non_interactive,
-            skip_demo=skip_demo,
-            force=force,
-            as_json=as_json,
-        )
+        from fractalpus.onboarding import wizard as _wiz
+
+        orig_plugin_root = _wiz._plugin_root
+        _wiz._plugin_root = _resolve_plugin_root
+        try:
+            receipt = run_start_wizard(
+                repo_root=repo_root,
+                non_interactive=non_interactive,
+                skip_demo=skip_demo,
+                force=force,
+                as_json=as_json,
+            )
+        finally:
+            _wiz._plugin_root = orig_plugin_root
     dry_run_preview = _build_start_dry_run_preview(receipt)
     next_steps = _build_start_next_steps(receipt)
 

@@ -275,11 +275,11 @@ def test_handoff_cell_timeout_never_emits_hollow_minimal_stub(
         include_ops_current=repo_root,
     )
 
-    def _slow_inner(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    def _slow_organ(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         time.sleep(0.5)
-        return {"ok": True}
+        return {"handoff_markdown": "too late"}
 
-    monkeypatch.setattr(handoff_mod._lf(), "_synthesize_handoff_from_cid_inner", _slow_inner)
+    monkeypatch.setattr(organ, "synthesize_lossless_shift_handoff", _slow_organ)
 
     res = handoff_mod.synthesize_and_attach_handoff_from_cid(
         "cid-ahc3-cell-timeout",

@@ -13,6 +13,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import pcp_engine
 
+from fractalpus.bus.launch_cells.context_binding import _bind_pre_dispatch_context
 from fractalpus.bus.sniper_launch import (
     DEFAULT_SMARTSCRIPT_HEADER,
     build_sniper_smartscript_defaults,
@@ -107,12 +108,63 @@ def test_sniper_launch_injection_is_idempotent_and_preserves_slash_command() -> 
     )
 
 
+def test_context_binding_emits_role_scoped_daily_driver_smartscripts_idempotently(
+    tmp_path: Path,
+) -> None:
+    base_brief = "/goal Wire sniper launch defaults\n\n# Mission\n\nImplement the slice."
+    bound_once, meta_once, _, _ = _bind_pre_dispatch_context(
+        object(),
+        prompt_text=base_brief,
+        slot="ss-real3-bind-test",
+        level="L3",
+        role="chief_of_staff",
+        norm_bus_lvl="l3",
+        task_family="ops",
+        tags=["ops"],
+        title="Verify daily-driver binding",
+        owned_globs=[],
+        resolved_cwd=tmp_path,
+        ops_dir=None,
+        dry_run=True,
+    )
+    assert bound_once.splitlines()[0] == "/goal Wire sniper launch defaults"
+    assert DEFAULT_SMARTSCRIPT_HEADER in bound_once
+    assert "fractalpus smartscripts run merge-closeout" in bound_once
+    assert "fractalpus smartscripts run ci-unblock" in bound_once
+    assert "fractalpus smartscripts run release-verify-upgrade" in bound_once
+    assert meta_once["daily_driver_smartscripts"] == [
+        "merge-closeout",
+        "ci-unblock",
+        "release-verify-upgrade",
+    ]
+    assert meta_once["daily_driver_smartscripts_injected"] is True
+
+    bound_twice, meta_twice, _, _ = _bind_pre_dispatch_context(
+        object(),
+        prompt_text=bound_once,
+        slot="ss-real3-bind-test",
+        level="L3",
+        role="chief_of_staff",
+        norm_bus_lvl="l3",
+        task_family="ops",
+        tags=["ops"],
+        title="Verify daily-driver binding",
+        owned_globs=[],
+        resolved_cwd=tmp_path,
+        ops_dir=None,
+        dry_run=True,
+    )
+    assert bound_twice.count(DEFAULT_SMARTSCRIPT_HEADER) == 1
+    assert meta_twice["daily_driver_smartscripts_injected"] is False
+
+
 def test_updated_pcp_roles_and_sniper_defaults_are_bucket_a_clean() -> None:
     targets = (
         REPO_ROOT / "pcp" / "roles" / "builder.md",
         REPO_ROOT / "pcp" / "roles" / "chief_of_staff.md",
         REPO_ROOT / "pcp" / "roles" / "architect.md",
         REPO_ROOT / "fractalpus" / "bus" / "sniper_launch.py",
+        REPO_ROOT / "fractalpus" / "bus" / "launch_cells" / "context_binding.py",
     )
     for path in targets:
         content = path.read_text(encoding="utf-8")

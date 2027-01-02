@@ -14,6 +14,10 @@ from collections.abc import Callable
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.bus.sniper_launch import (
+    inject_sniper_smartscript_defaults,
+    resolve_daily_driver_smartscripts,
+)
 from fractalpus.depot.ssdepot_library_importer import format_depot_uri_hints
 from fractalpus.slash_command_format import parse_leading_slash_command
 
@@ -924,6 +928,14 @@ def _bind_pre_dispatch_context(
         bound_prompt = _lf().preserve_leading_slash_command_across(prompt_text, bound_prompt)
     else:
         meta["triad_briefing_engine"] = "s0_compact"
+
+    # 8. Role-scoped daily-driver SmartScript defaults (idempotent, slash-command preserving)
+    daily_driver_skills = resolve_daily_driver_smartscripts(role)
+    meta["daily_driver_smartscripts"] = list(daily_driver_skills)
+    before_daily_driver = bound_prompt
+    bound_prompt = inject_sniper_smartscript_defaults(bound_prompt, role=role)
+    bound_prompt = _lf().preserve_leading_slash_command_across(prompt_text, bound_prompt)
+    meta["daily_driver_smartscripts_injected"] = bound_prompt != before_daily_driver
 
     meta["prompt_sha256_pre_dispatch"] = hashlib.sha256(bound_prompt.encode("utf-8")).hexdigest()
     first_line = bound_prompt.splitlines()[0] if bound_prompt else ""

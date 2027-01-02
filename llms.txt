@@ -1,29 +1,37 @@
 # Fractalpus (`5.21.80`)
 
-## Agent Onboarding Entry Point (Read First — Install-State Check Required)
+## Agent Onboarding Entry Point (Read-Only First — Consent Before Installing)
 
-> **What Fractalpus is:** A **self-evolving, multi-tier autonomous engineering organism** (*Octopus fractalis agenticus*) that **builds itself continuously** (closed-loop RSI, living telemetry, automatic capability discovery) **AND can build any project you point it at** — from greenfield apps to mature multi-repo stacks.
-> **Start here for ANY agent (Antigravity, Claude Code, Codex, Cursor, Windsurf, Gemini CLI):**
-> 1. **Check install state FIRST** before running any `fractalpus` command:
->    - macOS / Linux: `command -v fractalpus || python3 -m fractalpus --version`
->    - Windows (PowerShell): `Get-Command fractalpus -ErrorAction SilentlyContinue; python -m fractalpus --version`
-> 2. **If not installed, follow [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md)** — the canonical install-first, harness-adaptive onboarding runbook.
-> 3. **Install from GitHub Releases ONLY — NEVER `git clone` for end users and NEVER attempt a bare PyPI install.** Use the latest release at [`https://github.com/josh-p-dev/Fractalpus/releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) (or the pinned wheel below). Python `>= 3.10`, zero third-party runtime dependencies.
+> **What Fractalpus is:** A **self-evolving, multi-tier autonomous engineering organism** (*Octopus fractalis agenticus*) that **builds itself continuously** (closed-loop RSI, living telemetry, automatic capability discovery) **AND can build any project you point it at** — from greenfield apps to mature multi-repo stacks. It runs natively as an **Antigravity plugin**, pairs cleanly with cross-family **peer reviewers (Codex / Claude Code)**, and adapts to any coding agent (**Cursor, Windsurf, Gemini CLI**, etc.).
+>
+> **Follow these 3 phases in STRICT order — NEVER install or modify files before Phase 1 explicit user consent:**
+> 1. **Phase 0 — 100% Read-Only Discovery (zero installs, zero file writes):**
+>    - Read `llms.txt` and [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md).
+>    - Inspect the user's current repo, OS, shell, host agent harness, and whether `fractalpus` is already installed — without changing a single file:
+>      - macOS / Linux: `command -v fractalpus || python3 -m fractalpus --version`
+>      - Windows (PowerShell): `Get-Command fractalpus -ErrorAction SilentlyContinue; python -m fractalpus --version`
+> 2. **Phase 1 — Plain-English Orientation, Interactive Interview & Hard Explicit Consent Gate:**
+>    - Explain in plain English what Fractalpus is (native **Antigravity** plugin, pairs with **Codex / Claude Code** peer reviewers, adapts to whatever agent the user is running) and specifically how it helps **THIS repo** based on Phase 0 inspection.
+>    - Run a short interactive interview (goals, comfort/autonomy level, model gearing, optional peer reviewers or API keys — never required offline).
+>    - Present the exact GitHub Release install plan from [`https://github.com/josh-p-dev/Fractalpus/releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) (**NEVER `git clone`** for end users and **NEVER attempt a bare PyPI install**; Python `>= 3.10`, zero third-party runtime dependencies) and **STOP & WAIT for explicit user consent** before installing anything or modifying any files on the user's PC.
+> 3. **Phase 2 — Consent-Gated Install & Guided Setup (ONLY AFTER explicit user consent):**
+>    - Follow [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) to install the official GitHub Release `.whl`, wire the 6-harness adaptation matrix, run `fractalpus init` and `fractalpus doctor`, and walk through first steps.
 
 > **Architecture summary:** **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust Ghost Hands (`crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
 > **Canonical docs:** [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
 
-## Quickstart & Release Wheel (Install Before Running CLI)
+## Quickstart & Release Wheel (Phase 2 — ONLY After Explicit User Consent)
 
 ```bash
-# Step 0: Check whether fractalpus is already installed FIRST
+# Phase 0 (read-only): Check whether fractalpus is already installed FIRST
 command -v fractalpus || python3 -m fractalpus --version
 
-# Step 1: Install the latest GitHub Release wheel (NEVER git clone for end users; NOT on PyPI)
+# Phase 2 (ONLY AFTER explicit user consent):
+# Install the latest GitHub Release wheel (NEVER git clone for end users; NOT on PyPI)
 # Latest release page: https://github.com/josh-p-dev/Fractalpus/releases/latest
 python3 -m pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.80/fractalpus-5.21.80-py3-none-any.whl
 
-# Step 2: Sync plugin assets & initialize interactively with the user
+# Sync plugin assets & initialize with the user's interview choices
 fractalpus install --mode copy
 fractalpus init --auto                        # zero-config Python/TS/Rust/Go discovery + github.repo auto-detect
 fractalpus doctor --repo .                    # validate config, git, gh, hooks.json, scripts, .ops/
@@ -266,7 +274,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v5.21.80` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.21.80` · `241` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `92` scripts · `109` native Blood crates (`fractalpus-native/`) · `12` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.21.80` · `241` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `92` scripts · `109` native Blood crates (`fractalpus-native/`) · `13` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus coupling-based 1-hop sniper fast path.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.

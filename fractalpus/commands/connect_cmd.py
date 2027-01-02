@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.connect_bridge import SUPPORTED_HARNESSES
 
 __all__ = ["COMMAND_SPEC", "cmd_connect", "register_connect_parser"]
 
-_HARNESS_CHOICES = ("antigravity", "codex", "claude-code", "gemini-cli")
+_HARNESS_CHOICES = SUPPORTED_HARNESSES
 
 
 def _emit(payload: Any, *, as_json: bool, lines: list[str] | None = None) -> None:

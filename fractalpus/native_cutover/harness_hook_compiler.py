@@ -1,4 +1,4 @@
-"""Declarative Canonical 5-Harness Hook Compiler.
+"""Declarative Canonical 6-Harness Hook Compiler.
 
 Compiles a single canonical hook specification (``hooks.spec.json``-compatible
 dict or :class:`CanonicalHookSpec`) into target-native configurations for:
@@ -7,6 +7,7 @@ dict or :class:`CanonicalHookSpec`) into target-native configurations for:
 - ``claude-code`` -> ``.claude/settings.json``
 - ``codex`` -> ``.codex/hooks.json``
 - ``cursor`` -> ``.cursor/hooks.json``
+- ``windsurf`` -> ``.windsurf/hooks.json``
 - ``gemini-cli`` -> ``.gemini/settings.json``
 
 Supports non-destructive merge (preserving unrelated user settings), ``.bak``
@@ -31,6 +32,7 @@ TARGET_RELATIVE_PATHS: dict[str, str] = {
     "claude-code": ".claude/settings.json",
     "codex": ".codex/hooks.json",
     "cursor": ".cursor/hooks.json",
+    "windsurf": ".windsurf/hooks.json",
     "gemini-cli": ".gemini/settings.json",
 }
 
@@ -72,6 +74,15 @@ _CANONICAL_EVENT_MAP: dict[str, dict[str, str]] = {
         "session_start": "sessionStart",
         "session_end": "sessionEnd",
         "stop": "stop",
+    },
+    "windsurf": {
+        "pre_tool_use": "pre_run_command",
+        "post_tool_use": "post_run_command",
+        "pre_invocation": "pre_user_prompt",
+        "post_invocation": "post_cascade_response",
+        "session_start": "session_start",
+        "session_end": "session_end",
+        "stop": "post_cascade_response",
     },
     "gemini-cli": {
         "pre_tool_use": "BeforeTool",
@@ -166,12 +177,12 @@ def default_canonical_spec() -> CanonicalHookSpec:
         hooks=(
             CanonicalHookEntry(
                 event="session_start",
-                command="fractalpus hook run session_start",
+                command="python hooks/session_start.py",
                 description="Initialize Fractalpus session context.",
             ),
             CanonicalHookEntry(
                 event="pre_tool_use",
-                command="fractalpus hook run pre_tool_use",
+                command="python hooks/pre_tool_use_dispatcher.py",
                 matcher="*",
                 description="Pre-tool safety and policy gate.",
             ),
@@ -339,6 +350,12 @@ def _emit_cursor(spec: CanonicalHookSpec) -> dict[str, Any]:
     }
 
 
+def _emit_windsurf(spec: CanonicalHookSpec) -> dict[str, Any]:
+    return {
+        "hooks": _group_hooks_for_target(spec, "windsurf"),
+    }
+
+
 def _emit_gemini_cli(spec: CanonicalHookSpec) -> dict[str, Any]:
     return {
         "hooks": _group_hooks_for_target(spec, "gemini-cli"),
@@ -352,6 +369,7 @@ TARGET_EMITTERS: dict[str, EmitterFn] = {
     "claude-code": _emit_claude_code,
     "codex": _emit_codex,
     "cursor": _emit_cursor,
+    "windsurf": _emit_windsurf,
     "gemini-cli": _emit_gemini_cli,
 }
 

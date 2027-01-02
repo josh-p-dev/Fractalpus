@@ -2020,8 +2020,9 @@ def _check_pre_pr_receipt_guard(
         if explicit_repo_raw:
             target_repo = _normalize_gh_repo(explicit_repo_raw)
             checkout_repo = _resolve_checkout_gh_repo(resolved_cwd, active_cfg)
+            explicit_opt_out = _explicit_require_create_receipt(active_cfg) is False
             if not target_repo or (
-                not explicit_flag_repo_raw
+                (not explicit_flag_repo_raw or explicit_opt_out)
                 and (not checkout_repo or target_repo != checkout_repo)
             ):
                 require_create_receipt = True

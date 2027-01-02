@@ -264,9 +264,10 @@ def test_facade_monkeypatch_parity_propagates_to_cells(
         recorded_cmds.append(list(cmd))
         return _Proc()
 
-    monkeypatch.setattr(dirty_install_healer.os, "name", "nt")
-    monkeypatch.setattr(dirty_install_healer.subprocess, "run", _fake_run)
-    assert dirty_install_healer._default_kill_pid(424242) is True
+    with monkeypatch.context() as mp:
+        mp.setattr(dirty_install_healer.os, "name", "nt")
+        mp.setattr(dirty_install_healer.subprocess, "run", _fake_run)
+        assert dirty_install_healer._default_kill_pid(424242) is True
     assert recorded_cmds == [["taskkill", "/PID", "424242", "/F"]]
 
     repo = tmp_path / "repo"

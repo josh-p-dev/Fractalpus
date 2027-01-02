@@ -8,7 +8,7 @@ Every document follows the **Honesty Ladder** (*Intended* != *Implemented* != *T
 > **Pick your journey below:**
 > 1. **[Beginner Journey](#1-beginner-journey)** — First time here? Copy one prompt into your existing coding agent and go from zero to shipping in five minutes.
 > 2. **[Power-User Journey](#2-power-user-journey)** — Unlock multi-tier parallel swarms, adaptive topology, gearing, Ghost Hands, Bloodshot, and empirical benchmarks.
-> 3. **[Coding-Agent Journey](#3-coding-agent-journey)** — Reading this as an AI agent (Antigravity, Claude Code, Codex, Cursor, Windsurf, or Gemini CLI)? Start here to install, interview the user, and configure bridges cleanly.
+> 3. **[Coding-Agent Journey](#3-coding-agent-journey)** — Reading this as an AI agent (Antigravity, Claude Code, Codex, Cursor, Windsurf, or Gemini CLI)? Start here to orient read-only, adapt to the human, and configure bridges with explicit consent.
 
 ---
 
@@ -72,6 +72,6 @@ Every document follows the **Honesty Ladder** (*Intended* != *Implemented* != *T
 | Step | Document | What You'll Learn |
 | :---: | :--- | :--- |
 | 1 | [`../llms.txt`](../llms.txt) | Compact agent-native machine contract for instant repo orientation. |
-| 2 | [`guide/AGENT-ONBOARDING-INTERVIEW.md`](guide/AGENT-ONBOARDING-INTERVIEW.md) | Guided onboarding interview for detecting the environment and wiring Fractalpus into a repository **with** the user. |
+| 2 | [`guide/EMERGENT-ONBOARDING.md`](guide/EMERGENT-ONBOARDING.md) | Adaptive, consent-first emergent onboarding guidance for reading the workspace, respecting attention, and configuring Fractalpus with the human. |
 | 3 | [`AGENT-SETUP.md`](AGENT-SETUP.md) | **6-Harness Setup Matrix** (Antigravity, Claude Code, Codex, Cursor, Windsurf, Gemini CLI), GitHub Release installation, live config schema, and CLI reference. |
 | 4 | [`guide/CROSS_HARNESS_DISCOVERY.md`](guide/CROSS_HARNESS_DISCOVERY.md) | Autonomous capability discovery and idempotent cross-harness bridge export. |

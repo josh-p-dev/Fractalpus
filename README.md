@@ -16,32 +16,20 @@
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
 </p>
 
-## Onboarding Prompt — Read-Only First, Consent Before Installing
+## Onboarding
 
-Built as a **native Antigravity plugin** that pairs seamlessly with **cross-family peer reviewers (Codex / Claude Code)** — and adapts cleanly to **Cursor, Windsurf, and Gemini CLI** too. Paste this block into a chat inside your project. It is **100% read-only first**: your agent will inspect your repo, explain what Fractalpus is and how it helps *your* project, interview you, and **wait for your explicit consent** before installing or modifying anything:
-
-Fractalpus's official install process is to give this prompt to whatever AI you already use. Your AI will go step by step explaining how the custom swarm plugin could help with your specific projects. It can automate the whole install and user preference setup flow right from the same chat. It won't install anything until you give explicit consent. it's just that easy ✨
+Paste this into any coding agent chat inside your workspace. It stays read-only and asks before installing or changing anything.
 
 ```text
-Help me explore and onboard Fractalpus
-(https://github.com/josh-p-dev/Fractalpus) for this project.
-Do NOT install anything or modify any files yet until I give consent.
+🐙 Help me get started with Fractalpus.
 
-First (read-only):
-1. Read https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/llms.txt
-   and https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/AGENT-ONBOARDING-INTERVIEW.md
-2. Inspect my current repo, OS, and environment (without changing anything).
+Read https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/llms.txt
+and follow its adaptive onboarding instructions.
 
-Then walk me through onboarding:
-1. Explain in plain English what Fractalpus is (how it works natively as
-   an Antigravity plugin, how it pairs with peer reviewers like Codex or
-   Claude Code, and how it adapts to whatever agent I am using) and
-   specifically how it can help THIS project.
-2. Run a short interactive interview with me (my goals, comfort/autonomy
-   level, model gearing, optional peer reviewers or API keys).
-3. Show me the exact release-plugin install plan (never git cloning the
-   repo) and WAIT for my explicit consent before installing or modifying
-   anything on my PC — then handle setup with me step-by-step.
+Get to know me and my workspace. Show me what's possible.
+Keep it short, conversational, and relevant to me.
+
+Don't install or change anything without my explicit approval.
 ```
 
 > [!TIP]
@@ -215,7 +203,7 @@ build only what serves my real vision.
 *Run `/fractalpus` from any normal agent chat to bootstrap a dedicated pinned project lead (`[L0]`) — it checks setup, recovers intent or interviews you if needed, and fans out parallel work.*
 
 > [!TIP]
-> **For Coding Agents:** Read [`llms.txt`](llms.txt) for the compact machine contract, [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) for the interactive onboarding interview, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
+> **For Coding Agents:** Read [`llms.txt`](llms.txt) for the compact machine contract, [`docs/guide/EMERGENT-ONBOARDING.md`](docs/guide/EMERGENT-ONBOARDING.md) for adaptive emergent onboarding guidance, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
 
 ### Model Gearing — `(Recommended)` `$20`-Plan Default Preset
 
@@ -339,7 +327,7 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 
 | Document | Purpose |
 | :--- | :--- |
-| [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | Interactive onboarding & lifecycle interview router for all coding agents |
+| [`docs/guide/EMERGENT-ONBOARDING.md`](docs/guide/EMERGENT-ONBOARDING.md) | Adaptive, consent-first emergent onboarding guidance for coding agents |
 | [`docs/guide/FIRST-5-MINUTES.md`](docs/guide/FIRST-5-MINUTES.md) | 5-minute hands-on launch guide (`fractalpus demo`, `/fractalpus`, `fractalpus catalog`) |
 | [`docs/guide/PODCAST-STUDIO.md`](docs/guide/PODCAST-STUDIO.md) | `/podcast` Studio Engine guide (modular SmartScripts + Local/Cloud TTS providers) |
 | [`docs/README.md`](docs/README.md) | Complete documentation hub organized by reader journey |

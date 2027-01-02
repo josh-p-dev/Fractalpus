@@ -6,7 +6,7 @@ This guide is for both human maintainers and autonomous AI agents (**Antigravity
 
 > **For Uninstalled Users:** Don't run `fractalpus start` yet — start with the **1-click copy prompt** in [`../README.md`](../README.md) or [`guide/FIRST-5-MINUTES.md`](guide/FIRST-5-MINUTES.md). Paste it into any coding agent you already use, and it adapts to your OS and harness automatically using the latest GitHub Release.
 
-> **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](guide/AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details. Humans can also kick off a dedicated `[L0]` project lead from any normal Antigravity chat with `/fractalpus <goal>`.
+> **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`EMERGENT-ONBOARDING.md`](guide/EMERGENT-ONBOARDING.md) first**. It defines the read-only boundary, adaptive judgment principles, informed-consent rule, and progressive documentation links; return here for deep schema and CLI details. Humans can also launch a dedicated `[L0]` project lead from any normal Antigravity chat with `/fractalpus <goal>`.
 
 > **Flagship docs:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](reference/FRONTIER-RESEARCH.md) · [`../llms.txt`](../llms.txt) (ultra-compact machine manifest).
 

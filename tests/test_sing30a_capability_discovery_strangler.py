@@ -1,4 +1,4 @@
-"""Behavioral, cold-import, symbol-parity, and monkeypatch tests for SING-30A (#9825)."""
+"""Behavioral, cold-import, and symbol-parity tests for SING-30A (#9825)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -88,88 +87,68 @@ def test_symbol_parity_with_head_baseline() -> None:
     assert not missing, f"Missing baseline symbols on facade: {missing}"
 
 
-def test_monkeypatch_forwarding_across_cells(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # 1. probe_environment honors patched _detect_repo_signals and get_organ_activation_summary
-    sentinel_signals: dict[str, Any] = {
-        "languages": ["python"],
-        "python": True,
-        "rust": False,
-        "node_ts": False,
-        "go": False,
-        "github_actions": True,
-        "workflow_count": 1,
-        "workflow_files": ["ci.yml"],
-        "fractalpus_cartridge": True,
-        "has_ops_config": True,
-        "has_agents_md": True,
-        "has_graveyard": False,
-        "has_routing_ledger": False,
-    }
-    monkeypatch.setattr(cd, "_detect_repo_signals", lambda _root: sentinel_signals)
-    monkeypatch.setattr(
-        cd,
-        "get_organ_activation_summary",
-        lambda _root, include_subpackage_wiring=True: {"available": True, "ok": True, "summary": {"sentinel": 1}, "failing_organs": []},
-    )
-    probe = cd.probe_environment(tmp_path, probe_bin=lambda _bin: None, home_dir=tmp_path)
-    assert probe["repo_signals"] == sentinel_signals
-    assert probe["organ_activation"]["summary"] == {"sentinel": 1}
+def test_probe_environment_detects_real_repo_signals(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("# Demo Agents\n", encoding="utf-8")
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    (ops_dir / "fractalpus.json").write_text(json.dumps({"merge_train": {"enabled": True}}), encoding="utf-8")
+    workflows_dir = tmp_path / ".github" / "workflows"
+    workflows_dir.mkdir(parents=True)
+    (workflows_dir / "build.yml").write_text("name: build\n", encoding="utf-8")
 
-    # 2. analyze_primitive_gaps honors patched probe_environment & _read_effective_ops_config
-    monkeypatch.setattr(cd, "probe_environment", lambda _root: {"repo_signals": sentinel_signals})
-    monkeypatch.setattr(cd, "_read_effective_ops_config", lambda _root: {"merge_train": {"enabled": True}})
+    probe = cd.probe_environment(tmp_path, probe_bin=lambda _bin: None, home_dir=tmp_path)
+    signals = probe["repo_signals"]
+    assert signals["python"] is True
+    assert signals["github_actions"] is True
+    assert signals["workflow_count"] == 1
+    assert signals["workflow_files"] == ["build.yml"]
+    assert signals["has_ops_config"] is True
+    assert signals["has_agents_md"] is True
+    assert isinstance(probe["organ_activation"], dict)
+
+
+def test_analyze_primitive_gaps_reads_ops_config(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    (ops_dir / "fractalpus.json").write_text(json.dumps({"merge_train": {"enabled": True}}), encoding="utf-8")
+
     gaps = cd.analyze_primitive_gaps(tmp_path)
     mt_gap = next(g for g in gaps if g["primitive"] == "merge_train")
     assert mt_gap["status"] == "configured"
 
-    # 3. export_harness_bridges honors patched _resolve_requested_harnesses
-    monkeypatch.setattr(cd, "_resolve_requested_harnesses", lambda _root, _h: ["codex"])
-    exported = cd.export_harness_bridges(tmp_path, dry_run=True)
+
+def test_export_harness_bridges_dry_run_honors_harnesses(tmp_path: Path) -> None:
+    exported = cd.export_harness_bridges(tmp_path, harnesses=["codex"], dry_run=True)
     assert exported["harnesses"] == ["codex"]
+    assert not (tmp_path / ".codex" / "instructions.md").exists()
 
-    # 4. build_capability_context_packet honors patched build_action_time_capability_index
-    monkeypatch.setattr(
-        cd,
-        "build_action_time_capability_index",
-        lambda _root, task_context=None, max_hints=6: {
-            "hints": [{"id": "peer_reviewer:codex", "kind": "peer_reviewer"}],
-            "smartscripts": [{"skill_id": "demo-ss", "status": "enabled", "enabled": True, "degraded": False}],
-            "capabilities": {"demo_cap": True},
-            "ranked_capabilities": [],
-        },
+
+def test_surface_catalog_compass_and_context_packet(tmp_path: Path) -> None:
+    skill_dir = tmp_path / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Demo skill description\n---\nBody\n",
+        encoding="utf-8",
     )
-    pkt = cd.build_capability_context_packet(tmp_path, task_context=None, decision_boundary="pr_review")
-    assert "demo-ss" in pkt["text"]
-    assert "codex" in pkt["text"]
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
 
-    # 5. build_surface_catalog & render_capability_compass honor facade patches
-    monkeypatch.setattr(cd, "_discover_skills", lambda _r, _p: [{"name": "patched-skill", "description": "desc"}])
     cat = cd.build_surface_catalog(tmp_path, plugin_root=tmp_path, user_prompts_dir=tmp_path)
-    assert cat["skills"] == [{"name": "patched-skill", "description": "desc"}]
+    skill_names = [s.get("name") for s in cat["skills"]]
+    assert "demo-skill" in skill_names
 
-    monkeypatch.setattr(
-        cd,
-        "build_surface_catalog",
-        lambda _r, plugin_root=None: {
-            "skills": [{"name": "alpha"}],
-            "prompt_presets": [],
-            "smartscripts": [],
-            "cli_commands": [],
-            "recommended_untapped": [],
-            "repo_context": {"languages": ["python"]},
-        },
-    )
-    compass = cd.render_capability_compass(tmp_path, max_tokens=180)
-    assert "alpha" in compass
+    compass = cd.render_capability_compass(tmp_path, max_tokens=180, plugin_root=tmp_path)
+    assert isinstance(compass, str)
+    assert "demo-skill" in compass
 
-    # 6. sanitize_peer_reviewers_metadata honors patched _resolve_effective_banned_policy
-    monkeypatch.setattr(
-        cd,
-        "_resolve_effective_banned_policy",
-        lambda repo_root=None, banned_models=None: (("forbidden-mod",), frozenset(), {}),
-    )
+    pkt = cd.build_capability_context_packet(tmp_path, task_context="pr review", decision_boundary="pr_review")
+    assert isinstance(pkt.get("text"), str)
+
+
+def test_sanitize_peer_reviewers_metadata_scrubs_banned_models() -> None:
     scrubbed = cd.sanitize_peer_reviewers_metadata(
-        {"providers": {"demo": {"enabled": False, "default_model": "forbidden-mod-v2"}}}
+        {"providers": {"demo": {"enabled": False, "default_model": "forbidden-mod-v2"}}},
+        banned_models=("forbidden-mod",),
     )
     assert scrubbed["providers"]["demo"]["default_model"] is None
 

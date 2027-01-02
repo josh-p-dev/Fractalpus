@@ -213,6 +213,22 @@ def _check_pqc_slh_dsa() -> dict[str, Any]:
     }
 
 
+def _resolve_installed_depot_version() -> tuple[bool, str | None]:
+    """Resolve whether ``smartscript-depot`` is installed and its version string."""
+    try:
+        raw_ver = importlib.metadata.version("smartscript-depot")
+        cleaned = str(raw_ver).strip() if raw_ver is not None else ""
+        return True, cleaned or None
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        try:
+            mod = importlib.import_module("smartscript_depot")
+            raw_ver = getattr(mod, "__version__", None)
+            cleaned = str(raw_ver).strip() if raw_ver is not None else ""
+            return True, cleaned or None
+        except (ImportError, OSError, RuntimeError, ValueError):
+            return False, None
+
+
 def probe_depot_doctor(cache_dir: str | Path | None = None) -> dict[str, Any]:
     """Run offline PQC readiness checks for ``smartscript-depot >= 0.29.0``."""
     try:
@@ -227,22 +243,9 @@ def probe_depot_doctor(cache_dir: str | Path | None = None) -> dict[str, Any]:
         sha384_ready = False
         sha384_check = {"ok": False, "digest_bytes": 0, "error": f"{type(exc).__name__}: {exc}"}
 
-    version: str | None = None
-    installed = False
     error: str | None = None
     hint: str | None = None
-
-    try:
-        version = importlib.metadata.version("smartscript-depot")
-        installed = True
-    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
-        try:
-            mod = importlib.import_module("smartscript_depot")
-            installed = True
-            raw_ver = getattr(mod, "__version__", None)
-            version = str(raw_ver) if raw_ver is not None else None
-        except (ImportError, OSError, RuntimeError, ValueError):
-            installed = False
+    installed, version = _resolve_installed_depot_version()
 
     parsed_version = _parse_semver(version) if installed else None
     if not installed:
@@ -472,13 +475,21 @@ def _format_human_verify(result: dict[str, Any]) -> list[str]:
 
 def _format_human(action: str, result: dict[str, Any]) -> str:
     installed = bool(result.get("installed", False))
-    version = result.get("version") or result.get("ssdepot_version") or "unknown"
+    raw_version = result.get("version") or result.get("ssdepot_version")
+    version = str(raw_version).strip() if raw_version is not None else ""
+    if not version and (installed or (action == "verify" and result.get("ok"))):
+        pkg_installed, pkg_version = _resolve_installed_depot_version()
+        if pkg_installed:
+            installed = True
+            if pkg_version:
+                version = pkg_version
+    if not version:
+        version = "unavailable" if installed else "not-installed"
     lines = [f"ssdepot ({action}): installed={installed} version={version}"]
 
     if not installed:
-        hint = result.get("missing_hint")
-        if hint:
-            lines.append(f"hint: {hint}")
+        hint = result.get("missing_hint") or DEPOT_INSTALL_HINT
+        lines.append(f"hint: {hint}")
         if action in ("list", "run", "verify"):
             if action == "list":
                 lines.extend(_format_human_list(result))
@@ -698,6 +709,14 @@ def cmd_depot(args: argparse.Namespace) -> int:
             allow_unsigned=allow_unsigned,
             public_key=public_key,
         )
+        if (
+            not (result.get("version") or result.get("ssdepot_version"))
+            and (result.get("installed") or result.get("ok"))
+        ):
+            pkg_installed, pkg_version = _resolve_installed_depot_version()
+            if pkg_installed and pkg_version:
+                result.setdefault("version", pkg_version)
+                result.setdefault("installed", True)
         if not result.get("ok") or (
             not allow_unsigned and not (result.get("verified") and result.get("signature_verified"))
         ):

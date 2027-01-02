@@ -7,6 +7,7 @@ overlap fails closed with a ``ValueError`` conflict report.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import re
@@ -50,8 +51,8 @@ _PATH = re.compile(r"(?<![\w./])(?:[\w.*?-]+/)*[\w.*?-]+\.[a-zA-Z]\w*(?=[:#\s,;|
 class ClaudeMissionSpec:
     slot: str
     mode: str
-    cwd: str | Path
-    prompt: str
+    cwd: str | Path = "."
+    prompt: str = ""
     model: str = "default"
     effort: str = "auto"
     owned_globs: Sequence[str] = ()
@@ -60,6 +61,117 @@ class ClaudeMissionSpec:
     source_pr: str = "#0"
     compile_scars: bool = True
     depends_on: list[str] = field(default_factory=list)
+
+
+def parse_mission_spec(raw: Mapping[str, Any], *, index: int | None = None) -> ClaudeMissionSpec:
+    """Parse a manifest entry into ``ClaudeMissionSpec``, supporting id/mission_id aliases."""
+    label = f"missions[{index}]" if index is not None else "mission"
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"{label}: expected a JSON object")
+
+    alias_keys = ("slot", "id", "mission_id")
+    provided: list[tuple[str, str]] = []
+    for key in alias_keys:
+        if key not in raw or raw[key] is None:
+            continue
+        val = raw[key]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(
+                f"{label}: invalid {key!r} value {val!r}; accepted identifier keys: "
+                "slot, id, mission_id"
+            )
+        provided.append((key, val.strip()))
+
+    if not provided:
+        raise ValueError(
+            f"{label}: missing required lane identifier; accepted keys: slot, id, mission_id"
+        )
+
+    distinct_values = {val for _, val in provided}
+    if len(distinct_values) > 1:
+        detail = ", ".join(f"{k}={v!r}" for k, v in provided)
+        raise ValueError(f"{label}: conflicting identifier keys ({detail})")
+
+    slot_value = provided[0][1]
+    raw_cwd = raw.get("cwd")
+    cwd_value: str | Path = (
+        "." if raw_cwd is None or (isinstance(raw_cwd, str) and not raw_cwd.strip()) else raw_cwd
+    )
+
+    kwargs = {k: v for k, v in raw.items() if k not in (*alias_keys, "cwd")}
+    return ClaudeMissionSpec(slot=slot_value, cwd=cwd_value, **kwargs)
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = (
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    )
+
+
+def _probe_windows_memory_bytes() -> tuple[int, int] | None:
+    """Return ``(available_bytes, total_bytes)`` via Win32 ``GlobalMemoryStatusEx``."""
+    if os.name != "nt":
+        return None
+    try:
+        status = _MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        avail = int(status.ullAvailPhys)
+        total = int(status.ullTotalPhys)
+        if avail > 0 and total > 0:
+            return (avail, total)
+        return None
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _resolve_pool_headroom(requested_concurrency: int | None = None) -> dict[str, Any]:
+    """Resolve adaptive OS RAM/CPU headroom, populating Windows RAM via GlobalMemoryStatusEx."""
+    raw = dict(resolve_adaptive_concurrency(requested=requested_concurrency))
+    headroom = dict(raw["headroom"]) if isinstance(raw.get("headroom"), Mapping) else {}
+    ram_avail = headroom.get("ram_available_bytes", raw.get("ram_available_bytes"))
+    ram_total = headroom.get("ram_total_bytes", raw.get("ram_total_bytes"))
+    lacked_ram = ram_avail is None or ram_total is None
+
+    if os.name == "nt" and lacked_ram:
+        probed = _probe_windows_memory_bytes()
+        if probed is not None:
+            probed_avail, probed_total = probed
+            if ram_avail is None:
+                ram_avail = probed_avail
+            if ram_total is None:
+                ram_total = probed_total
+
+    if ram_avail is not None:
+        headroom["ram_available_bytes"] = int(ram_avail)
+        raw["ram_available_bytes"] = int(ram_avail)
+    if ram_total is not None:
+        headroom["ram_total_bytes"] = int(ram_total)
+        raw["ram_total_bytes"] = int(ram_total)
+
+    if requested_concurrency is None and lacked_ram and ram_avail is not None:
+        cpu_count = max(
+            1, int(headroom.get("cpu_count") or raw.get("cpu_count") or os.cpu_count() or 1)
+        )
+        ram_budget = max(1, int(ram_avail) // (256 * 1024 * 1024))
+        effective = max(1, min(cpu_count, ram_budget))
+        raw["effective_concurrency"] = effective
+        raw["concurrency"] = effective
+        headroom["effective_concurrency"] = effective
+        headroom["concurrency"] = effective
+
+    raw["headroom"] = headroom
+    return raw
 
 
 def _utc_now_iso() -> str:
@@ -88,7 +200,7 @@ def claude_pool_status() -> dict[str, Any]:
     """Report local Claude CLI availability and OS RAM/CPU concurrency headroom."""
     portable = _load_portable_claude()
     exe = _discover_claude_cli(portable)
-    headroom = resolve_adaptive_concurrency()
+    headroom = _resolve_pool_headroom()
     return {
         "ok": True,
         "claude_available": bool(exe),
@@ -100,10 +212,24 @@ def claude_pool_status() -> dict[str, Any]:
 
 
 def claude_pool_explain() -> dict[str, Any]:
-    """Return a concise machine-readable overview of claude-pool invariants."""
+    """Return a concise overview of claude-pool invariants."""
     return {
         "ok": True,
         "command": "claude-pool",
+        "what": (
+            "Dispatches disjoint headless Claude audit, review, and challenger missions "
+            "from a JSON manifest or PR diff."
+        ),
+        "how": (
+            "Validates unique lane identifiers (slot, id, or mission_id), fences writable "
+            "challenger owned_globs to fail closed on overlap, schedules DAG waves under "
+            "adaptive OS RAM/CPU headroom (zero invented caps), and compiles [P0]/[P1]/[P2] "
+            "findings into Auto-Scar records."
+        ),
+        "why": (
+            "Parallelizes independent Claude reviews safely across worktrees without "
+            "clobbering shared files or overloading host memory."
+        ),
         "modes": sorted(_VALID_MODES),
         "subcommands": ["status", "audit-pr", "run", "explain"],
         "concurrency_policy": "adaptive_os_ram_cpu_headroom",
@@ -495,8 +621,10 @@ def run_claude_pool(
         output = (root / (m.output_path or f".ops/claude_pool/{m.slot}.md")).resolve()
         planned.append(replace(m, cwd=cwd, output_path=output))
 
-    headroom = resolve_adaptive_concurrency(requested=requested_concurrency)
-    worker_count = max(1, int(headroom.get("concurrency") or os.cpu_count() or 1))
+    headroom = _resolve_pool_headroom(requested_concurrency=requested_concurrency)
+    worker_count = max(
+        1, int(headroom.get("effective_concurrency") or headroom.get("concurrency") or os.cpu_count() or 1)
+    )
     if dry_run:
         return {
             "ok": True,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import socket
 import urllib.request
 from pathlib import Path
@@ -150,28 +151,9 @@ def test_unified_status_human_output_and_remediation_states(
     _clear_auth_env(monkeypatch, tmp_path)
 
     # 1. Missing CLI binary -> install + login hint
-    monkeypatch.setattr(claude_pool_cell.shutil, "which", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(astra_pool_cell.shutil, "which", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        claude_pool_cell,
-        "_resolve_cli_state",
-        lambda _raw=None: (
-            False,
-            None,
-            False,
-            claude_pool_cell._claude_remediation_hint(cli_available=False, auth_ready=False),
-        ),
-    )
-    monkeypatch.setattr(
-        astra_pool_cell,
-        "_resolve_cli_state",
-        lambda _raw=None: (
-            False,
-            None,
-            False,
-            astra_pool_cell._codex_remediation_hint(cli_available=False, auth_ready=False),
-        ),
-    )
+    monkeypatch.delenv("CODEX_CLI_PATH", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda *_args, **_kwargs: None)
 
     rc_c, out_c = _run_claude(capsys, ["status"])
     rc_a, out_a = _run_astra(capsys, ["status", "--repo", str(tmp_path)])
@@ -199,42 +181,20 @@ def test_unified_status_human_output_and_remediation_states(
         assert _INVENTED_CAP_RE.search(text) is None
 
     # 2. CLI present but auth missing -> login-only hint
-    monkeypatch.setattr(
-        claude_pool_cell,
-        "_resolve_cli_state",
-        lambda _raw=None: (
-            True,
-            "/usr/local/bin/claude",
-            False,
-            claude_pool_cell._claude_remediation_hint(cli_available=True, auth_ready=False),
-        ),
-    )
-    monkeypatch.setattr(
-        astra_pool_cell,
-        "_resolve_cli_state",
-        lambda _raw=None: (
-            True,
-            "/usr/local/bin/codex",
-            False,
-            astra_pool_cell._codex_remediation_hint(cli_available=True, auth_ready=False),
-        ),
-    )
+    def _fake_which(name: str, *_args: Any, **_kwargs: Any) -> str | None:
+        if name in {"claude", "codex"}:
+            return f"/usr/local/bin/{name}"
+        return None
+
+    monkeypatch.setattr(shutil, "which", _fake_which)
     _, out_c_auth = _run_claude(capsys, ["status", "--json"])
     _, out_a_auth = _run_astra(capsys, ["status", "--repo", str(tmp_path), "--json"])
     assert json.loads(out_c_auth)["remediation_hint"] == "claude login"
     assert json.loads(out_a_auth)["remediation_hint"] == "codex login"
 
     # 3. Both CLI present and auth ready -> ready=True, remediation_hint=""
-    monkeypatch.setattr(
-        claude_pool_cell,
-        "_resolve_cli_state",
-        lambda _raw=None: (True, "/usr/local/bin/claude", True, ""),
-    )
-    monkeypatch.setattr(
-        astra_pool_cell,
-        "_resolve_cli_state",
-        lambda _raw=None: (True, "/usr/local/bin/codex", True, ""),
-    )
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-claude-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-codex-key")
     _, out_c_ok = _run_claude(capsys, ["status", "--json"])
     _, out_a_ok = _run_astra(capsys, ["status", "--repo", str(tmp_path), "--json"])
     c_ok = json.loads(out_c_ok)

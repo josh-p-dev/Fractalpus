@@ -727,7 +727,8 @@ def discover_primary_cli_domains(repo_root: Path) -> list[str]:
                     )
                     if domains:
                         return domains
-        except Exception:
+        except (ImportError, OSError, SyntaxError, AttributeError, TypeError, ValueError, RuntimeError):
+            # Dynamic domain_router load/call may fail in isolated repos; fall back to AST extraction.
             pass
         ast_domains = _extract_primary_cli_domains_ast(router_path)
         if ast_domains:

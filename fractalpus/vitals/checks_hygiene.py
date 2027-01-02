@@ -80,8 +80,11 @@ def _emit_hygiene_telemetry(
                 ),
             },
         )
-    except Exception:
-        return
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "degraded",
+            "degraded_reason": f"DEGRADED:{type(exc).__name__}: {exc}",
+        }
 
 
 def _parse_semver(raw: str | None) -> tuple[int, int, int, tuple[str, ...]] | None:
@@ -147,7 +150,8 @@ def _resolve_installed_distribution_version() -> str | None:
         ver = importlib.metadata.version("fractalpus")
         if isinstance(ver, str) and ver.strip():
             return ver.strip()
-    except Exception:
+    except (ImportError, OSError, ValueError, AttributeError):
+        # Distribution metadata unavailable in editable/uninstalled environments.
         pass
     return None
 
@@ -165,7 +169,8 @@ def _resolve_wheel_version(explicit_version: str | None = None) -> str | None:
         ver = getattr(fractalpus, "__version__", None)
         if isinstance(ver, str) and ver.strip():
             return ver.strip()
-    except Exception:
+    except (ImportError, AttributeError, OSError, ValueError):
+        # Package version attribute unavailable; caller treats wheel version as None.
         pass
     return None
 
@@ -196,7 +201,8 @@ def _resolve_repo_version(repo_root: Path) -> str | None:
                 return None
             ver = (ver_match.group(1) or ver_match.group(2) or "").strip()
             return ver or None
-        except Exception:
+        except (UnicodeDecodeError, ValueError, TypeError):
+            # Fallback pyproject regex parse failed; return None so caller reports missing version.
             return None
     try:
         data = tomllib.loads(raw_bytes.decode("utf-8-sig"))
@@ -208,7 +214,8 @@ def _resolve_repo_version(repo_root: Path) -> str | None:
             ver = project.get("version")
             if isinstance(ver, str) and ver.strip():
                 return ver.strip()
-    except Exception:
+    except (UnicodeDecodeError, ValueError, TypeError, KeyError):
+        # tomllib parse failed; return None so caller reports missing version.
         return None
     return None
 

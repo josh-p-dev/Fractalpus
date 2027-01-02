@@ -183,7 +183,13 @@ def _enrich_scar_formatting(payload: dict[str, Any]) -> dict[str, Any]:
         slot = str(payload.get("slot") or "")
         return {"task": "scar_formatting", "ok": True, "slot": slot}
     except Exception as exc:  # noqa: BLE001
-        return {"task": "scar_formatting", "ok": False, "error": str(exc)}
+        return {
+            "task": "scar_formatting",
+            "ok": False,
+            "status": "degraded",
+            "degraded_reason": f"DEGRADED:{type(exc).__name__}: {exc}",
+            "error": str(exc),
+        }
 
 
 def _enrich_capability_hints(payload: dict[str, Any]) -> dict[str, Any]:
@@ -192,7 +198,13 @@ def _enrich_capability_hints(payload: dict[str, Any]) -> dict[str, Any]:
         repo_root = str(payload.get("repo_root") or "")
         return {"task": "capability_hints", "ok": True, "repo_root": repo_root}
     except Exception as exc:  # noqa: BLE001
-        return {"task": "capability_hints", "ok": False, "error": str(exc)}
+        return {
+            "task": "capability_hints",
+            "ok": False,
+            "status": "degraded",
+            "degraded_reason": f"DEGRADED:{type(exc).__name__}: {exc}",
+            "error": str(exc),
+        }
 
 
 def _enrich_gh_label_sync(payload: dict[str, Any]) -> dict[str, Any]:
@@ -201,7 +213,13 @@ def _enrich_gh_label_sync(payload: dict[str, Any]) -> dict[str, Any]:
         slot = str(payload.get("slot") or "")
         return {"task": "gh_label_sync", "ok": True, "slot": slot, "deferred": True}
     except Exception as exc:  # noqa: BLE001
-        return {"task": "gh_label_sync", "ok": False, "error": str(exc)}
+        return {
+            "task": "gh_label_sync",
+            "ok": False,
+            "status": "degraded",
+            "degraded_reason": f"DEGRADED:{type(exc).__name__}: {exc}",
+            "error": str(exc),
+        }
 
 
 def is_fast_spawn_enabled(args: Any = None, *, env: Mapping[str, str] | None = None) -> bool:
@@ -254,7 +272,13 @@ def _enrich_shift_card_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
         os.replace(tmp_path, out_path)
         return {"task": "shift_card_telemetry", "ok": True, "written": True, "path": str(out_path)}
     except Exception as exc:  # noqa: BLE001
-        return {"task": "shift_card_telemetry", "ok": False, "error": str(exc)}
+        return {
+            "task": "shift_card_telemetry",
+            "ok": False,
+            "status": "degraded",
+            "degraded_reason": f"DEGRADED:{type(exc).__name__}: {exc}",
+            "error": str(exc),
+        }
 
 
 DEFAULT_ENRICHMENT_TASKS: tuple[Callable[[dict[str, Any]], dict[str, Any]], ...] = (
@@ -352,7 +376,8 @@ def _discover_cs_rpc_endpoint(
         store_addr, store_csrf = load_fresh_cs_endpoint(ops_dir=repo_root / ".ops")
         if store_addr:
             return _normalize_create_conversation_url(store_addr), (eff_csrf or store_csrf)
-    except Exception:  # noqa: BLE001, S110
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        # Endpoint store lookup is optional; caller fails closed if URL remains empty.
         pass
 
     return "", eff_csrf
@@ -536,7 +561,8 @@ def fast_spawn(
             from fractalpus.bus.daemon import is_daemon_alive, send_daemon_request
 
             daemon_alive = bool(is_daemon_alive(state_path=state_path, repo_root=resolved_root))
-        except Exception:  # noqa: BLE001
+        except (ImportError, OSError, ValueError, TypeError, TimeoutError, RuntimeError):
+            # Daemon liveness probe failed; fall through to pool/CreateConversation fail-closed path.
             daemon_alive = False
 
     arb = arbitrate_fast_spawn(
@@ -588,7 +614,8 @@ def fast_spawn(
                 return receipt
         except FastSpawnError:
             raise
-        except Exception:  # noqa: BLE001, S110
+        except (ImportError, OSError, ValueError, TypeError, TimeoutError, KeyError, RuntimeError):
+            # Daemon RPC transport failed; fall through to CreateConversation RPC fail-closed path.
             pass
 
     cold_start_ms = 0.0
@@ -858,7 +885,8 @@ def _extract_project_id_from_parent_card(
                 )
                 if resolved:
                     search_dirs.append(Path(resolved))
-            except Exception:  # noqa: BLE001, S110
+            except (OSError, ValueError, TypeError, AttributeError):
+                # Shift dir resolver unavailable; continue with standard .ops/shifts fallback.
                 pass
         search_dirs.append(root / ".ops" / "shifts")
 
@@ -923,7 +951,8 @@ def _resolve_fast_spawn_project_id(
     if not eff_parent and ob is not None and hasattr(ob, "_resolve_env_parent_cid"):
         try:
             eff_parent = str(ob._resolve_env_parent_cid() or "").strip()
-        except Exception:  # noqa: BLE001
+        except (AttributeError, OSError, ValueError, TypeError):
+            # Parent CID env resolver unavailable; proceed with other project_id sources.
             eff_parent = ""
     if eff_parent:
         parent_pid = _extract_project_id_from_parent_card(
@@ -952,7 +981,8 @@ def _resolve_fast_spawn_project_id(
                 )
                 if resolved:
                     return resolved
-            except Exception:  # noqa: BLE001, S110
+            except (AttributeError, OSError, ValueError, TypeError):
+                # Bus project_id resolver failed; continue to env and repo config lookup.
                 pass
     env_pid = _normalize_project_id(os.environ.get("ANTIGRAVITY_PROJECT_ID", ""))
     if env_pid:
@@ -967,7 +997,8 @@ def _resolve_fast_spawn_project_id(
                     val = _normalize_project_id(cfg.get(key))
                     if val:
                         return val
-    except Exception:  # noqa: BLE001, S110
+    except (ImportError, OSError, ValueError, TypeError):
+        # Repo config lookup failed; return empty string so caller uses default handling.
         pass
     return ""
 
@@ -991,7 +1022,8 @@ def _resolve_fast_spawn_default_model(
             ).strip()
             if routed:
                 return routed
-        except Exception:  # noqa: BLE001, S110
+        except (AttributeError, OSError, ValueError, TypeError, KeyError):
+            # Bus model router unavailable; fall back to config_loader.resolve_model.
             pass
     try:
         from fractalpus.config_loader import (
@@ -1013,7 +1045,8 @@ def _resolve_fast_spawn_default_model(
         if resolved:
             return resolved
         return MODEL_SLUG_GEMINI_HELIUM_MEDIUM
-    except Exception:  # noqa: BLE001
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        # Model config lookup failed; return empty string so caller leaves model unset.
         return ""
 
 
@@ -1034,7 +1067,8 @@ def _resolve_fast_spawn_level_and_role(args: Any, *, ob: Any = None) -> tuple[st
             inferred_lvl, inferred_role = ob._infer_level_and_role(
                 slot=slot, tags=tags, title=title
             )
-        except Exception:  # noqa: BLE001, S110
+        except (AttributeError, ValueError, TypeError):
+            # Level/role inference unavailable; retain safe L3/builder defaults.
             pass
 
     raw_level = str(getattr(args, "level", "") or "").strip() or (
@@ -1046,12 +1080,14 @@ def _resolve_fast_spawn_level_and_role(args: Any, *, ob: Any = None) -> tuple[st
     if ob is not None and hasattr(ob, "normalize_bus_level") and hasattr(ob, "_format_level_display"):
         try:
             raw_level = ob._format_level_display(ob.normalize_bus_level(raw_level))
-        except Exception:  # noqa: BLE001, S110
+        except (AttributeError, ValueError, TypeError):
+            # Level normalization unavailable; retain raw level value.
             pass
     if ob is not None and hasattr(ob, "normalize_composable_role"):
         try:
             raw_role = ob.normalize_composable_role(raw_role)
-        except Exception:  # noqa: BLE001, S110
+        except (AttributeError, ValueError, TypeError):
+            # Role normalization unavailable; retain raw role value.
             pass
     return raw_level, raw_role
 

@@ -220,8 +220,11 @@ def _emit_core_check_telemetry(
             decision_contract=decision_contract,
             decision_effect=decision_effect,
         )
-    except Exception:
-        return
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "degraded",
+            "degraded_reason": f"DEGRADED:{type(exc).__name__}: {exc}",
+        }
 
 
 def _check_config_keys(
@@ -602,7 +605,8 @@ def _load_compiled_guards_cache(repo_root: Path, fp: list[list[Any]]) -> dict[st
                 out = dict(cached_result)
                 _COMPILED_GUARDS_MEM_CACHE[root_key] = (key, dict(out))
                 return out
-    except Exception:  # noqa: BLE001, S110
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        # Cache read is best-effort; recompute live guards on cache miss or corruption.
         pass
     return None
 
@@ -624,7 +628,8 @@ def _save_compiled_guards_cache(repo_root: Path, fp: list[list[Any]], result: di
             indent=2,
             sort_keys=False,
         )
-    except Exception:  # noqa: BLE001, S110
+    except (ImportError, OSError, TypeError, ValueError):
+        # Cache write is best-effort; in-memory cache is already updated.
         pass
 
 
@@ -664,6 +669,7 @@ def _check_compiled_code_guards(repo_root: Path) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         return {
             "status": "degraded",
+            "degraded_reason": f"DEGRADED:{type(exc).__name__}: {exc}",
             "active_count": 0,
             "quarantined_count": 0,
             "expired_count": 0,

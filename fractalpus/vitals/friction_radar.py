@@ -57,7 +57,8 @@ def _load_train_state() -> Any | None:
         return existing
     try:
         return importlib.import_module("fractalpus.train_state")
-    except Exception:
+    except (ImportError, OSError, SyntaxError, AttributeError, ValueError):
+        # Standard import failed; try sibling loader without mutating sys.path.
         return _load_sibling_loader().try_load_sibling_module(
             "train_state",
             base_dir=FRACTALPUS_PKG_DIR,
@@ -432,7 +433,8 @@ def _detect_starvation_blocker_local(ops_dir: Path, *, now_ts: float) -> str:
                     ).strip()
                     if blocker:
                         return blocker
-            except Exception:
+            except (ImportError, OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
+                # train_state detector failed; fall back to local hold/lock file inspection.
                 pass
 
     for hold_name in ("release_hold.json", "release_hold", "RELEASE_HOLD"):
@@ -460,7 +462,8 @@ def _detect_starvation_blocker_local(ops_dir: Path, *, now_ts: float) -> str:
                     status = inspect_fn(ops_dir, scope=scope, now=now_ts)
                     if isinstance(status, Mapping) and status.get("held"):
                         return "train_lock_stale" if status.get("stale") else "train_lock_held"
-                except Exception:
+                except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
+                    # inspect_train_lock failed; fall back to lock heartbeat timestamp inspection.
                     pass
             hb_ts = _parse_any_ts(ldata.get("heartbeat_utc") or ldata.get("acquired_utc"))
             ttl_raw = ldata.get("ttl_seconds", 180)
@@ -650,8 +653,11 @@ def _emit_friction_radar_telemetry(
                 "alarms_count": alarms_count,
             },
         )
-    except Exception:
-        return None
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "degraded",
+            "degraded_reason": f"DEGRADED:{type(exc).__name__}: {exc}",
+        }
 
 
 def run_friction_radar(

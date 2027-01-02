@@ -36,7 +36,8 @@ def _free_ram_mb() -> float | None:
         import psutil  # type: ignore[import-untyped]
 
         return float(psutil.virtual_memory().available) / (1024.0 * 1024.0)
-    except Exception:
+    except (ImportError, OSError, AttributeError, ValueError, RuntimeError):
+        # Optional psutil unavailable; fall back to OS memory API.
         pass
 
     if sys.platform == "win32":
@@ -59,7 +60,8 @@ def _free_ram_mb() -> float | None:
             stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
                 return float(stat.ullAvailPhys) / (1024.0 * 1024.0)
-        except Exception:
+        except (AttributeError, OSError, ValueError, TypeError):
+            # Win32 memory query unavailable; caller skips RAM backpressure check.
             return None
         return None
 
@@ -83,7 +85,8 @@ def _cpu_load_ratio() -> float | None:
             load_1m = float(psutil.getloadavg()[0])
             return load_1m / float(cpu_count)
         return float(psutil.cpu_percent(interval=None)) / 100.0
-    except Exception:
+    except (ImportError, OSError, AttributeError, ValueError, RuntimeError):
+        # Optional psutil unavailable; fall back to os.getloadavg.
         pass
 
     try:
@@ -239,8 +242,8 @@ class SessionPool:
                 wt_path = ""
                 try:
                     wt_path = self._create_warm_worktree()
-                except Exception as exc:
-                    errors.append(str(exc))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"DEGRADED:worktree:{type(exc).__name__}: {exc}")
                     need_wt = False
                 else:
                     discard = False
@@ -258,8 +261,8 @@ class SessionPool:
             if need_sh:
                 try:
                     shell_id = self._shell_factory()
-                except Exception as exc:
-                    errors.append(str(exc))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"DEGRADED:shell:{type(exc).__name__}: {exc}")
                     need_sh = False
                 else:
                     discard_shell = False
@@ -274,8 +277,8 @@ class SessionPool:
                         if self._shell_releaser is not None:
                             try:
                                 self._shell_releaser(shell_id)
-                            except Exception:
-                                pass
+                            except Exception as exc:  # noqa: BLE001
+                                errors.append(f"DEGRADED:shell_release:{type(exc).__name__}: {exc}")
                         break
 
             if not need_wt and not need_sh:
@@ -439,7 +442,8 @@ class SessionPool:
             if self._shell_releaser is not None:
                 try:
                     self._shell_releaser(conversation_id)
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
+                    self._last_release_error = f"DEGRADED:shell_release:{type(exc).__name__}: {exc}"
                     ok = False
 
         return ok
@@ -526,8 +530,8 @@ class SessionPool:
             for shell_id in unused_shells:
                 try:
                     self._shell_releaser(shell_id)
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    self._last_release_error = f"DEGRADED:shell_release:{type(exc).__name__}: {exc}"
 
         with self._git_lock:
             self._run_git(["worktree", "prune"])

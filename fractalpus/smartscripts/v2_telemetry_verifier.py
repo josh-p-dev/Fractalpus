@@ -14,6 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.smartscripts.receipt_attribution_gate import (
+    LIVE_PROVENANCE_VALUES,
+    SYNTHETIC_PROVENANCE_VALUES,
+    WORKFLOW_CLASS_END_USER,
+    WORKFLOW_CLASS_PLUMBING,
+    WORKFLOW_CLASS_SYNTHETIC,
+    classify_workflow,
+)
 
 __all__ = [
     "persist_verified_receipt",
@@ -104,6 +112,8 @@ def _select_verdict(
     is_non_effective: bool,
 ) -> tuple[str, str, bool]:
     codes = {item["code"] for item in findings}
+    if "INVALID_PROVENANCE" in codes:
+        return ("rejected_invalid_accounting", "rejected", False)
     if any(code.startswith("PHANTOM_") for code in codes):
         return ("rejected_phantom_savings", "rejected", False)
     if any(code.startswith("INVALID_") for code in codes):
@@ -119,6 +129,57 @@ def _select_verdict(
     return ("verified_effective", "receipt_verified", True)
 
 
+def _has_explicit_field(record: Mapping[str, Any], detail: Mapping[str, Any], key: str) -> bool:
+    return key in detail or key in record
+
+
+def _build_classification_view(
+    record: Mapping[str, Any],
+    detail: Mapping[str, Any],
+    *,
+    cap_id: str,
+    receipt: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    view: dict[str, Any] = {}
+    if receipt is not None:
+        r_detail = _extract_detail(receipt)
+        for key in (
+            "provenance",
+            "workflow_class",
+            "execution_mode",
+            "hit_or_miss",
+            "dry_run",
+            "synthetic",
+            "is_plumbing",
+            "plumbing",
+            "tags",
+            "category",
+            "kind",
+            "tier",
+        ):
+            if _has_explicit_field(receipt, r_detail, key):
+                view[key] = _get_field(receipt, r_detail, key)
+    for key in (
+        "provenance",
+        "workflow_class",
+        "execution_mode",
+        "hit_or_miss",
+        "dry_run",
+        "synthetic",
+        "is_plumbing",
+        "plumbing",
+        "tags",
+        "category",
+        "kind",
+        "tier",
+    ):
+        if _has_explicit_field(record, detail, key):
+            view[key] = _get_field(record, detail, key)
+    if cap_id:
+        view["skill_id"] = cap_id
+    return view
+
+
 def _build_report(
     findings: list[dict[str, str]],
     *,
@@ -127,6 +188,7 @@ def _build_report(
     honesty_level: str,
     is_verified_effective: bool,
     extra_summary: dict[str, Any] | None = None,
+    extra_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "verdict": verdict,
@@ -136,7 +198,7 @@ def _build_report(
     }
     if extra_summary:
         summary.update(extra_summary)
-    return {
+    report: dict[str, Any] = {
         "verdict": verdict,
         "honesty_level": honesty_level,
         "is_verified_effective": is_verified_effective,
@@ -144,6 +206,9 @@ def _build_report(
         "checked_records": checked_records,
         "summary": summary,
     }
+    if extra_fields:
+        report.update(extra_fields)
+    return report
 
 
 def verify_telemetry_record(
@@ -153,6 +218,7 @@ def verify_telemetry_record(
     usd_per_1k_tokens: float = _DEFAULT_USD_PER_1K_TOKENS,
     max_age_seconds: float | None = None,
     now_epoch_s: float | None = None,
+    require_provenance: bool = False,
 ) -> dict[str, Any]:
     """Verify a single SmartScript v2 telemetry record against Honesty Ladder rules."""
     if not isinstance(record, Mapping):
@@ -169,7 +235,6 @@ def verify_telemetry_record(
     detail = _extract_detail(record)
     state = str(record.get("state") or "").strip().lower()
     exec_mode = str(_get_field(record, detail, "execution_mode") or "live").strip().lower()
-    provenance = str(_get_field(record, detail, "provenance") or "live").strip().lower()
     outcome = str(_get_field(record, detail, "outcome") or "").strip().lower()
     success_val = _get_field(record, detail, "success")
     cap_id = str(
@@ -180,12 +245,103 @@ def verify_telemetry_record(
         or ""
     ).strip()
 
+    has_prov = _has_explicit_field(record, detail, "provenance")
+    raw_prov = _get_field(record, detail, "provenance") if has_prov else None
+    provenance = "unspecified"
+    if has_prov:
+        if not isinstance(raw_prov, str) or not raw_prov.strip():
+            findings.append(
+                _finding(
+                    "INVALID_PROVENANCE",
+                    "error",
+                    "provenance",
+                    f"missing or empty provenance value: {raw_prov!r}",
+                )
+            )
+            provenance = str(raw_prov or "")
+        else:
+            provenance = raw_prov.strip().lower()
+            if (
+                provenance not in LIVE_PROVENANCE_VALUES
+                and provenance not in SYNTHETIC_PROVENANCE_VALUES
+            ):
+                findings.append(
+                    _finding(
+                        "INVALID_PROVENANCE",
+                        "error",
+                        "provenance",
+                        f"unrecognized or forged provenance: {provenance!r}",
+                    )
+                )
+    elif require_provenance:
+        findings.append(
+            _finding(
+                "INVALID_PROVENANCE",
+                "error",
+                "provenance",
+                "required provenance field is missing",
+            )
+        )
+
+    if receipt is not None:
+        receipt_detail = _extract_detail(receipt)
+        if _has_explicit_field(receipt, receipt_detail, "provenance"):
+            rcp_raw_prov = _get_field(receipt, receipt_detail, "provenance")
+            if not isinstance(rcp_raw_prov, str) or not rcp_raw_prov.strip():
+                findings.append(
+                    _finding(
+                        "INVALID_PROVENANCE",
+                        "error",
+                        "provenance",
+                        f"backing receipt has missing or empty provenance: {rcp_raw_prov!r}",
+                    )
+                )
+            else:
+                rcp_prov = rcp_raw_prov.strip().lower()
+                if (
+                    rcp_prov not in LIVE_PROVENANCE_VALUES
+                    and rcp_prov not in SYNTHETIC_PROVENANCE_VALUES
+                ):
+                    findings.append(
+                        _finding(
+                            "INVALID_PROVENANCE",
+                            "error",
+                            "provenance",
+                            f"backing receipt has unrecognized or forged provenance: {rcp_prov!r}",
+                        )
+                    )
+                elif (
+                    provenance in LIVE_PROVENANCE_VALUES
+                    and rcp_prov in SYNTHETIC_PROVENANCE_VALUES
+                ):
+                    findings.append(
+                        _finding(
+                            "INVALID_PROVENANCE",
+                            "error",
+                            "provenance",
+                            f"record claims live provenance ({provenance!r}) "
+                            f"but receipt is synthetic ({rcp_prov!r})",
+                        )
+                    )
+
+    classification_view = _build_classification_view(record, detail, cap_id=cap_id, receipt=receipt)
+    workflow_class, resolved_prov, prov_valid = classify_workflow(
+        classification_view, skill_id=cap_id or None
+    )
+    if not prov_valid:
+        workflow_class = WORKFLOW_CLASS_SYNTHETIC
+
     ran_step = _has_ran_step(record)
     if ran_step is None and receipt is not None:
         ran_step = _has_ran_step(receipt)
 
-    is_dry_run = exec_mode == "dry_run"
-    is_synthetic = provenance == "synthetic"
+    is_dry_run = exec_mode == "dry_run" or bool(_get_field(record, detail, "dry_run"))
+    is_synthetic = (
+        provenance in SYNTHETIC_PROVENANCE_VALUES
+        or resolved_prov in SYNTHETIC_PROVENANCE_VALUES
+        or bool(_get_field(record, detail, "synthetic"))
+        or workflow_class == WORKFLOW_CLASS_SYNTHETIC
+    )
     is_noop = outcome == "noop"
     is_failed = success_val is False
     is_skipped_only = ran_step is False
@@ -360,7 +516,21 @@ def verify_telemetry_record(
         verdict=verdict,
         honesty_level=honesty_level,
         is_verified_effective=is_verified,
+        extra_summary={
+            "workflow_class": workflow_class,
+            "provenance": resolved_prov,
+        },
+        extra_fields={
+            "workflow_class": workflow_class,
+            "provenance": resolved_prov,
+        },
     )
+
+
+def _safe_nonneg_float(value: Any) -> float:
+    if _is_valid_number(value) and float(value) > 0.0:
+        return float(value)
+    return 0.0
 
 
 def verify_ledger_telemetry(
@@ -370,6 +540,7 @@ def verify_ledger_telemetry(
     usd_per_1k_tokens: float = _DEFAULT_USD_PER_1K_TOKENS,
     max_age_seconds: float | None = None,
     now_epoch_s: float | None = None,
+    require_provenance: bool = False,
 ) -> dict[str, Any]:
     """Reconcile a batch of ledger entries against execution receipts."""
     receipt_by_id: dict[str, Mapping[str, Any]] = {}
@@ -386,6 +557,27 @@ def verify_ledger_telemetry(
 
     all_findings: list[dict[str, str]] = []
     verdict_counts: dict[str, int] = {}
+    workflow_class_counts: dict[str, int] = {
+        WORKFLOW_CLASS_END_USER: 0,
+        WORKFLOW_CLASS_PLUMBING: 0,
+        WORKFLOW_CLASS_SYNTHETIC: 0,
+    }
+    raw_verified = 0
+    raw_tokens_saved = 0.0
+    raw_ms_saved = 0.0
+    raw_usd_saved = 0.0
+
+    end_user_verified = 0
+    end_user_tokens_saved = 0.0
+    end_user_ms_saved = 0.0
+    end_user_usd_saved = 0.0
+
+    plumbing_verified = 0
+    plumbing_tokens_saved = 0.0
+    plumbing_ms_saved = 0.0
+    plumbing_usd_saved = 0.0
+
+    invalid_provenance_count = 0
     checked = 0
 
     for entry in ledger_entries:
@@ -408,11 +600,60 @@ def verify_ledger_telemetry(
             usd_per_1k_tokens=usd_per_1k_tokens,
             max_age_seconds=max_age_seconds,
             now_epoch_s=now_epoch_s,
+            require_provenance=require_provenance,
         )
         checked += 1
         rec_verdict = rec_report["verdict"]
         verdict_counts[rec_verdict] = verdict_counts.get(rec_verdict, 0) + 1
-        all_findings.extend(rec_report["findings"])
+        rec_findings = rec_report["findings"]
+        all_findings.extend(rec_findings)
+        if any(f.get("code") == "INVALID_PROVENANCE" for f in rec_findings):
+            invalid_provenance_count += 1
+
+        wf_class = str(rec_report.get("workflow_class") or WORKFLOW_CLASS_END_USER)
+        workflow_class_counts[wf_class] = workflow_class_counts.get(wf_class, 0) + 1
+
+        if rec_report["is_verified_effective"]:
+            tok = _safe_nonneg_float(_get_field(entry, detail, "tokens_saved"))
+            ms = _safe_nonneg_float(_get_field(entry, detail, "ms_saved"))
+            usd = _safe_nonneg_float(_get_field(entry, detail, "usd_saved"))
+            raw_verified += 1
+            raw_tokens_saved += tok
+            raw_ms_saved += ms
+            raw_usd_saved += usd
+            if wf_class == WORKFLOW_CLASS_END_USER:
+                end_user_verified += 1
+                end_user_tokens_saved += tok
+                end_user_ms_saved += ms
+                end_user_usd_saved += usd
+            elif wf_class == WORKFLOW_CLASS_PLUMBING:
+                plumbing_verified += 1
+                plumbing_tokens_saved += tok
+                plumbing_ms_saved += ms
+                plumbing_usd_saved += usd
+
+    non_plumbing_summary: dict[str, Any] = {
+        "end_user_record_count": workflow_class_counts[WORKFLOW_CLASS_END_USER],
+        "end_user_verified_effective_count": end_user_verified,
+        "end_user_tokens_saved": end_user_tokens_saved,
+        "end_user_ms_saved": end_user_ms_saved,
+        "end_user_usd_saved": round(end_user_usd_saved, 6),
+        "internal_plumbing_count": workflow_class_counts[WORKFLOW_CLASS_PLUMBING],
+        "internal_plumbing_verified_effective_count": plumbing_verified,
+        "internal_plumbing_tokens_saved": plumbing_tokens_saved,
+        "internal_plumbing_ms_saved": plumbing_ms_saved,
+        "internal_plumbing_usd_saved": round(plumbing_usd_saved, 6),
+        "synthetic_non_live_count": workflow_class_counts[WORKFLOW_CLASS_SYNTHETIC],
+        "synthetic_non_live_tokens_saved": 0.0,
+        "synthetic_non_live_ms_saved": 0.0,
+        "synthetic_non_live_usd_saved": 0.0,
+        "invalid_provenance_count": invalid_provenance_count,
+        "raw_total_records": checked,
+        "raw_verified_effective_count": raw_verified,
+        "raw_tokens_saved": raw_tokens_saved,
+        "raw_ms_saved": raw_ms_saved,
+        "raw_usd_saved": round(raw_usd_saved, 6),
+    }
 
     if checked == 0:
         return _build_report(
@@ -421,7 +662,15 @@ def verify_ledger_telemetry(
             verdict="non_effective_noop_or_dry_run",
             honesty_level="non_effective",
             is_verified_effective=False,
-            extra_summary={"verdict_counts": verdict_counts},
+            extra_summary={
+                "verdict_counts": verdict_counts,
+                "workflow_class_counts": workflow_class_counts,
+                "non_plumbing_summary": non_plumbing_summary,
+            },
+            extra_fields={
+                "non_plumbing_summary": non_plumbing_summary,
+                "workflow_class_counts": workflow_class_counts,
+            },
         )
 
     verdict, honesty_level, is_verified = _select_verdict(
@@ -434,7 +683,15 @@ def verify_ledger_telemetry(
         verdict=verdict,
         honesty_level=honesty_level,
         is_verified_effective=is_verified,
-        extra_summary={"verdict_counts": verdict_counts},
+        extra_summary={
+            "verdict_counts": verdict_counts,
+            "workflow_class_counts": workflow_class_counts,
+            "non_plumbing_summary": non_plumbing_summary,
+        },
+        extra_fields={
+            "non_plumbing_summary": non_plumbing_summary,
+            "workflow_class_counts": workflow_class_counts,
+        },
     )
 
 

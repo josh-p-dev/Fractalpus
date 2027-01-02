@@ -236,6 +236,26 @@ _PATH_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("linux_home_path", _LINUX_HOME_PATH_RE, "Machine-local Linux home path detected."),
 )
 
+# Combined single-pass prefilter across all hygiene regexes so clean files skip
+# per-line splitting and 13 separate regex scans with zero false negatives.
+_COMBINED_HYGIENE_RE = re.compile(
+    "|".join(
+        f"(?:{pattern.pattern})"
+        for _, pattern, _ in (*_PATH_PATTERNS, *_SECRET_PATTERNS)
+    )
+    + f"|(?:{_RFC1918_IP_RE.pattern})",
+    re.IGNORECASE,
+)
+
+
+def _load_hygiene_native_bridge() -> Any | None:
+    """Import fractalpus.native_cutover.hygiene_native_bridge when available."""
+    try:
+        from fractalpus.native_cutover import hygiene_native_bridge as _bridge
+        return _bridge
+    except ImportError:
+        return None
+
 
 def _is_placeholder_user(username: str) -> bool:
     """Return True only for unmistakable generic documentation placeholders."""
@@ -367,6 +387,8 @@ def _is_known_binary_path(rel_path: str) -> bool:
 
 def scan_file_text(rel_path: str, text: str) -> list[dict[str, Any]]:
     """Scan decoded UTF-8 file text line-by-line for public hygiene leaks."""
+    if not text or _COMBINED_HYGIENE_RE.search(text) is None:
+        return []
     findings: list[dict[str, Any]] = []
     for line_no, line in enumerate(text.splitlines(), start=1):
         # 1. Machine-local personal user paths
@@ -1993,9 +2015,11 @@ def scan_jev_honesty_text(rel_path: str, text: str) -> list[dict[str, Any]]:
     """Flag dishonest claims describing hosted Jev API as local, $0, zero-cost, free-local, or offline."""
     norm_path = rel_path.replace("\\", "/")
     if (
-        norm_path.startswith("tests/")
+        not text
+        or norm_path.startswith("tests/")
         or norm_path in _JEV_HONESTY_SELF_EXEMPT_PATHS
         or norm_path in _JEV_HONESTY_LEGACY_EXEMPT_PATHS
+        or _JEV_DISHONEST_CLAIM_RE.search(text) is None
     ):
         return []
 
@@ -2339,7 +2363,47 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Git diff spec (e.g. origin/main...HEAD); scans only files reported by `git diff --name-only --diff-filter=ACMR <spec>`.",
     )
+    parser.add_argument(
+        "--changed-only",
+        nargs="?",
+        const="HEAD",
+        default=None,
+        metavar="BASE_REF",
+        help="Scan only git-modified/staged files (optionally compared against BASE_REF, default HEAD) for fast pre-push/release-bump checks.",
+    )
     return parser
+
+
+def _resolve_changed_only_files(root: Path, base_ref: str) -> list[str]:
+    """Return sorted repo-relative modified/staged/untracked files relative to base_ref."""
+    changed: set[str] = set()
+    commands = (
+        ["git", "diff", "--name-only", "--diff-filter=ACMR", base_ref],
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+        ["git", "diff", "--name-only", "--diff-filter=ACMR"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    )
+    for cmd in commands:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=15,
+                **windows_silent_subprocess_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and proc.stdout:
+            for line in proc.stdout.splitlines():
+                item = line.strip()
+                if item:
+                    changed.add(item)
+    return sorted(changed)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2356,8 +2420,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     target_files: list[str] | None = None
+    if args.changed_only is not None:
+        target_files = _resolve_changed_only_files(repo_root, args.changed_only)
     if args.changed_files is not None or args.files is not None:
-        target_files = _quality_gate_cli.resolve_target_files(args, args.files or [])
+        extra_files = _quality_gate_cli.resolve_target_files(args, args.files or [])
+        if target_files is None:
+            target_files = extra_files
+        else:
+            target_files = sorted(set(target_files) | set(extra_files))
 
     report = scan_repo(
         repo_root,

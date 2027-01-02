@@ -34,12 +34,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,9 @@ from typing import Any
 try:
     from scripts import _gate_cli, _quality_gate_cli
 except ImportError:
+    _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
     import _gate_cli  # type: ignore[no-redef]
     import _quality_gate_cli  # type: ignore[no-redef]
 
@@ -54,6 +59,9 @@ SCAN_DIRS = ("scripts", "benchmarks", "fractalpus", "hooks")
 
 _WAVE_SNAPSHOT_RE = re.compile(r"^test_(?:w\d+|wave\d+|s\d+)_", re.IGNORECASE)
 _WORKFLOW_REF_RE = re.compile(r"(?:\.github/workflows/|ci\.yml|release\.yml)", re.IGNORECASE)
+_STRING_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|N\{)")
+_CACHE_SCHEMA_VERSION = 1
+_CACHE_REL_PATH = Path(".ops") / "cache" / "anti_theater_guard_cache.json"
 
 _DIFF_HEADER_RE = re.compile(r"^\+\+\+ b/(.+)$")
 _DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -400,17 +408,21 @@ def _iter_test_files(repo_root: Path) -> list[Path]:
     if not tests_dir.is_dir():
         return []
     files: list[Path] = []
-    for py_file in sorted(tests_dir.rglob("*.py")):
-        rel = py_file.relative_to(repo_root)
-        parts_lower = [part.lower() for part in rel.parts]
-        if "__pycache__" in parts_lower:
-            continue
-        if len(parts_lower) >= 2 and parts_lower[0] == "tests" and parts_lower[1] == "fixtures":
-            continue
-        name_lower = py_file.name.lower()
-        if not (name_lower.startswith("test_") or name_lower.endswith("_test.py")):
-            continue
-        files.append(py_file)
+    for dirpath, dirnames, filenames in os.walk(tests_dir, topdown=True, followlinks=False):
+        parent = Path(dirpath)
+        is_tests_root = parent == tests_dir
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d.lower() != "__pycache__" and not (is_tests_root and d.lower() == "fixtures")
+        )
+        for fname in sorted(filenames):
+            if not fname.endswith(".py"):
+                continue
+            name_lower = fname.lower()
+            if not (name_lower.startswith("test_") or name_lower.endswith("_test.py")):
+                continue
+            files.append(parent / fname)
     return files
 
 
@@ -607,14 +619,27 @@ def _check_test_pyyaml_import(tree: ast.AST, rel_path: str) -> list[dict[str, An
     return findings
 
 
+def _test_rule_flags(source: str) -> tuple[bool, bool, bool]:
+    """Return lossless (check_workflow, check_registry, check_yaml_import) flags."""
+    has_escape = "\\" in source and bool(_STRING_ESCAPE_RE.search(source))
+    check_workflow = has_escape or bool(_WORKFLOW_REF_RE.search(source))
+    check_registry = ("__all__" in source) or (".keys" in source)
+    check_yaml = "yaml" in source
+    return check_workflow, check_registry, check_yaml
+
+
 def scan_test_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]:
     """Scan a test file source for cement-test anti-patterns."""
+    check_workflow, check_registry, check_yaml = _test_rule_flags(source)
     tree = ast.parse(source, filename=rel_path)
     findings: list[dict[str, Any]] = []
     findings.extend(_check_cement_wave_snapshot_name(rel_path))
-    findings.extend(_check_cement_workflow_yaml_grep(tree, rel_path))
-    findings.extend(_check_cement_exact_registry_eq(tree, rel_path))
-    findings.extend(_check_test_pyyaml_import(tree, rel_path))
+    if check_workflow:
+        findings.extend(_check_cement_workflow_yaml_grep(tree, rel_path))
+    if check_registry:
+        findings.extend(_check_cement_exact_registry_eq(tree, rel_path))
+    if check_yaml:
+        findings.extend(_check_test_pyyaml_import(tree, rel_path))
     findings.sort(key=lambda item: (item["file"], item["line"], item["rule"]))
     return findings
 
@@ -1232,17 +1257,38 @@ def scan_diff(repo_root: Path, diff_base: str) -> dict[str, Any]:
     }
 
 
+def _prod_rule_flags(source: str) -> tuple[bool, bool, bool]:
+    """Return lossless (check_sys_modules, check_ablation, check_safety_metric) flags."""
+    has_escape = "\\" in source and bool(_STRING_ESCAPE_RE.search(source))
+    check_sys = ("spec_from_file_location" in source) and ("modules" in source)
+    check_ablat = has_escape or (
+        ("ablat" in source.lower()) and ("passed" in source) and ("score" in source)
+    )
+    check_safety = has_escape or (
+        ("focus_theft_events" in source) or ("token_savings_pct" in source)
+    )
+    return check_sys, check_ablat, check_safety
+
+
 def scan_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]:
     """Scan Python source text and return a list of finding dictionaries."""
+    check_sys, check_ablat, check_safety = _prod_rule_flags(source)
     tree = ast.parse(source, filename=rel_path)
+    if not (check_sys or check_ablat or check_safety):
+        return []
     findings: list[dict[str, Any]] = []
 
-    findings.extend(_check_sys_modules_clobber(tree, rel_path))
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            findings.extend(_check_sys_modules_clobber(node, rel_path))
-            findings.extend(_check_hardcoded_ablation_stub(node, rel_path))
-    findings.extend(_check_hardcoded_zero_safety_metric(tree, rel_path))
+    if check_sys:
+        findings.extend(_check_sys_modules_clobber(tree, rel_path))
+    if check_sys or check_ablat:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if check_sys:
+                    findings.extend(_check_sys_modules_clobber(node, rel_path))
+                if check_ablat:
+                    findings.extend(_check_hardcoded_ablation_stub(node, rel_path))
+    if check_safety:
+        findings.extend(_check_hardcoded_zero_safety_metric(tree, rel_path))
 
     findings.sort(key=lambda item: (item["file"], item["line"], item["rule"]))
     return findings
@@ -1257,14 +1303,21 @@ def _is_skipped_worktree_path(rel_path: str | Path) -> bool:
 
 
 def _resolve_git_changed_files(repo_root: Path, base_ref: str = "origin/main") -> list[str]:
-    """Return sorted deduplicated ``.py`` paths changed vs ``base_ref``, staged, or untracked."""
+    """Return sorted deduplicated ``.py`` paths changed vs ``base_ref``, staged, or untracked.
+
+    Note: ``git diff --name-only --diff-filter=ACMR <base_ref>`` compares the
+    working tree against ``<base_ref>``, covering committed, staged, and
+    unstaged tracked changes in a single subprocess. Running it in parallel with
+    ``git ls-files --others --exclude-standard`` avoids sequential git spawns.
+    """
     commands = (
         ["git", "diff", "--name-only", "--diff-filter=ACMR", base_ref],
-        ["git", "diff", "--name-only", "--cached", "--diff-filter=ACMR"],
         ["git", "ls-files", "--others", "--exclude-standard"],
     )
-    found: set[str] = set()
-    for cmd in commands:
+
+    results: list[list[str]] = [[] for _ in commands]
+
+    def _run_git(idx: int, cmd: list[str]) -> None:
         try:
             proc = subprocess.run(
                 cmd,
@@ -1278,10 +1331,22 @@ def _resolve_git_changed_files(repo_root: Path, base_ref: str = "origin/main") -
                 **windows_silent_subprocess_kwargs(),
             )
         except (OSError, subprocess.SubprocessError):
-            continue
-        if proc.returncode != 0:
-            continue
-        for raw in proc.stdout.splitlines():
+            return
+        if proc.returncode == 0:
+            results[idx] = proc.stdout.splitlines()
+
+    threads = [
+        threading.Thread(target=_run_git, args=(idx, cmd), daemon=True)
+        for idx, cmd in enumerate(commands)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=12)
+
+    found: set[str] = set()
+    for lines in results:
+        for raw in lines:
             rel = raw.strip().replace("\\", "/")
             if not rel or not rel.endswith(".py"):
                 continue
@@ -1325,7 +1390,200 @@ def _normalize_scoped_files(
     return prod_entries, test_entries
 
 
-def scan_repo(repo_root: Path, files: Sequence[str] | None = None) -> dict[str, Any]:
+def _scanner_signature() -> str:
+    """Return a fast digest identifying this scanner script version and Python runtime."""
+    script_path = Path(__file__).resolve()
+    try:
+        raw = script_path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+    except OSError:
+        digest = "unknown"
+    return f"v{_CACHE_SCHEMA_VERSION}:{sys.version_info[0]}.{sys.version_info[1]}:{digest}"
+
+
+def _cache_file_path(repo_root: Path) -> Path | None:
+    """Return cache file path inside ``.ops/cache`` when ``.ops`` already exists."""
+    ops_dir = repo_root / ".ops"
+    if not ops_dir.is_dir():
+        return None
+    return repo_root / _CACHE_REL_PATH
+
+
+def _load_scan_cache(cache_path: Path, signature: str) -> dict[str, list[Any]]:
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("sig") != signature:
+        return {}
+    entries = payload.get("entries")
+    return entries if isinstance(entries, dict) else {}
+
+
+def _save_scan_cache(
+    cache_path: Path,
+    signature: str,
+    entries: dict[str, list[Any]],
+) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_suffix(f".tmp.{os.getpid()}")
+        payload = {"sig": signature, "entries": entries}
+        tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        tmp_path.replace(cache_path)
+    except OSError:
+        return
+
+
+def _walk_target_entries(repo_root: Path) -> list[tuple[str, Path, int, int]]:
+    """Collect ``(rel_posix, path, mtime_ns, size)`` via ``os.scandir`` (zero extra Windows stats)."""
+    root_str = str(repo_root)
+    prefix_len = len(root_str) + (0 if root_str.endswith(os.sep) else 1)
+    entries: list[tuple[str, Path, int, int]] = []
+
+    for subdir in SCAN_DIRS:
+        base = repo_root / subdir
+        if not base.is_dir():
+            continue
+        stack = [str(base)]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    children = list(it)
+            except OSError:
+                continue
+            for entry in children:
+                name = entry.name
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if name not in _SKIP_DIRS and not name.endswith(".egg-info"):
+                            stack.append(entry.path)
+                        continue
+                    if not name.endswith(".py") or not entry.is_file(follow_symlinks=False):
+                        continue
+                    rel = entry.path[prefix_len:].replace("\\", "/")
+                    lower_name = name.lower()
+                    if lower_name.startswith("test_") or lower_name.endswith("_test.py"):
+                        continue
+                    if _is_skipped_worktree_path(rel):
+                        continue
+                    parts_lower = rel.lower().split("/")
+                    if any(p in {"test", "tests", "__pycache__"} for p in parts_lower):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    entries.append((rel, Path(entry.path), st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _walk_test_entries(repo_root: Path) -> list[tuple[str, Path, int, int]]:
+    """Collect test ``(rel_posix, path, mtime_ns, size)`` via ``os.scandir``."""
+    tests_dir = repo_root / "tests"
+    if not tests_dir.is_dir():
+        return []
+    root_str = str(repo_root)
+    tests_str = str(tests_dir)
+    prefix_len = len(root_str) + (0 if root_str.endswith(os.sep) else 1)
+    entries: list[tuple[str, Path, int, int]] = []
+    stack = [tests_str]
+
+    while stack:
+        current = stack.pop()
+        is_tests_root = current == tests_str
+        try:
+            with os.scandir(current) as it:
+                children = list(it)
+        except OSError:
+            continue
+        for entry in children:
+            name = entry.name
+            lower_name = name.lower()
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if lower_name != "__pycache__" and not (is_tests_root and lower_name == "fixtures"):
+                        stack.append(entry.path)
+                    continue
+                if not name.endswith(".py") or not entry.is_file(follow_symlinks=False):
+                    continue
+                if not (lower_name.startswith("test_") or lower_name.endswith("_test.py")):
+                    continue
+                rel = entry.path[prefix_len:].replace("\\", "/")
+                st = entry.stat(follow_symlinks=False)
+                entries.append((rel, Path(entry.path), st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _scan_entries(
+    entries: list[tuple[str, Path, int, int]],
+    *,
+    kind: str,
+    scanner: Any,
+    cache_in: dict[str, list[Any]],
+    cache_out: dict[str, list[Any]],
+    use_cache: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Scan ``(rel_path, path, mtime_ns, size)`` entries with optional stat-keyed caching."""
+    findings: list[dict[str, Any]] = []
+    parse_errors: list[dict[str, Any]] = []
+    dirty = False
+
+    for rel_path, path, mtime_ns, size in entries:
+        cache_key = f"{kind}:{rel_path}"
+        if use_cache:
+            if mtime_ns < 0:
+                try:
+                    st = path.stat()
+                    mtime_ns = st.st_mtime_ns
+                    size = st.st_size
+                except OSError as exc:
+                    parse_errors.append({"file": rel_path, "error": str(exc)})
+                    dirty = True
+                    continue
+            cached = cache_in.get(cache_key)
+            if (
+                isinstance(cached, list)
+                and len(cached) == 4
+                and cached[0] == mtime_ns
+                and cached[1] == size
+            ):
+                if cached[2]:
+                    findings.extend(cached[2])
+                if cached[3] is not None:
+                    parse_errors.append({"file": rel_path, "error": cached[3]})
+                cache_out[cache_key] = cached
+                continue
+
+        file_findings: list[dict[str, Any]] = []
+        file_error: str | None = None
+        try:
+            source = path.read_text(encoding="utf-8")
+            file_findings = scanner(source, rel_path=rel_path)
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            file_error = str(exc)
+
+        if file_findings:
+            findings.extend(file_findings)
+        if file_error is not None:
+            parse_errors.append({"file": rel_path, "error": file_error})
+        if use_cache and mtime_ns >= 0:
+            cache_out[cache_key] = [mtime_ns, size, file_findings, file_error]
+            dirty = True
+
+    return findings, parse_errors, dirty
+
+
+def scan_repo(
+    repo_root: Path,
+    files: Sequence[str] | None = None,
+    *,
+    use_cache: bool = True,
+) -> dict[str, Any]:
     """Scan production dirs and ``tests/`` (cement-test rules) under ``repo_root``.
 
     When ``files`` is provided (not ``None``), only those explicit ``.py`` paths
@@ -1334,29 +1592,41 @@ def scan_repo(repo_root: Path, files: Sequence[str] | None = None) -> dict[str, 
     repo_root = repo_root.resolve()
     scoped = files is not None
     if scoped:
-        prod_entries, test_entries = _normalize_scoped_files(repo_root, files)
+        raw_prod, raw_test = _normalize_scoped_files(repo_root, files)
+        prod_entries = [(rel, path, -1, -1) for rel, path in raw_prod]
+        test_entries = [(rel, path, -1, -1) for rel, path in raw_test]
     else:
-        target_files = _iter_target_files(repo_root)
-        test_files = _iter_test_files(repo_root)
-        prod_entries = [(path.relative_to(repo_root).as_posix(), path) for path in target_files]
-        test_entries = [(path.relative_to(repo_root).as_posix(), path) for path in test_files]
+        prod_entries = _walk_target_entries(repo_root)
+        test_entries = _walk_test_entries(repo_root)
 
-    findings: list[dict[str, Any]] = []
-    parse_errors: list[dict[str, Any]] = []
+    cache_path = _cache_file_path(repo_root) if use_cache else None
+    active_cache = cache_path is not None
+    sig = _scanner_signature() if active_cache else ""
+    cache_in = _load_scan_cache(cache_path, sig) if active_cache and cache_path is not None else {}
+    cache_out: dict[str, list[Any]] = dict(cache_in) if (scoped and active_cache) else {}
 
-    for rel_path, path in prod_entries:
-        try:
-            source = path.read_text(encoding="utf-8")
-            findings.extend(scan_source(source, rel_path=rel_path))
-        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
-            parse_errors.append({"file": rel_path, "error": str(exc)})
+    prod_findings, prod_errors, prod_dirty = _scan_entries(
+        prod_entries,
+        kind="p",
+        scanner=scan_source,
+        cache_in=cache_in,
+        cache_out=cache_out,
+        use_cache=active_cache,
+    )
+    test_findings, test_errors, test_dirty = _scan_entries(
+        test_entries,
+        kind="t",
+        scanner=scan_test_source,
+        cache_in=cache_in,
+        cache_out=cache_out,
+        use_cache=active_cache,
+    )
 
-    for rel_path, path in test_entries:
-        try:
-            source = path.read_text(encoding="utf-8")
-            findings.extend(scan_test_source(source, rel_path=rel_path))
-        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
-            parse_errors.append({"file": rel_path, "error": str(exc)})
+    if active_cache and cache_path is not None and (prod_dirty or test_dirty or len(cache_out) != len(cache_in)):
+        _save_scan_cache(cache_path, sig, cache_out)
+
+    findings = prod_findings + test_findings
+    parse_errors = prod_errors + test_errors
 
     return {
         "repo_root": str(repo_root),
@@ -1540,6 +1810,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Explicit list of file paths to AST-scan instead of walking the repository.",
     )
+    parser.add_argument(
+        "--changed-only",
+        nargs="?",
+        const="origin/main",
+        default=None,
+        metavar="BASE_REF",
+        help="Fast path: scan only .py files changed vs BASE_REF (defaults to origin/main), staged, or untracked.",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable the stat-keyed .ops/cache/anti_theater_guard_cache.json scan cache.",
+    )
     _gate_cli.add_incremental_diff_args(parser)
     _quality_gate_cli.add_common_gate_args(parser)
     args = parser.parse_args(argv)
@@ -1547,14 +1830,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     repo_path = Path(args.repo_root)
     explicit_files: list[str] | None = None
-    if args.files is not None or args.changed_files is not None or args.git_diff:
+    if (
+        args.files is not None
+        or args.changed_files is not None
+        or args.git_diff
+        or args.changed_only is not None
+    ):
         combined: list[str] = []
         if args.files:
             combined.extend(args.files)
         if args.changed_files:
             combined.extend(args.changed_files)
-        if args.git_diff:
-            git_base = args.base or args.diff_base or "origin/main"
+        if args.git_diff or args.changed_only is not None:
+            git_base = (
+                args.changed_only
+                if args.changed_only is not None
+                else (args.base or args.diff_base or "origin/main")
+            )
             combined.extend(_resolve_git_changed_files(repo_path, base_ref=git_base))
         explicit_files = combined
 
@@ -1587,7 +1879,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if tdd_report["passed"] and tdd_report.get("exit_code") == 1:
                     tdd_report["exit_code"] = 0
 
-    report = scan_repo(repo_path, files=explicit_files)
+    report = scan_repo(repo_path, files=explicit_files, use_cache=not args.no_cache)
     if args.diff_base:
         diff_report = scan_diff(repo_path, args.diff_base)
         report["diff_base"] = args.diff_base
@@ -1599,7 +1891,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if tdd_report is not None:
         report["tdd_slop_guard"] = tdd_report
 
-    incremental_only = (args.changed_files is not None or args.git_diff) and not args.diff_base
+    incremental_only = (
+        args.changed_files is not None
+        or args.git_diff
+        or args.changed_only is not None
+    ) and not args.diff_base
     wiring_report: dict[str, Any] | None = None
     if (args.strict or args.diff_base) and not args.skip_organ_wiring and not incremental_only:
         must_enforce_wiring = bool(args.diff_base) or _is_git_repo(repo_path)

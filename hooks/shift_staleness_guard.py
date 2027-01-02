@@ -25,6 +25,21 @@ from typing import Any, Iterator
 _HOOKS_DIR = Path(__file__).resolve().parent
 
 
+def _ensure_wheel_pkg_on_path(hooks_dir: Path) -> None:
+    """Expose wheel ``site-packages`` when invoked with ``-S``/``-I`` from ``_plugin_root/hooks``."""
+    plugin_root = hooks_dir.parent
+    if plugin_root.name != "_plugin_root":
+        return
+    pkg_parent = plugin_root.parent.parent
+    if (pkg_parent / "fractalpus" / "__init__.py").is_file():
+        sp = str(pkg_parent)
+        if sp not in sys.path:
+            sys.path.insert(0, sp)
+
+
+_ensure_wheel_pkg_on_path(_HOOKS_DIR)
+
+
 def _load_sibling_module(module_name: str) -> Any:
     """Load a sibling module from `_HOOKS_DIR` without mutating `sys.path`."""
     cached = sys.modules.get(module_name)

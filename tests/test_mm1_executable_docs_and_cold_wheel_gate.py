@@ -228,3 +228,31 @@ def test_main_direct_invocation_returns_int(tmp_path: Path) -> None:
         ]
     )
     assert rc == 1
+
+
+def test_commands_entrypoint_dispatches_docs_cold_wheel(tmp_path: Path, capsys: object) -> None:
+    import argparse
+
+    from fractalpus.commands import docs_cold_wheel_cmd
+
+    assert docs_cold_wheel_cmd.COMMAND_SPEC.name == "docs-cold-wheel"
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    sub = parser.add_subparsers(dest="cmd")
+    docs_cold_wheel_cmd.COMMAND_SPEC.register_parser(sub)
+    parsed = parser.parse_args(
+        [
+            "docs-cold-wheel",
+            "--repo-root",
+            str(tmp_path),
+            "--skip-cold-wheel",
+            "--skip-commands",
+            "--json",
+        ]
+    )
+    rc = parsed.func(parsed)
+    assert rc == 1
+    captured = capsys.readouterr()  # type: ignore[attr-defined]
+    payload = json.loads(captured.out)
+    assert payload["passed"] is False
+    assert payload["status"] == "fail"
+    assert len(payload["errors"]) == len(DEFAULT_DOC_SOURCES)

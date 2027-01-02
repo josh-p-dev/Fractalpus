@@ -1,5 +1,7 @@
 """MM-1 (#9968): Executable Docs & Cold-Wheel Isolated End-User Gate.
 
+# cli-only-intentional: reason=On-demand MM-1 executable-docs and cold-wheel CI/operator gate invoked via CLI or pytest expiry=2027-06-30
+
 Standalone, pure Python 3.10+ stdlib fail-closed verification gate that:
 
 1. Extracts every ``fractalpus ...`` CLI invocation from:

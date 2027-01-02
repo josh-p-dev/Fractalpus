@@ -9,19 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.feedback.redactor import (
-    VALID_REDACTION_TIERS,
-    detect_draft_redaction_tier,
-)
-from fractalpus.feedback.submitter import (
-    DEFAULT_TARGET_REPO,
-    ConsentError,
-    RedactionLeakError,
-    SparsityGateError,
-    SubmissionError,
-    submit_feedback,
-    verify_redacted,
-)
 
 _UNIFIED_HELP = """\
 usage: fractalpus feedback <subcommand> [options]
@@ -209,6 +196,12 @@ def _cmd_draft(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
+    from fractalpus.feedback.redactor import (
+        VALID_REDACTION_TIERS,
+        detect_draft_redaction_tier,
+    )
+    from fractalpus.feedback.submitter import verify_redacted
+
     draft_path = Path(args.file)
     if not draft_path.is_file():
         msg = f"Feedback draft not found: {draft_path}"
@@ -276,11 +269,21 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_submit(args: argparse.Namespace) -> int:
+    from fractalpus.feedback.submitter import (
+        DEFAULT_TARGET_REPO,
+        ConsentError,
+        RedactionLeakError,
+        SparsityGateError,
+        SubmissionError,
+        submit_feedback,
+    )
+
+    target_repo = args.repo if args.repo is not None else DEFAULT_TARGET_REPO
     try:
         receipt = submit_feedback(
             Path(args.file),
             consent_phrase=args.consent_phrase,
-            repo=args.repo,
+            repo=target_repo,
             tier=args.tier,
             custom_terms=args.custom_term or None,
             title=args.title,
@@ -361,7 +364,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_submit = sub.add_parser("submit", help="Submit a verified feedback draft to GitHub.")
     p_submit.add_argument("--file", required=True, help="Path to feedback draft markdown file.")
     p_submit.add_argument("--consent-phrase", default=None, help="Exact required consent phrase.")
-    p_submit.add_argument("--repo", default=DEFAULT_TARGET_REPO, help="Target GitHub repository.")
+    p_submit.add_argument(
+        "--repo",
+        default=None,
+        help="Target GitHub repository (defaults to josh-p-dev/Fractalpus).",
+    )
     p_submit.add_argument("--tier", default="standard", help="Redaction tier.")
     p_submit.add_argument("--custom-term", action="append", help="Custom term to check (repeatable).")
     p_submit.add_argument("--title", default=None, help="Explicit feedback title.")
@@ -395,11 +402,46 @@ def cmd_feedback(args: argparse.Namespace) -> int:
     return _dispatch_feedback(list(getattr(args, "feedback_args", []) or []))
 
 
+class _FeedbackHelpAction(argparse.Action):
+    """Print unified feedback help and exit 0 without swallowing subcommand ``--help``."""
+
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str = argparse.SUPPRESS,
+        default: str = argparse.SUPPRESS,
+        help: str | None = None,
+    ) -> None:
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            help=help,
+        )
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        print(_UNIFIED_HELP, end="")
+        parser.exit(0)
+
+
 def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
     p_feedback = subparsers.add_parser(
         "feedback",
         add_help=False,
         help="Collect, redact, verify, and submit downstream feedback.",
+    )
+    p_feedback.add_argument(
+        "-h",
+        "--help",
+        action=_FeedbackHelpAction,
+        help="Show this help message and exit.",
     )
     p_feedback.add_argument("feedback_args", nargs=argparse.REMAINDER)
     p_feedback.set_defaults(func=cmd_feedback)

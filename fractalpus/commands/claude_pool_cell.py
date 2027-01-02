@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import os
 import re
@@ -13,8 +12,6 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
-from fractalpus.smartscripts.s2_providers.claude_code import ClaudeCodeProvider
 
 COMMAND_NAME = "claude-pool"
 HELP = "Run disjoint headless Claude missions"
@@ -27,23 +24,24 @@ _INSTALL_LOGIN_HINT = "npm install -g @anthropic-ai/claude-code && claude login"
 _LOGIN_HINT = "claude login"
 
 
-class _MEMORYSTATUSEX(ctypes.Structure):
-    _fields_ = (
-        ("dwLength", ctypes.c_ulong),
-        ("dwMemoryLoad", ctypes.c_ulong),
-        ("ullTotalPhys", ctypes.c_ulonglong),
-        ("ullAvailPhys", ctypes.c_ulonglong),
-        ("ullTotalPageFile", ctypes.c_ulonglong),
-        ("ullAvailPageFile", ctypes.c_ulonglong),
-        ("ullTotalVirtual", ctypes.c_ulonglong),
-        ("ullAvailVirtual", ctypes.c_ulonglong),
-        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-    )
-
-
 def _probe_os_memory_bytes() -> tuple[int | None, int | None]:
     """Return ``(available_bytes, total_bytes)`` using pure Python stdlib."""
     if os.name == "nt":
+        import ctypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = (
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            )
+
         try:
             status = _MEMORYSTATUSEX()
             status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
@@ -248,6 +246,8 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     from fractalpus.claude_pool.dispatcher import parse_mission_spec
 
     if args.action in ("status", "readiness"):
+        from fractalpus.smartscripts.s2_providers.claude_code import ClaudeCodeProvider
+
         provider = ClaudeCodeProvider()
         report = claude_pool_status()
         cli_available, cli_path, auth_ready, hint = _resolve_cli_state(report.get("claude_cli"))
@@ -267,6 +267,8 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         return report
 
     if args.action == "explain":
+        from fractalpus.smartscripts.s2_providers.claude_code import ClaudeCodeProvider
+
         provider = ClaudeCodeProvider()
         report = claude_pool_explain()
         status_snapshot = claude_pool_status()
@@ -287,6 +289,8 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         return report
 
     if args.action == "audit-pr":
+        from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
+
         if not re.fullmatch(r"\w[\w./-]*", args.base) or ".." in args.base:
             raise ValueError("Invalid base ref")
         base = subprocess.run(
@@ -343,8 +347,8 @@ def cmd_claude_pool(args: argparse.Namespace) -> int:
 
 
 COMMAND_SPEC = CommandSpec(
-    name=COMMAND_NAME,
-    help=HELP,
+    name="claude-pool",
+    help="Run disjoint headless Claude missions",
     register_parser=register_parser,
     handler=cmd_claude_pool,
     group="orchestration",

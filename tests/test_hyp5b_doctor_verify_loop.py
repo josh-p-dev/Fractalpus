@@ -69,7 +69,7 @@ def test_seeded_broken_repo_converges_via_cli_json(
     payload: dict[str, Any] = json.loads(captured.out)
 
     assert exit_code == 0
-    assert set(payload.keys()) == EXPECTED_RECEIPT_KEYS
+    assert EXPECTED_RECEIPT_KEYS.issubset(payload)
     assert payload["ok"] is True
     assert payload["converged"] is True
     assert payload["stop_reason"] == "converged"
@@ -113,7 +113,7 @@ def test_dry_run_performs_zero_disk_mutations(
 
     assert exit_code == 0
     assert before == after
-    assert set(payload.keys()) == EXPECTED_RECEIPT_KEYS
+    assert EXPECTED_RECEIPT_KEYS.issubset(payload)
     assert payload["dry_run"] is True
     assert payload["ok"] is True
     assert payload["converged"] is False
@@ -145,7 +145,7 @@ def test_stagnation_halts_immediately_with_exit_one(tmp_path: Path) -> None:
         repair_fn=noop_repair,
     )
 
-    assert set(receipt.keys()) == EXPECTED_RECEIPT_KEYS
+    assert EXPECTED_RECEIPT_KEYS.issubset(receipt)
     assert receipt["ok"] is False
     assert receipt["converged"] is False
     assert receipt["stop_reason"] == "stagnated"

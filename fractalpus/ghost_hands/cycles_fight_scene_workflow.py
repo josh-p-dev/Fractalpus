@@ -17,6 +17,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.cycles_workflow_canon_verifier import (
+    verify_cycles_workflow_plan,
+)
 from fractalpus.ghost_hands.mosaic_recorder import (
     MosaicRecorder,
     SeatFrameInput,
@@ -362,7 +365,7 @@ def build_cycles_fight_scene_plan(
         for step in stage.steps:
             validate_hardware_action_step(step)
 
-    return CyclesWorkflowPlan(
+    plan = CyclesWorkflowPlan(
         workflow_id=workflow_id,
         scene_name=clean_name,
         honesty_level=validated_level,
@@ -371,6 +374,13 @@ def build_cycles_fight_scene_plan(
         privacy_zone_verified=True,
         output_path=str(validated_output),
     )
+    canon_receipt = verify_cycles_workflow_plan(plan)
+    if not canon_receipt.ok:
+        first = canon_receipt.violations[0]
+        raise CyclesBypassError(
+            f"Canon Law 1 workflow verification failed ({first.code} at {first.location}): {first.detail}"
+        )
+    return plan
 
 
 def stage_capture_to_mosaic(
@@ -390,6 +400,12 @@ def stage_capture_to_mosaic(
     for stage in plan.stages:
         for step in stage.steps:
             validate_hardware_action_step(step)
+    canon_receipt = verify_cycles_workflow_plan(plan)
+    if not canon_receipt.ok:
+        first = canon_receipt.violations[0]
+        raise CyclesBypassError(
+            f"Canon Law 1 workflow verification failed ({first.code} at {first.location}): {first.detail}"
+        )
 
     output_path = validate_capture_output_path(plan.output_path)
     active = recorder or MosaicRecorder()

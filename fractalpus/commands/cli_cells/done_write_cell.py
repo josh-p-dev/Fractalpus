@@ -91,7 +91,7 @@ def write_done_atomic(
             eff_deliverable = str(sibling)
 
     payload: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "slot": eff_slot,
         "conversation_id": eff_cid,
         "level": str(level or "L3").strip(),
@@ -99,6 +99,7 @@ def write_done_atomic(
         "status": norm_status,
         "deliverable_path": eff_deliverable,
         "completed_utc": eff_utc,
+        "completed_at_utc": eff_utc,
         "gh_issue_updated": bool(gh_issue_updated),
         "delegation_mode": str(delegation_mode or "mode_b").strip(),
         "l3_subagents_count": int(l3_subagents_count),
@@ -109,8 +110,15 @@ def write_done_atomic(
             if key not in payload:
                 payload[key] = value
 
-    _atomic_write_json(target, payload)
-    return {"ok": True, "path": str(target), "payload": payload}
+    from fractalpus.bus_cells.done_honesty_cell import write_done_json_atomic
+
+    written = write_done_json_atomic(
+        target,
+        payload,
+        validate_board=False,
+        canonicalize=True,
+    )
+    return {"ok": True, "path": str(target), "payload": written["payload"]}
 
 
 def _sync_board_status(

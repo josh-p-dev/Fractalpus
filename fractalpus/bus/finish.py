@@ -9,7 +9,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -18,7 +17,6 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fractalpus.bus import BusCommandSpec
-from fractalpus.bus.self_cleaning_lease import _atomic_replace, _safe_unlink
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -266,21 +264,10 @@ def normalize_done_payload(
     *,
     output_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Normalize DONE.json payload and auto-populate missing required metadata keys."""
-    data = dict(payload)
+    """Normalize DONE.json payload via canonical schema v2.0 and auto-populate metadata keys."""
+    from fractalpus.bus_cells.done_honesty_cell import canonicalize_done_payload
 
-    completed_at = str(data.get("completed_at_utc") or "").strip()
-    completed_u = str(data.get("completed_utc") or "").strip()
-    if completed_at and not completed_u:
-        completed_u = completed_at
-    elif completed_u and not completed_at:
-        completed_at = completed_u
-    elif not completed_at and not completed_u:
-        now_iso = _utc_now_iso()
-        completed_at = now_iso
-        completed_u = now_iso
-    data["completed_at_utc"] = completed_at
-    data["completed_utc"] = completed_u
+    data = canonicalize_done_payload(dict(payload), target_path=output_path)
 
     slot = str(data.get("slot") or "").strip()
     if not slot:
@@ -308,38 +295,15 @@ def normalize_done_payload(
 
 
 def atomic_write_done_json(path: Path | str, payload: Mapping[str, Any]) -> Path:
-    """Atomically write BOM-less UTF-8 LF JSON to *path* via temp file + os.replace."""
+    """Delegate atomic BOM-less schema v2.0 DONE.json write to ``write_done_json_atomic``."""
     target = Path(path)
     normalized = normalize_done_payload(payload, output_path=target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            json.dump(normalized, handle, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        _atomic_replace(tmp_path, target)
-        tmp_path = None
-        return target
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                _safe_unlink(tmp_path)
-            except OSError:
-                pass
+    if _contains_non_finite_float(normalized):
+        raise ValueError("Non-finite JSON constant not allowed in DONE.json payload")
+    from fractalpus.bus_cells.done_honesty_cell import write_done_json_atomic
+
+    write_done_json_atomic(target, normalized, validate_board=False, canonicalize=True)
+    return target
 
 
 def build_board_sync_command(

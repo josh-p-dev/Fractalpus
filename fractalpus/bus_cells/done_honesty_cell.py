@@ -980,30 +980,131 @@ def validate_done_board_closeout(
     }
 
 
+DONE_SCHEMA_VERSION = "2.0"
+
+_FALLBACK_DONE_RECEIPT_KEYS: tuple[str, ...] = (
+    "receipts",
+    "tests",
+    "live_jev_smoke",
+    "pytest_summary",
+    "pytest_exit_code",
+    "test_command",
+    "test_rc",
+    "pr_url",
+    "commit_sha",
+    "head_sha",
+    "commit",
+    "live_smoke_receipt",
+    "verification_receipt",
+)
+
+
+def _get_default_done_receipt_keys() -> tuple[str, ...]:
+    """Return canonical ``DEFAULT_DONE_RECEIPT_KEYS`` from ``jev_cells.done_auditor``."""
+    try:
+        from fractalpus.jev_cells.done_auditor import DEFAULT_DONE_RECEIPT_KEYS
+
+        return tuple(str(k) for k in DEFAULT_DONE_RECEIPT_KEYS)
+    except Exception:  # noqa: BLE001
+        return _FALLBACK_DONE_RECEIPT_KEYS
+
+
+def canonicalize_done_payload(
+    data: dict[str, Any],
+    *,
+    target_path: pathlib.Path | str | None = None,
+) -> dict[str, Any]:
+    """Normalize any DONE.json mapping into the canonical schema v2.0 shape.
+
+    Aligns timestamp aliases (``completed_utc`` / ``completed_at_utc``), SHA
+    aliases (``commit_sha`` / ``head_sha``) when non-conflicting, and receipt
+    containers aligned with ``DEFAULT_DONE_RECEIPT_KEYS``.
+    """
+    payload = dict(data)
+    payload["schema_version"] = DONE_SCHEMA_VERSION
+
+    completed_u = str(payload.get("completed_utc") or "").strip()
+    completed_at = str(payload.get("completed_at_utc") or "").strip()
+    if completed_at and not completed_u:
+        completed_u = completed_at
+    elif completed_u and not completed_at:
+        completed_at = completed_u
+    elif not completed_at and not completed_u:
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        completed_at = now_iso
+        completed_u = now_iso
+    payload["completed_utc"] = completed_u
+    payload["completed_at_utc"] = completed_at
+
+    # Mirror commit_sha <-> head_sha only when one side is missing, so
+    # conflicting dual values are still caught by validate_done_board_closeout.
+    commit_sha = str(payload.get("commit_sha") or "").strip()
+    head_sha = str(payload.get("head_sha") or "").strip()
+    pr_sha = str(payload.get("pr_sha") or "").strip()
+    if commit_sha and not head_sha:
+        payload["head_sha"] = commit_sha
+    elif head_sha and not commit_sha:
+        payload["commit_sha"] = head_sha
+    elif pr_sha and not commit_sha and not head_sha:
+        payload["commit_sha"] = pr_sha
+        payload["head_sha"] = pr_sha
+
+    if target_path is not None and not str(payload.get("deliverable_path") or "").strip():
+        tp = pathlib.Path(target_path)
+        sibling = tp.parent / "deliverable.md"
+        if sibling.is_file():
+            payload["deliverable_path"] = str(sibling)
+
+    receipt_keys = _get_default_done_receipt_keys()
+    verification = payload.get("verification")
+    if (
+        isinstance(verification, dict)
+        and verification
+        and "verification_receipt" in receipt_keys
+        and not payload.get("verification_receipt")
+    ):
+        payload["verification_receipt"] = dict(verification)
+
+    if "receipts" not in payload or payload["receipts"] is None:
+        derived: dict[str, Any] = {}
+        if isinstance(verification, dict) and verification:
+            derived["verification"] = dict(verification)
+        for key in ("pr_url", "commit_sha", "head_sha", "pytest_summary", "pytest_exit_code", "test_command", "test_rc"):
+            if key in receipt_keys and key in payload and payload[key] not in (None, ""):
+                derived[key] = payload[key]
+        payload["receipts"] = derived
+
+    return payload
+
+
 def write_done_json_atomic(
     path: pathlib.Path | str,
     data: dict[str, Any],
     *,
     card_data: dict[str, Any] | None = None,
     validate_board: bool = True,
+    canonicalize: bool = True,
 ) -> dict[str, Any]:
-    """Validate board-closeout invariants and atomically write ``DONE.json``."""
+    """Canonical schema v2.0 writer: validate board-closeout invariants and atomically write ``DONE.json``."""
     target = pathlib.Path(path)
+    payload = canonicalize_done_payload(data, target_path=target) if canonicalize else dict(data)
     if card_data is None:
         sibling_card = target.parent / "pcp_card.json"
         if sibling_card.is_file():
             card_data = _read_json_dict_quiet(sibling_card)
-    board_info = validate_done_board_closeout(data, card_data=card_data)
+    board_info = validate_done_board_closeout(payload, card_data=card_data)
     if validate_board and board_info["drift_detected"]:
         raise ValueError(
             "Refusing to write DONE.json with board-closeout drift: "
             + "; ".join(board_info["errors"])
         )
-    classification = _classify_honesty_receipt(data)
-    _fs_atomic_write_json(target, data)
+    classification = _classify_honesty_receipt(payload)
+    _fs_atomic_write_json(target, payload)
     return {
         "written": True,
         "path": str(target),
+        "schema_version": str(payload.get("schema_version") or DONE_SCHEMA_VERSION),
+        "payload": payload,
         "board_closeout": board_info,
         "honesty_classification": classification.to_dict(),
     }

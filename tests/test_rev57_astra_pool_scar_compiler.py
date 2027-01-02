@@ -9,18 +9,23 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import uuid
+from pathlib import Path
 
 import pytest
 
 from fractalpus.architect import wave_compiler
 from fractalpus.astra_pool import cli as astra_cli
 from fractalpus.astra_pool import dispatcher as astra_dispatcher
+from fractalpus.board_cells.glob_overlap import (
+    globs_may_overlap as globs_intersect,
+)
+from fractalpus.board_cells.glob_overlap import (
+    normalize_owned_glob as normalize_repo_glob,
+)
 from fractalpus.commands import bus_cmd
-from fractalpus.frontier.wave_planner import globs_intersect, normalize_repo_glob
 from fractalpus.rsi import scar_compiler
 from fractalpus.rsi.scar_compiler import (
     COMPILED_RULES_RELPATH,

@@ -47,6 +47,46 @@ priv fn new_secure_str_map() -> std.SecureMap<str, str> needs { std.sys.Random }
     }
 }
 
+priv fn stdout_json_signals_failure(stdout: str) -> Option<str> needs { std.sys.Random } fails { ExecError } {
+    let cleaned = strip_utf8_bom_exec(stdout).trim()
+    if cleaned.is_empty() || !cleaned.starts_with("{") {
+        return .None
+    }
+    let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => return .None,
+        std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+    }
+    if root.get_view_str("ok") is .Some(v) {
+        if v.as_bool() is .Some(false) {
+            return .Some("json field 'ok' is false")
+        }
+    }
+    if root.get_view_str("success") is .Some(v) {
+        if v.as_bool() is .Some(false) {
+            return .Some("json field 'success' is false")
+        }
+    }
+    if root.get_view_str("succeeded") is .Some(v) {
+        if v.as_bool() is .Some(false) {
+            return .Some("json field 'succeeded' is false")
+        }
+    }
+    if root.get_view_str("passed") is .Some(v) {
+        if v.as_bool() is .Some(false) {
+            return .Some("json field 'passed' is false")
+        }
+    }
+    if root.get_view_str("product_verdict") is .Some(v) {
+        if v.as_str() is .Some(pv) {
+            let low = exec_ascii_lower(pv.trim())
+            if low == "failed" || low == "fail" || low == "error" {
+                return .Some("json field 'product_verdict' is '${pv}'")
+            }
+        }
+    }
+    .None
+}
+
 priv fn extract_param_key_from_ref(raw_ref: str) -> str {
     let t = raw_ref.trim()
     if t.starts_with("{{") && t.ends_with("}}") && t.len() >= 4 {
@@ -618,8 +658,21 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                     exit_code = if step_out.exit_code == 0 { 1 } else { step_out.exit_code }
                 }
             } else {
-                apply_step_output_kind(step, step_out.stdout, inputs, mut outputs, mut cond_values, exit_code)?
-                tokens_saved += step.avg_tokens_used
+                let payload_fail_opt: Option<str> = .None
+                if step.expected_exit_code == 0 {
+                    payload_fail_opt = stdout_json_signals_failure(step_out.stdout)?
+                }
+                if payload_fail_opt is .Some(reason) {
+                    if !step.optional {
+                        fail .StepFailed("step ${step.step_index} ('${step.action}') exited with 0 but payload signaled failure: ${reason}")
+                    }
+                    if exit_code == 0 {
+                        exit_code = 1
+                    }
+                } else {
+                    apply_step_output_kind(step, step_out.stdout, inputs, mut outputs, mut cond_values, exit_code)?
+                    tokens_saved += step.avg_tokens_used
+                }
             }
         }
     }

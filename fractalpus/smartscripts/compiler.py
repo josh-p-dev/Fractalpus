@@ -896,13 +896,13 @@ class SmartScriptCompiler:
         """Prune transient failed-then-retried noise steps before alignment."""
         last_success_index: dict[tuple[str, str], int] = {}
         for idx, step in enumerate(steps):
-            if getattr(step, "succeeded", True):
+            if getattr(step, "succeeded", None) is True:
                 last_success_index[_step_sig(step)] = idx
         pruned: list[Any] = []
         for idx, step in enumerate(steps):
-            succeeded = getattr(step, "succeeded", True)
+            succeeded = getattr(step, "succeeded", None)
             sig = _step_sig(step)
-            if not succeeded and sig in last_success_index and last_success_index[sig] > idx:
+            if succeeded is False and sig in last_success_index and last_success_index[sig] > idx:
                 continue
             pruned.append(step)
         return pruned

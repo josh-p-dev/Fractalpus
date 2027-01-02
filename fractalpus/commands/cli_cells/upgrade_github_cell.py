@@ -1496,8 +1496,13 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "failed_probes": failed_probes,
         }
 
+    from fractalpus.local_self_upgrade import (
+        UserGlobalUpgradeLockError,
+        user_global_upgrade_lock,
+    )
+
     try:
-        with acquire_upgrade_lock():
+        with acquire_upgrade_lock(), user_global_upgrade_lock():
             _run_with_wall_clock_timeout(
                 cleanup_pip_debris,
                 timeout_seconds=_POST_UPGRADE_CLEANUP_TIMEOUT_SECONDS,
@@ -1579,7 +1584,7 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                     "error": str(tx_res.get("error") or ""),
                 },
             )
-    except UpgradeLockError as exc:
+    except (UpgradeLockError, UserGlobalUpgradeLockError) as exc:
         return _emit_gh_upgrade_error(
             args,
             repo_dir=repo_dir,

@@ -115,27 +115,27 @@ Once installed, open a fresh chat in your repository (Antigravity, Claude Code, 
 **Beginner — One Command:**
 
 ```text
-/fractalpus <what you want to build, fix, or ship>
+[fractalpus](slashCommand;fractalpus) <what you want to build, fix, or ship>
 ```
 
 **Everyday Workflow:**
 
 ```text
-/plan <interview repo & lock disjoint Epic plan>
-/megaswarm <build & verify slices in parallel>
-/anti-monkey-paw <hostile audit for shortcuts>
-/guide <inspect live repo & recommend the next command>
-/swarm-status <health, active work & blockers>
-/update <upgrade cleanly & verify doctor passes>
+[plan](slashCommand;plan) <interview repo & lock disjoint Epic plan>
+[megaswarm](slashCommand;megaswarm) <build & verify slices in parallel>
+[anti-monkey-paw](slashCommand;anti-monkey-paw) <hostile audit for shortcuts>
+[guide](slashCommand;guide) <inspect live repo & recommend the next command>
+[swarm-status](slashCommand;swarm-status) <health, active work & blockers>
+[update](slashCommand;update) <upgrade cleanly & verify doctor passes>
 ```
 
 **Power-User & Tokenmaxxer:**
 
 ```text
-/ambitionmaxx <engage max-ambition standards>
-/exorcise <audit repo & purge cruft, stubs, dead rules>
-/prompts <browse, inject, or pin Prompt Vault entries>
-/setup <configure org, autonomy profile & optional keys>
+[ambitionmaxx](slashCommand;ambitionmaxx) <engage max-ambition standards>
+[exorcise](slashCommand;exorcise) <audit repo & purge cruft, stubs, dead rules>
+[prompts](slashCommand;prompts) <browse, inject, or pin Prompt Vault entries>
+[setup](slashCommand;setup) <configure org, autonomy profile & optional keys>
 ```
 
 <details>
@@ -144,19 +144,19 @@ Once installed, open a fresh chat in your repository (Antigravity, Claude Code, 
 **Existing Project (Brownfield — Full Vision to Shipped Reality):**
 
 ```text
-/fractalpus /ambitionmaxx
+[fractalpus](slashCommand;fractalpus) [ambitionmaxx](slashCommand;ambitionmaxx)
 @prompt:AmbitionMaxx
 
 Do NOT jump straight into coding. Run the full 4-phase loop on this repo:
-1. Phase 1 — Recover Intent & Repo Truth: Run `/exorcise` to purge legacy
+1. Phase 1 — Recover Intent & Repo Truth: Run [exorcise](slashCommand;exorcise) to purge legacy
    cruft, dead stubs, and artificial caps, and fan out parallel read-only scouts
    to map what works end-to-end vs. what is broken.
-2. Phase 2 — Frozen Plan: Run `/plan` to explore frontier unlocks and lock a
+2. Phase 2 — Frozen Plan: Run [plan](slashCommand;plan) to explore frontier unlocks and lock a
    strictly disjoint GitHub Epic & Sub-Issue plan.
-3. Phase 3 — Parallel Execution: Run `/megaswarm` to build and verify every
+3. Phase 3 — Parallel Execution: Run [megaswarm](slashCommand;megaswarm) to build and verify every
    slice in parallel worktrees and stream-merge green PRs, rotating shifts
    cleanly.
-4. Phase 4 — Hostile Audit & Release: Run `/anti-monkey-paw` and verify live
+4. Phase 4 — Hostile Audit & Release: Run [anti-monkey-paw](slashCommand;anti-monkey-paw) and verify live
    until cleanly merged. Pause only for logins, MFA, CAPTCHAs, payments, or
    pivots.
 ```
@@ -164,16 +164,16 @@ Do NOT jump straight into coding. Run the full 4-phase loop on this repo:
 **New Project (Greenfield — Idea to Shipped Product):**
 
 ```text
-/fractalpus /ambitionmaxx
+[fractalpus](slashCommand;fractalpus) [ambitionmaxx](slashCommand;ambitionmaxx)
 @prompt:AmbitionMaxx
 
 Let's take my new project idea from scratch to a shipped product:
-1. Run `/plan` to explore high-leverage unlocks and lock my exact vision and
+1. Run [plan](slashCommand;plan) to explore high-leverage unlocks and lock my exact vision and
    definition of "done" into a strictly disjoint GitHub Epic & Sub-Issue
    roadmap.
-2. Run `/megaswarm` to build and verify every slice end-to-end in parallel
+2. Run [megaswarm](slashCommand;megaswarm) to build and verify every slice end-to-end in parallel
    worktrees (branch -> PR -> green CI -> stream-merge).
-3. Run `/anti-monkey-paw` for a hostile quality audit and verify live before
+3. Run [anti-monkey-paw](slashCommand;anti-monkey-paw) for a hostile quality audit and verify live before
    closing out.
 ```
 
@@ -183,7 +183,7 @@ Let's take my new project idea from scratch to a shipped product:
 Use `--autonomy ultra-aggro` (`overdrive` gear, `#unlimited` disjoint parallel
 fan-out, autopilot ON, auto-upgrade ON, release train ON, Ghost Hands ON) and
 place worktrees on a high-free-space drive if needed. Anchor our ethos across
-compactions and shift handoffs with `/prompts` `@prompt:AmbitionMaxx`. Never
+compactions and shift handoffs with [prompts](slashCommand;prompts) `@prompt:AmbitionMaxx`. Never
 invent artificial worker, tab, or concurrency caps — govern fan-out strictly by
 disjoint file ownership and real backpressure.
 ```
@@ -191,10 +191,10 @@ disjoint file ownership and real backpressure.
 **Optional Addendum — De-Sandbagging & Repo Exorcism:**
 
 ```text
-Run an aggressive `/exorcise` audit during Phase 1 before planning new work:
+Run an aggressive [exorcise](slashCommand;exorcise) audit during Phase 1 before planning new work:
 push a safe git archive tag, then hunt down and purge legacy overly cautious
 caps, mock-tautologies, half-wired stubs, and obsolete rules left behind by
-prior AI runs. Follow up with `/anti-monkey-paw` and `/ambitionmaxx` so we
+prior AI runs. Follow up with [anti-monkey-paw](slashCommand;anti-monkey-paw) and [ambitionmaxx](slashCommand;ambitionmaxx) so we
 build only what serves my real vision.
 ```
 
@@ -303,7 +303,7 @@ We genuinely love hearing how Fractalpus behaves in your real-world repositories
 **Copy-Paste Downstream L0 Prompt (paste directly into your Fractalpus `[L0]` project chat):**
 
 ```text
-Run `/feedback` in this repository to help improve Fractalpus upstream
+Run [feedback](slashCommand;feedback) in this repository to help improve Fractalpus upstream
 (`josh-p-dev/Fractalpus`).
 
 1. Run an emergent adaptive feedback interview with me — let me choose depth,

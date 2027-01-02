@@ -19,7 +19,7 @@ from pathlib import Path
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+    sys.path = [_REPO_ROOT, *sys.path]
 
 from fractalpus.strangler_cells.rsi_metrics_helpers import (
     DEFAULT_MIN_SAMPLES as _DEFAULT_MIN_SAMPLES,

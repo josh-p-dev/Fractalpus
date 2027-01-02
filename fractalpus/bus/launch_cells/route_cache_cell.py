@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 ROUTE_CACHE_SCHEMA_VERSION = 1
-DEFAULT_ROUTE_CACHE_TTL_S = 300.0
+DEFAULT_ROUTE_CACHE_TTL_S = 1800.0
 _CACHE_LOCK = threading.Lock()
 _BINARY_SHA_MEMO: dict[tuple[str, int, int], str] = {}
 _BINARY_SHA_LOCK = threading.Lock()

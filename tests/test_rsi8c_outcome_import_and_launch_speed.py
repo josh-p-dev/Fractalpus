@@ -149,7 +149,7 @@ def test_prepare_launch_one_dry_run_real_org_bus_reports_fast_phase_timings(
         handoff_from_cid="",
         output_dir=str(shifts / "rsi8c_probe"),
         registry_json="",
-        project_id="",
+        project_id="test-proj",
         level="L2",
         role="builder",
         parent_cid="human",

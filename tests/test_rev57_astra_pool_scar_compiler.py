@@ -105,6 +105,7 @@ def _commit_and_write_ci_receipt(root: Path, files: dict[str, str], message: str
         {
             "head_sha": head_sha,
             "all_passed": True,
+            "executed_checks": 1,
             "timestamp_utc": "2026-12-26T12:00:00Z",
         },
     )
@@ -964,7 +965,7 @@ def test_compiled_scar_hook_reads_committed_head_blobs_not_working_tree(
     deleted_sha = _git(repo, "rev-parse", "HEAD")
     _write_json(
         repo / ".ops" / "pre_pr_receipts" / f"{deleted_sha}.json",
-        {"head_sha": deleted_sha, "all_passed": True, "timestamp_utc": "2026-12-26T12:00:00Z"},
+        {"head_sha": deleted_sha, "all_passed": True, "executed_checks": 1, "timestamp_utc": "2026-12-26T12:00:00Z"},
     )
     _write_json(
         repo / ".ops" / "pre_pr_receipts" / f"{deleted_sha}.astra.json",
@@ -1457,7 +1458,7 @@ def test_astra_pool_blocks_tracked_reports_before_dispatch(
     target.write_text("original", encoding="utf-8")
     _git(repo, "add", "--", rel)
     fake_codex["set_response"]("Verdict: PASS\n")
-    mission = dict(slot="audit", mode="audit", cwd=".", prompt="Audit changes", output_path=rel)
+    mission = {"slot": "audit", "mode": "audit", "cwd": ".", "prompt": "Audit changes", "output_path": rel}
     manifest = tmp_path / "manifest.json"
     _write_json(manifest, {"missions": [mission]})
     args = ["run", "--manifest", str(manifest), "--repo-root", str(repo), "--json"]
@@ -1481,15 +1482,15 @@ def test_astra_pool_blocks_tracked_reports_before_dispatch(
 @pytest.mark.parametrize("mode", ["challenger", "audit", "review", "builder"])
 def test_astra_pool_prerequisite_requires_success_and_applicable_verdict(mode: str) -> None:
     satisfied = astra_dispatcher._is_dependency_satisfied
-    success = dict(mode=mode, ok=True, exit_code=0)
+    success = {"mode": mode, "ok": True, "exit_code": 0}
     assert satisfied({**success, "verdict": "PASS"})
     for verdict in ("FAIL", "ERROR", "UNKNOWN"):
         assert not satisfied({**success, "verdict": verdict})
     for verdict in ("", None):
         assert satisfied({**success, "verdict": verdict}) is (mode == "builder")
-    assert not satisfied(dict(mode=mode, ok=True, verdict="PASS"))
-    assert not satisfied(dict(mode=mode, ok=False, exit_code=0, verdict="PASS"))
-    assert not satisfied(dict(mode=mode, ok=True, exit_code=1, verdict="PASS"))
+    assert not satisfied({"mode": mode, "ok": True, "verdict": "PASS"})
+    assert not satisfied({"mode": mode, "ok": False, "exit_code": 0, "verdict": "PASS"})
+    assert not satisfied({"mode": mode, "ok": True, "exit_code": 1, "verdict": "PASS"})
 
 
 def test_astra_pool_failed_challenger_verdict_blocks_dependent(fake_codex: dict) -> None:

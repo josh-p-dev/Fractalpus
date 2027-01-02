@@ -85,11 +85,13 @@ _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
     "yellow_context_pct": 0.75,
     "red_context_pct": 0.85,
     "context_window_tokens": 1_000_000.0,
-    "context_first_when_tokens_present": 1.0,
+    "context_first_when_tokens_present": 0.0,
+    "yellow_age_hours": 8.0,
+    "red_age_hours": 12.0,
     "yellow_transcript_mb": 16.0,
     "red_transcript_mb": 24.0,
-    "red_compactions": 3.0,
-    "pcp_rotation_compactions": 2.0,
+    "red_compactions": 1.0,
+    "pcp_rotation_compactions": 1.0,
 }
 
 # Kept for backwards compatibility; `send_message` is unconditionally allowed at RED.
@@ -592,6 +594,7 @@ def _inspect_transcript(
         "age_hours": 0.0,
         "compactions": 0.0,
         "has_transcript": 0.0,
+        "transcript_error": 0.0,
     }
     scan_meta = dict(entry.get("scan") or {})
 
@@ -612,6 +615,7 @@ def _inspect_transcript(
         return stats, scan_meta
     p = Path(transcript_path)
     if not p.is_file():
+        stats["transcript_error"] = 1.0
         return stats, scan_meta
     try:
         st = p.stat()
@@ -639,12 +643,16 @@ def _inspect_transcript(
             raw_tok = scan_meta.get("latest_token_total")
             latest_token_total: float | None = float(raw_tok) if isinstance(raw_tok, (int, float)) else None
             total_text_bytes = int(scan_meta.get("total_text_bytes") or 0)
+            nonempty_lines = 0
+            valid_json_lines = 1 if (planner_responses > 0 or user_inputs > 0) else 0
         else:
             turns_offset = 0
             planner_responses = 0
             user_inputs = 0
             latest_token_total = None
             total_text_bytes = 0
+            nonempty_lines = 0
+            valid_json_lines = 0
 
         with p.open("rb") as fh:
             if turns_offset > 0:
@@ -654,6 +662,7 @@ def _inspect_transcript(
                 line = raw_line.strip()
                 if not line:
                     continue
+                nonempty_lines += 1
                 total_text_bytes += len(raw_bytes)
                 try:
                     rec = json.loads(line)
@@ -661,6 +670,7 @@ def _inspect_transcript(
                     continue
                 if not isinstance(rec, dict):
                     continue
+                valid_json_lines += 1
                 src = rec.get("source")
                 rtype = rec.get("type")
                 role = rec.get("role")
@@ -680,6 +690,11 @@ def _inspect_transcript(
                 elif is_user:
                     user_inputs += 1
             new_turns_offset = fh.tell()
+
+        if nonempty_lines > 0 and valid_json_lines == 0:
+            stats["has_transcript"] = 0.0
+            stats["transcript_error"] = 1.0
+            return stats, scan_meta
 
         scan_meta = {
             "transcript_path": transcript_path,
@@ -701,8 +716,9 @@ def _inspect_transcript(
         stats["has_token_total"] = 1.0 if has_token_total else 0.0
         _cw = float(config_loader.resolve_context_window_tokens()) if hasattr(config_loader, "resolve_context_window_tokens") else _EXTRA_BUDGET_DEFAULTS["context_window_tokens"]
         stats["context_pct"] = float(approx_tokens) / max(_cw, 1.0)
-    except OSError:
-        pass
+    except (OSError, ValueError):
+        stats["has_transcript"] = 0.0
+        stats["transcript_error"] = 1.0
     return stats, scan_meta
 
 
@@ -714,24 +730,18 @@ def evaluate_staleness(
 ) -> tuple[str, list[str]]:
     """Evaluate shift staleness zone fresh from live telemetry vs. current thresholds.
 
-    Context-First policy: when exact token counts are present in the transcript
-    (`has_token_total > 0`) and `context_first_when_tokens_present` is enabled,
-    real `context_pct` (75% yellow / 85% red) and `compactions` are the primary
-    authoritative triggers; `turns`, `steps`, and `transcript_mb` act strictly as
-    high fallback safety nets when token telemetry is unavailable.
+    Active Union policy: ALL dimensions (`context_pct`, `turns`, `steps`,
+    `transcript_mb`, `age_hours`, `compactions`) are evaluated simultaneously
+    regardless of `has_token_total`; the highest severity wins. Post-compaction
+    `context_pct` resets NEVER mask `compactions >= 1` or high step/turn/size/age
+    counts. Missing, unreadable, or corrupt transcripts emit `unknown` instead of
+    silent `green`.
     """
     red_reasons: list[str] = []
     yellow_reasons: list[str] = []
 
-    has_transcript = bool(transcript_stats.get("has_transcript")) and ("real_turns" in transcript_stats)
-    has_token_total = bool(transcript_stats.get("has_token_total"))
-    context_first = bool(
-        thresholds.get(
-            "context_first_when_tokens_present",
-            _EXTRA_BUDGET_DEFAULTS["context_first_when_tokens_present"],
-        )
-    )
-    use_context_first = has_transcript and has_token_total and context_first
+    has_transcript = bool(transcript_stats.get("has_transcript"))
+    transcript_error = bool(transcript_stats.get("transcript_error"))
 
     if has_transcript:
         ctx_window = thresholds.get("context_window_tokens", _EXTRA_BUDGET_DEFAULTS["context_window_tokens"])
@@ -746,8 +756,7 @@ def evaluate_staleness(
         elif context_pct >= yellow_ctx:
             yellow_reasons.append(f"context={context_pct * 100:.0f}% >= {yellow_ctx * 100:.0f}%")
 
-    if not use_context_first:
-        if has_transcript:
+        if "real_turns" in transcript_stats:
             real_turns = transcript_stats.get("real_turns", 0.0)
             red_turns = thresholds.get("red_turns", _EXTRA_BUDGET_DEFAULTS["red_turns"])
             yellow_turns = thresholds.get("yellow_turns", _EXTRA_BUDGET_DEFAULTS["yellow_turns"])
@@ -756,30 +765,47 @@ def evaluate_staleness(
             elif real_turns >= yellow_turns:
                 yellow_reasons.append(f"turns={int(real_turns)} >= {int(yellow_turns)}")
 
-        eff_red_steps = thresholds["red_steps"]
-        eff_yellow_steps = thresholds["yellow_steps"]
-        if initial_num_steps >= eff_red_steps:
-            red_reasons.append(f"steps={initial_num_steps} >= {int(eff_red_steps)}")
-        elif initial_num_steps >= eff_yellow_steps:
-            yellow_reasons.append(f"steps={initial_num_steps} >= {int(eff_yellow_steps)}")
+    eff_red_steps = thresholds.get("red_steps", _EXTRA_BUDGET_DEFAULTS["red_steps"])
+    eff_yellow_steps = thresholds.get("yellow_steps", _EXTRA_BUDGET_DEFAULTS["yellow_steps"])
+    if initial_num_steps >= eff_red_steps:
+        red_reasons.append(f"steps={initial_num_steps} >= {int(eff_red_steps)}")
+    elif initial_num_steps >= eff_yellow_steps:
+        yellow_reasons.append(f"steps={initial_num_steps} >= {int(eff_yellow_steps)}")
 
-        # Wall-clock session_age intentionally does NOT trigger Yellow/Red rotation:
-        # idle/watching/overnight-paused shifts accumulate zero context rot from elapsed time.
-        size_mb = transcript_stats.get("size_mb", 0.0)
-        if size_mb >= thresholds["red_transcript_mb"]:
-            red_reasons.append(f"transcript={size_mb:.1f}MB >= {thresholds['red_transcript_mb']:.1f}MB")
-        elif size_mb >= thresholds["yellow_transcript_mb"]:
-            yellow_reasons.append(f"transcript={size_mb:.1f}MB >= {thresholds['yellow_transcript_mb']:.1f}MB")
+    size_mb = transcript_stats.get("size_mb", 0.0)
+    red_mb = thresholds.get("red_transcript_mb", _EXTRA_BUDGET_DEFAULTS["red_transcript_mb"])
+    yellow_mb = thresholds.get("yellow_transcript_mb", _EXTRA_BUDGET_DEFAULTS["yellow_transcript_mb"])
+    if size_mb >= red_mb:
+        red_reasons.append(f"transcript={size_mb:.1f}MB >= {red_mb:.1f}MB")
+    elif size_mb >= yellow_mb:
+        yellow_reasons.append(f"transcript={size_mb:.1f}MB >= {yellow_mb:.1f}MB")
 
-    # Always honor compaction ceilings.
+    age_hours = transcript_stats.get("age_hours", 0.0)
+    red_age = thresholds.get("red_age_hours", 0.0)
+    yellow_age = thresholds.get("yellow_age_hours", 0.0)
+    if red_age > 0 and age_hours >= red_age:
+        red_reasons.append(f"age={age_hours:.1f}h >= {red_age:.1f}h")
+    elif yellow_age > 0 and age_hours >= yellow_age:
+        yellow_reasons.append(f"age={age_hours:.1f}h >= {yellow_age:.1f}h")
+
+    # Always honor compaction ceilings; compaction #1 hard-gates RED under default=1.
     comp = transcript_stats.get("compactions", 0.0)
-    if comp >= thresholds["red_compactions"]:
-        red_reasons.append(f"compactions={int(comp)} >= {int(thresholds['red_compactions'])}")
+    pcp_rot_comp = thresholds.get(
+        "pcp_rotation_compactions", _EXTRA_BUDGET_DEFAULTS["pcp_rotation_compactions"]
+    )
+    red_comp = thresholds.get("red_compactions", _EXTRA_BUDGET_DEFAULTS["red_compactions"])
+    eff_comp_limit = min(pcp_rot_comp, red_comp)
+    if comp >= eff_comp_limit:
+        red_reasons.append(
+            f"compactions={int(comp)} >= {int(eff_comp_limit)} [SHIFT_ROTATION_TRIGGER]"
+        )
 
     if red_reasons:
         return "red", red_reasons + yellow_reasons
     if yellow_reasons:
         return "yellow", yellow_reasons
+    if transcript_error:
+        return "unknown", ["transcript_unreadable_or_missing"]
     return "green", []
 
 
@@ -1433,6 +1459,7 @@ def _evaluate_shift(
         )
         has_any_telemetry = (
             bool(stats.get("has_transcript"))
+            or bool(stats.get("transcript_error"))
             or steps > 0
             or has_restrictive_persisted
         )
@@ -1444,10 +1471,13 @@ def _evaluate_shift(
         )
         persisted_compactions = _safe_nonneg_int(entry.get("compactions"))
         comp = max(int(stats["compactions"]), persisted_compactions)
-        limit = thresholds.get("pcp_rotation_compactions", 2.0)
-        if tier in ("L0", "L1") and comp >= limit and zone != "red":
+        limit = min(
+            thresholds.get("pcp_rotation_compactions", 1.0),
+            thresholds.get("red_compactions", 1.0),
+        )
+        if comp >= limit and zone != "red":
             zone = "red"
-            reasons.insert(0, f"compactions={comp} >= {int(limit)}")
+            reasons.insert(0, f"compactions={comp} >= {int(limit)} [SHIFT_ROTATION_TRIGGER]")
 
         curr_hash = _compute_thresholds_hash(thresholds)
         prev_hash = entry.get("shift_budgets_hash")
@@ -1470,8 +1500,8 @@ def _evaluate_shift(
                     zone = previous
                     reasons = entry.get("last_reasons") or [f"persisted_state={zone}"]
 
-        # Emit RED always, and re-emit YELLOW on every turn start once crossed until rotation.
-        emit = (zone == "red") or (turn_start and zone == "yellow")
+        # Emit RED always, and re-emit YELLOW/UNKNOWN on every turn start until resolved.
+        emit = (zone == "red") or (turn_start and zone in ("yellow", "unknown"))
         entry["level"] = zone
         entry["shift_budgets_hash"] = curr_hash
         _update_entry_telemetry(entry, eff_steps=steps, tstats=stats, zone=zone, reasons=reasons)
@@ -1635,12 +1665,28 @@ def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> 
     if not emit:
         return {}
 
-    tag = "RED — SHIFT ROTATION REQUIRED" if emit_level == "red" else "YELLOW — PREPARE SHIFT HANDOFF"
+    if emit_level == "red":
+        tag = "RED — SHIFT ROTATION REQUIRED [SHIFT_ROTATION_TRIGGER]"
+        guidance = (
+            "Finish your current atomic step, do NOT open brand-new multi-hour workstreams in this context, "
+            "and invoke `/shift-handoff` to produce a lossless `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` for Shift N+1."
+        )
+    elif emit_level == "unknown":
+        tag = "UNKNOWN — TELEMETRY UNAVAILABLE"
+        guidance = (
+            "Transcript telemetry is missing, unreadable, or failed to parse. "
+            "Do NOT assume GREEN; verify transcript health and session continuity before opening new work."
+        )
+    else:
+        tag = "YELLOW — PREPARE SHIFT HANDOFF"
+        guidance = (
+            "Finish your current atomic step, do NOT open brand-new multi-hour workstreams in this context, "
+            "and invoke `/shift-handoff` to produce a lossless `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` for Shift N+1."
+        )
     msg = (
         f"[FRACTALPUS SHIFT-STALENESS WATCHDOG: {tag}]\n"
         f"Triggered: level={caller_level}, {', '.join(reasons)}.\n"
-        "Finish your current atomic step, do NOT open brand-new multi-hour workstreams in this context, "
-        "and invoke `/shift-handoff` to produce a lossless `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` for Shift N+1."
+        f"{guidance}"
     )
     return {
         "injectSteps": [{"systemMessage": {"systemMessage": msg}}],

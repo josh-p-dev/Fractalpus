@@ -149,6 +149,14 @@ class RSILoopStateV1:
             "history": list(self.history),
         }
 
+    def to_recovery_snapshot(self) -> dict[str, Any]:
+        """Return a crash-safe recovery snapshot sealed with canonical SHA-384."""
+        from fractalpus.rsi.autonomous_loop_state_verifier import (
+            build_recovery_snapshot,
+        )
+
+        return build_recovery_snapshot(self)
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RSILoopStateV1:
         if not isinstance(data, Mapping):

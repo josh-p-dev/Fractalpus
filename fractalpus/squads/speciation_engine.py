@@ -77,6 +77,7 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
         ".ops",
+        ".worktrees",
         "node_modules",
         "__pycache__",
         "target",
@@ -499,9 +500,9 @@ def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
 
     if root.is_dir():
         for dirpath, dirnames, filenames in os.walk(root):
-            # Allow .github/workflows discovery while skipping .git/.ops/etc.
+            # Allow .github/workflows discovery while skipping .git/.ops/.worktrees/*.egg-info/etc.
             dirnames[:] = sorted(
-                d for d in dirnames if d not in _SKIP_DIRS
+                d for d in dirnames if d not in _SKIP_DIRS and not d.endswith(".egg-info")
             )
             cur = Path(dirpath)
             rel_dir = cur.relative_to(root)
@@ -550,10 +551,8 @@ def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
                     signals_set.add("win32_gh")
                     domain_files_mut.setdefault("_win32_gh", []).append(rel_path)
 
-                # Cloudflare Workers signals
-                if fname in ("wrangler.toml", "wrangler.jsonc") or _file_has_signal_token(
-                    rel_lower, _CLOUDFLARE_TOKENS
-                ):
+                # Cloudflare Workers signals (require real wrangler manifest)
+                if fname in ("wrangler.toml", "wrangler.json", "wrangler.jsonc"):
                     signals_set.add("cloudflare_workers")
                     domain_files_mut.setdefault("_cloudflare", []).append(rel_path)
 
@@ -562,21 +561,16 @@ def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
                     signals_set.add("security")
                     domain_files_mut.setdefault("_security", []).append(rel_path)
 
-                # Godot / GDScript signals
-                if (
-                    ext in (".gd", ".tscn", ".tres")
-                    or fname == "project.godot"
-                    or _file_has_signal_token(rel_lower, _GODOT_TOKENS)
+                # Godot / GDScript signals (require real Godot extension/manifest)
+                if ext in (".gd", ".tscn", ".tres", ".gdshader") or fname in (
+                    "project.godot",
+                    "export_presets.cfg",
                 ):
                     signals_set.add("godot_gdscript")
                     domain_files_mut.setdefault("_godot", []).append(rel_path)
 
-                # Blood native signals
-                if (
-                    ext == ".blood"
-                    or fname == "package.blood"
-                    or _file_has_signal_token(rel_lower, _BLOOD_TOKENS)
-                ):
+                # Blood native signals (require real .blood extension/manifest)
+                if ext == ".blood" or fname in ("package.blood", "blood.toml"):
                     signals_set.add("blood_native")
                     domain_files_mut.setdefault("_blood", []).append(rel_path)
 
@@ -1847,6 +1841,15 @@ def resolve_squad_for_task(
         repo_root=root,
     )
     squads = store.load_squads_jsonl()
+    if not squads:
+        return None
+    from fractalpus.specialization.squads import is_squad_compatible_with_repo
+
+    squads = [
+        s
+        for s in squads
+        if is_squad_compatible_with_repo(s.squad_id, root)
+    ]
     if not squads:
         return None
 

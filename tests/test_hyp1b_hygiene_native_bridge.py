@@ -264,3 +264,37 @@ def test_cli_native_hygiene_json_contract(tmp_path: Path, capsys: Any) -> None:
     assert rc_leak == 1
     assert parsed_leak["ok"] is False
     assert len(parsed_leak["findings"]) == 1
+
+
+def test_commands_live_entrypoint_dispatches_native_hygiene(
+    tmp_path: Path, capsys: Any
+) -> None:
+    from fractalpus import commands
+
+    clean_dir = tmp_path / "clean_live"
+    clean_dir.mkdir()
+    (clean_dir / "module.py").write_text("ANSWER = 42\n", encoding="utf-8")
+
+    commands.discover_commands()
+    spec = commands.get_command_spec("native-hygiene")
+    assert spec is not None
+    assert spec.name == "native-hygiene"
+    assert spec.group == "native"
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    sub = parser.add_subparsers(dest="command")
+    commands.register_all_commands(sub)
+
+    args = parser.parse_args(["native-hygiene", "--path", str(clean_dir), "--json"])
+    with patch.object(bridge, "locate_fractalpus_native", return_value=None):
+        rc = args.func(args)
+
+    parsed = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert REQUIRED_KEYS.issubset(parsed.keys())
+    assert parsed["ok"] is True
+    assert parsed["used_native"] is False
+    assert parsed["fallback_reason"] == "binary_absent"
+    assert parsed["scanned_count"] == 1
+    assert parsed["findings"] == []
+

@@ -219,6 +219,7 @@ from fractalpus.runtime.host_smoothness_governor import (
 DEFAULT_LAUNCH_CPU_THRESHOLD_PCT: float = 80.0
 DEFAULT_LAUNCH_RAM_THRESHOLD_PCT: float = 82.0
 DEFAULT_LAUNCH_HEADROOM_TIMEOUT_S: float = 30.0
+DEFAULT_LAUNCH_ONE_HEADROOM_TIMEOUT_S: float = 0.75
 
 _DISABLE_HEADROOM_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
@@ -231,10 +232,13 @@ def _admit_launch_headroom(
     timeout_seconds: float | None = DEFAULT_LAUNCH_HEADROOM_TIMEOUT_S,
     cpu_threshold_pct: float = DEFAULT_LAUNCH_CPU_THRESHOLD_PCT,
     ram_threshold_pct: float = DEFAULT_LAUNCH_RAM_THRESHOLD_PCT,
+    dry_run: bool = False,
 ) -> AdmissionDecision | None:
     """Gate bus launches on live OS CPU/RAM headroom (default-ON, zero slot caps)."""
     injected = governor is not None or sampler is not None
     if not injected:
+        if dry_run:
+            return None
         raw_disable = os.environ.get("FRACTALPUS_DISABLE_HEADROOM_ADMISSION", "").strip().lower()
         if raw_disable in _DISABLE_HEADROOM_TRUTHY:
             return None
@@ -508,18 +512,54 @@ def cmd_launch_one(
     sampler: Callable[[], HeadroomSnapshot] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ):
-    _admit_launch_headroom(governor=governor, sampler=sampler, sleep_fn=sleep_fn)
+    t_total = time.perf_counter()
+    phase_timings_ms: dict[str, float] = {}
+    is_dry_run = bool(getattr(args, "dry_run", False))
+    injected = governor is not None or sampler is not None
+    eff_headroom_timeout = (
+        DEFAULT_LAUNCH_HEADROOM_TIMEOUT_S if injected else DEFAULT_LAUNCH_ONE_HEADROOM_TIMEOUT_S
+    )
+
+    t0 = time.perf_counter()
+    _admit_launch_headroom(
+        governor=governor,
+        sampler=sampler,
+        sleep_fn=sleep_fn,
+        timeout_seconds=eff_headroom_timeout,
+        dry_run=is_dry_run,
+    )
+    phase_timings_ms["headroom_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
     _run_launch_smartscript_and_s2_hooks(args)
+    phase_timings_ms["hooks_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    try:
+        args._launch_phase_timings_ms = phase_timings_ms
+        args._launch_start_perf = t_total
+    except Exception:  # noqa: BLE001 - allow frozen/immutable args namespaces
+        pass
+
+    t0 = time.perf_counter()
     result = _cmd_launch_one_runner(args)
+    phase_timings_ms["runner_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
     event_id = _record_bus_state_event_safe(
         "launch_one",
         conversation_id=str(getattr(args, "conversation_id", "") or "").strip(),
         slot=str(getattr(args, "slot", "") or "").strip(),
-        payload={"dry_run": bool(getattr(args, "dry_run", False))},
+        payload={"dry_run": is_dry_run, "phase_timings_ms": dict(phase_timings_ms)},
         ops_dir=getattr(args, "ops_dir", None),
     )
+    phase_timings_ms["state_store_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    phase_timings_ms["total_ms"] = round((time.perf_counter() - t_total) * 1000.0, 2)
+
     if isinstance(result, dict):
         result = _propagate_result_overlay_id(result, args)
+        merged_timings = dict(result.get("phase_timings_ms") or {})
+        merged_timings.update(phase_timings_ms)
+        result = {**result, "phase_timings_ms": merged_timings}
         if event_id is not None:
             result = {**result, "state_store_event_id": event_id}
     return result
@@ -536,6 +576,7 @@ def register_launch_commands(subparsers, org_bus_mod=None):
 __all__ = [
     "DEFAULT_LAUNCH_CPU_THRESHOLD_PCT",
     "DEFAULT_LAUNCH_HEADROOM_TIMEOUT_S",
+    "DEFAULT_LAUNCH_ONE_HEADROOM_TIMEOUT_S",
     "DEFAULT_LAUNCH_RAM_THRESHOLD_PCT",
     "_admit_launch_headroom",
     "_append_push_closeout_mandate",

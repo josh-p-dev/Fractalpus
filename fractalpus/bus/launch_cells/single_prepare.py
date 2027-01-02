@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import sys
+import time
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
@@ -51,6 +52,8 @@ def prepare_launch_one_context(
 
     Returns a context dict, or ``{"exit_code": int}`` on early exit (e.g. disk guard block).
     """
+    t_prepare_start = time.perf_counter()
+    phase_timings_ms: dict[str, float] = {}
     lf = _lf()
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
     raw_slot_in = str(getattr(args, "slot", "") or "").strip()
@@ -78,12 +81,14 @@ def prepare_launch_one_context(
             raise ValueError("Missing --title: pass --title \"<summary>\" (or --level L0 to default from --goal).")
 
     pool_disabled = lf._is_worktree_pool_disabled(args)
+    t0 = time.perf_counter()
     lane_pool_plan = lf._resolve_lane_worktree_pool(
         resolved_cwd or pathlib.Path.cwd(),
         slot=str(getattr(args, "slot", "") or "default"),
         execution_id=str(getattr(args, "wave_id", "") or "") or str(getattr(args, "slot", "") or ""),
         disabled=pool_disabled,
     )
+    phase_timings_ms["worktree_pool_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     worktree_pool_meta = lf._extract_worktree_pool_metadata(lane_pool_plan)
     sniper_worktree: dict[str, Any] | None = None
     if (
@@ -91,38 +96,12 @@ def prepare_launch_one_context(
         and lane_pool_plan is None
         and not bool(getattr(args, "no_worktree", False))
     ):
+        t0 = time.perf_counter()
         sniper_worktree = lf._provision_sniper_worktree(
             resolved_cwd or pathlib.Path.cwd(),
             slot=str(getattr(args, "slot", "") or "sniper"),
         )
-    dg_ok, _ = lf._enforce_prelaunch_disk_guard(
-        [resolved_cwd, getattr(args, "output_dir", "") or None, pathlib.Path.cwd()],
-        warn_gb=getattr(args, "disk_warn_gb", None),
-        block_gb=getattr(args, "disk_block_gb", None),
-        ignore_disk_guard=bool(getattr(args, "ignore_disk_guard", False)),
-        worktree_pool_plan=lane_pool_plan,
-        disable_worktree_pool=pool_disabled,
-        repo_root=resolved_cwd,
-        org_bus_mod=ob,
-    )
-    if not dg_ok:
-        lf._emit_bus_decision_effect(
-            action="cmd_launch_one",
-            consumer_id="org_bus.single_launch_consumer",
-            activation_mechanism="fractalpus.bus.launch:cmd_launch_one",
-            before=f"slot:{args.slot}:pending",
-            after="blocked:disk_guard",
-            receipt_id=f"launch_one:{args.slot}:disk_guard",
-            effective=False,
-            ops_dir=(resolved_cwd / ".ops") if resolved_cwd else None,
-            detail={"slot": str(args.slot), "reason": "disk_guard_block"},
-        )
-        return {"exit_code": 2}
-    if isinstance(lane_pool_plan, dict) and lane_pool_plan.get("spilled_over") is True:
-        lf._emit_worktree_pool_spillover_notice(
-            lane_pool_plan,
-            repo_root=resolved_cwd or pathlib.Path.cwd(),
-        )
+        phase_timings_ms["sniper_worktree_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
     cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
     allow_unverified_parent = bool(getattr(args, "allow_unverified_parent", False))
@@ -139,9 +118,14 @@ def prepare_launch_one_context(
         )
         if not ok_p:
             print(err_p, file=sys.stderr, flush=True)
-            return {"exit_code": 2}
+            phase_timings_ms["prepare_total_ms"] = round((time.perf_counter() - t_prepare_start) * 1000.0, 2)
+            return {"exit_code": 2, "phase_timings_ms": phase_timings_ms}
 
+    # Resolve output dir early so disk_guard can run concurrently with brief/scope/routing stages.
+    t0 = time.perf_counter()
     proj_id = ob.resolve_project_id(getattr(args, "project_id", ""), cwd=resolved_cwd)
+    phase_timings_ms["resolve_project_id_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    t0 = time.perf_counter()
     out_dir, _done_sentinel_str = ob._validate_and_resolve_output_dir(
         str(getattr(args, "output_dir", "") or ""),
         slot=args.slot,
@@ -149,6 +133,7 @@ def prepare_launch_one_context(
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
     )
     out_dir.mkdir(parents=True, exist_ok=True)
+    phase_timings_ms["output_dir_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     brief_file_str = str(getattr(args, "brief_file", "") or "").strip()
     handoff_from_cid = str(getattr(args, "handoff_from_cid", "") or "").strip()
     if not brief_file_str and not handoff_from_cid:
@@ -214,26 +199,6 @@ def prepare_launch_one_context(
             hint="Use repo-relative POSIX globs (no absolute paths or '..').",
         ) from exc
 
-    if is_sniper:
-        if isinstance(sniper_worktree, dict) and sniper_worktree.get("worktree_path"):
-            sniper_scope_root = pathlib.Path(sniper_worktree["worktree_path"])
-        else:
-            sniper_scope_root = resolved_cwd or pathlib.Path.cwd()
-        sniper_files = ob.validate_sniper_scope(
-            list(getattr(args, "sniper_file", None) or []),
-            cwd=sniper_scope_root,
-        )
-        try:
-            sniper_files = _validate_sniper_paths_allow_new(sniper_files, sniper_scope_root)
-        except ValueError as exc:
-            raise ob.BusUserError(
-                str(exc),
-                hint="Use repo-relative file paths under the active sniper repo/worktree root.",
-            ) from exc
-        for sf in sniper_files:
-            if sf.lower() not in {g.lower() for g in owned_globs}:
-                owned_globs.append(sf)
-
     raw_pcp_level = args.level or ("L3" if is_sniper else inferred_lvl)
     norm_bus_lvl = ob.normalize_bus_level(raw_pcp_level)
     pcp_level = ob._format_level_display(norm_bus_lvl)
@@ -250,7 +215,8 @@ def prepare_launch_one_context(
             file=sys.stderr,
             flush=True,
         )
-        return {"exit_code": 2}
+        phase_timings_ms["prepare_total_ms"] = round((time.perf_counter() - t_prepare_start) * 1000.0, 2)
+        return {"exit_code": 2, "phase_timings_ms": phase_timings_ms}
     if args.allow_l0_model and norm_bus_lvl != "l0":
         raise ValueError("Invalid --allow-l0-model: only allowed for L0 shift rotations; pass --level L0 or omit --allow-l0-model.")
     raw_goal_arg = getattr(args, "goal", None)
@@ -258,57 +224,17 @@ def prepare_launch_one_context(
         raise ValueError("Invalid --goal: only allowed for L0 conversations; pass --level L0 or omit --goal.")
 
     if bool(getattr(args, "auto_role_layer", False)):
+        t0 = time.perf_counter()
         brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
-    cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
-    cap_header = compact_capability_hints_header(cap_header)
-    if cap_header:
-        brief_text = lf.prepend_preserving_leading_slash_command(cap_header, brief_text)
-    is_coord_one = lf._is_coordinator_lane(norm_bus_lvl, pcp_role)
-    if not is_coord_one:
-        scar_block = ob.format_scars_for_launch(
-            resolved_cwd or pathlib.Path.cwd(),
-            owned_globs=owned_globs,
-            tags=tags,
-        )
-        if scar_block:
-            brief_text = f"{brief_text}\n\n{scar_block}\n"
-    if is_sniper:
-        brief_text = (
-            f"{brief_text}\n\n"
-            "IMPORTANT (sniper closeout): Record your exact `conversation_id` in `DONE.json`.\n"
-        )
-    rsi_root = resolved_cwd or pathlib.Path.cwd()
-    capsule_inj = ob._load_verified_capsule_injection(
-        ops_dir=rsi_root / ".ops",
-        repo_root=rsi_root,
-        scope_id=str(getattr(args, "slot", "") or ""),
-    )
-    if capsule_inj:
-        brief_text = lf.prepend_preserving_leading_slash_command(capsule_inj, brief_text)
-    pre_rsi_brief = brief_text
-    brief_text = ob._enrich_brief_with_rsi(
-        repo_root=rsi_root,
-        ops_dir=rsi_root / ".ops",
-        slot=args.slot,
-        level=pcp_level,
-        role=pcp_role,
-        owned_globs=owned_globs,
-        tags=tags,
-        brief_text=brief_text,
-        wave_id=str(getattr(args, "wave_id", "") or "") or None,
-    )
-    brief_text = lf.preserve_leading_slash_command_across(pre_rsi_brief, brief_text)
-    one_parent_cid = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
-    if isinstance(lane_pool_plan, dict) and lane_pool_plan:
-        pool_brief = lf._format_lane_pool_brief_section(lane_pool_plan) + "\n" + lf._worker_setup(lane_pool_plan)
-        if pool_brief:
-            brief_text = f"{brief_text.rstrip()}\n\n{pool_brief}\n"
-    elif isinstance(sniper_worktree, dict) and sniper_worktree:
-        sniper_wt_brief = lf._format_lane_pool_brief_section(sniper_worktree) + "\n" + lf._worker_setup(sniper_worktree)
-        if sniper_wt_brief:
-            brief_text = f"{brief_text.rstrip()}\n\n{sniper_wt_brief}\n"
-    brief_text = lf._append_push_closeout_mandate(brief_text, parent_cid=one_parent_cid)
+        phase_timings_ms["dry_role_prompt_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
+    is_coord_one = lf._is_coordinator_lane(norm_bus_lvl, pcp_role)
+    rsi_root = resolved_cwd or pathlib.Path.cwd()
+    sniper_scope_root = (
+        pathlib.Path(sniper_worktree["worktree_path"])
+        if (isinstance(sniper_worktree, dict) and sniper_worktree.get("worktree_path"))
+        else rsi_root
+    )
     parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
     standalone_issue = str(getattr(args, "standalone_issue", "") or "").strip()
     raw_epic = str(args.epic or "").strip()
@@ -320,25 +246,58 @@ def prepare_launch_one_context(
     epic_val = raw_epic or parent_issue_val or standalone_issue
     is_l3 = norm_bus_lvl == "l3"
     is_no_gh = bool(getattr(args, "no_gh_issue", False) or ((not is_l3) and parent_issue_val and not raw_issue))
-
     explicit_one_model = str(args.model or "").strip()
-    route_exec = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="bus-route-model")
-    route_future = route_exec.submit(
-        lf._route_launch_model,
-        ob,
-        pcp_level,
-        pcp_role,
-        explicit=explicit_one_model,
-        tags=tags,
-        cwd=resolved_cwd,
-        title=str(getattr(args, "title", "") or ""),
-        brief_text=brief_text,
-        owned_globs=list(getattr(args, "owned_glob", None) or []),
-        slot=args.slot,
-        epic=epic_val,
-    )
     is_hotfix = bool(getattr(args, "hotfix", False))
-    try:
+    is_dry_run = bool(getattr(args, "dry_run", False))
+
+    # Run independent prepare stages concurrently instead of serially.
+    # This overlaps disk_guard, sniper_scope, cap_header, scars, capsule, and model routing.
+    def _timed_call(key: str, fn: Any) -> Any:
+        st = time.perf_counter()
+        try:
+            return fn()
+        finally:
+            phase_timings_ms[key] = round((time.perf_counter() - st) * 1000.0, 2)
+
+    def _run_disk_guard() -> tuple[bool, Any]:
+        return lf._enforce_prelaunch_disk_guard(
+            [resolved_cwd, getattr(args, "output_dir", "") or None, pathlib.Path.cwd()],
+            warn_gb=getattr(args, "disk_warn_gb", None),
+            block_gb=getattr(args, "disk_block_gb", None),
+            ignore_disk_guard=bool(getattr(args, "ignore_disk_guard", False)),
+            worktree_pool_plan=lane_pool_plan,
+            disable_worktree_pool=pool_disabled,
+            repo_root=resolved_cwd,
+            org_bus_mod=ob,
+        )
+
+    def _run_sniper_scope() -> list[str]:
+        raw_sf = ob.validate_sniper_scope(
+            list(getattr(args, "sniper_file", None) or []),
+            cwd=sniper_scope_root,
+        )
+        try:
+            return _validate_sniper_paths_allow_new(raw_sf, sniper_scope_root)
+        except ValueError as exc:
+            raise ob.BusUserError(
+                str(exc),
+                hint="Use repo-relative file paths under the active sniper repo/worktree root.",
+            ) from exc
+
+    def _resolve_dry_run_model() -> tuple[str, dict[str, Any]]:
+        if explicit_one_model:
+            return explicit_one_model, {"routing_engine": "explicit_dry_run"}
+        from fractalpus.config_loader import load_config, resolve_model
+
+        cfg = load_config(resolved_cwd)
+        tier_key = norm_bus_lvl if norm_bus_lvl in ("l0", "l1", "l2", "l3") else "worker"
+        local_model = str(resolve_model(tier_key, cfg=cfg) or "").strip()
+        return local_model, {"routing_engine": "dry_run_local_config", "tier": tier_key}
+
+    # In dry_run mode, avoid GIL thrashing and remote Jev calls by resolving
+    # lightweight checks directly on the main thread and using local config routing.
+    if is_dry_run:
+        t0_gh = time.perf_counter()
         ob._enforce_gh_issue_binding(
             slot=args.slot,
             level=pcp_level,
@@ -357,15 +316,211 @@ def prepare_launch_one_context(
             allow_peer_takeover=bool(args.allow_peer_takeover),
             cwd=resolved_cwd,
         )
-    except BaseException:
-        route_future.cancel()
-        route_exec.shutdown(wait=False, cancel_futures=True)
-        raise
+        phase_timings_ms["gh_binding_ms"] = round((time.perf_counter() - t0_gh) * 1000.0, 2)
 
-    try:
-        resolved_model, launch_dispatch_policy = route_future.result()
-    finally:
-        route_exec.shutdown(wait=False, cancel_futures=True)
+        dg_ok, _ = _timed_call("disk_guard_ms", _run_disk_guard)
+        if not dg_ok:
+            lf._emit_bus_decision_effect(
+                action="cmd_launch_one",
+                consumer_id="org_bus.single_launch_consumer",
+                activation_mechanism="fractalpus.bus.launch:cmd_launch_one",
+                before=f"slot:{args.slot}:pending",
+                after="blocked:disk_guard",
+                receipt_id=f"launch_one:{args.slot}:disk_guard",
+                effective=False,
+                ops_dir=(resolved_cwd / ".ops") if resolved_cwd else None,
+                detail={"slot": str(args.slot), "reason": "disk_guard_block"},
+            )
+            phase_timings_ms["prepare_total_ms"] = round((time.perf_counter() - t_prepare_start) * 1000.0, 2)
+            return {"exit_code": 2, "phase_timings_ms": phase_timings_ms}
+
+        if isinstance(lane_pool_plan, dict) and lane_pool_plan.get("spilled_over") is True:
+            lf._emit_worktree_pool_spillover_notice(
+                lane_pool_plan,
+                repo_root=resolved_cwd or pathlib.Path.cwd(),
+            )
+        if is_sniper:
+            sniper_files = _timed_call("sniper_scope_ms", _run_sniper_scope)
+            for sf in sniper_files:
+                if sf.lower() not in {g.lower() for g in owned_globs}:
+                    owned_globs.append(sf)
+        if not is_coord_one:
+            scar_block = _timed_call(
+                "scars_ms",
+                lambda: ob.format_scars_for_launch(
+                    rsi_root,
+                    owned_globs=owned_globs,
+                    tags=tags,
+                ),
+            )
+            if scar_block:
+                brief_text = f"{brief_text}\n\n{scar_block}\n"
+        if is_sniper:
+            brief_text = (
+                f"{brief_text}\n\n"
+                "IMPORTANT (sniper closeout): Record your exact `conversation_id` in `DONE.json`.\n"
+            )
+        capsule_inj = ""
+        phase_timings_ms["capsule_ms"] = 0.0
+        phase_timings_ms["cap_header_ms"] = 0.0
+        resolved_model, launch_dispatch_policy = _timed_call("route_model_ms", _resolve_dry_run_model)
+    else:
+        prep_exec = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="bus-prepare")
+        try:
+            disk_guard_future = prep_exec.submit(_timed_call, "disk_guard_ms", _run_disk_guard)
+            cap_header_future = prep_exec.submit(
+                _timed_call,
+                "cap_header_ms",
+                lambda: ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500]),
+            )
+            capsule_future = prep_exec.submit(
+                _timed_call,
+                "capsule_ms",
+                lambda: ob._load_verified_capsule_injection(
+                    ops_dir=rsi_root / ".ops",
+                    repo_root=rsi_root,
+                    scope_id=str(getattr(args, "slot", "") or ""),
+                ),
+            )
+            sniper_future = (
+                prep_exec.submit(_timed_call, "sniper_scope_ms", _run_sniper_scope)
+                if is_sniper
+                else None
+            )
+            route_future = prep_exec.submit(
+                _timed_call,
+                "route_model_ms",
+                lambda: lf._route_launch_model(
+                    ob,
+                    pcp_level,
+                    pcp_role,
+                    explicit=explicit_one_model,
+                    tags=tags,
+                    cwd=resolved_cwd,
+                    title=str(getattr(args, "title", "") or ""),
+                    brief_text=brief_text,
+                    owned_globs=list(getattr(args, "owned_glob", None) or []),
+                    slot=args.slot,
+                    epic=epic_val,
+                ),
+            )
+
+            # Check GH binding & peer swarm fairness on the main thread while pool runs.
+            t0_gh = time.perf_counter()
+            ob._enforce_gh_issue_binding(
+                slot=args.slot,
+                level=pcp_level,
+                epic_issue=epic_val,
+                ticket_issue=raw_issue,
+                parent_issue=parent_issue_val,
+                no_gh_issue=is_no_gh,
+                hotfix=is_hotfix,
+                cwd=resolved_cwd,
+            )
+            ob._enforce_peer_swarm_fairness(
+                slot=args.slot,
+                level=pcp_level,
+                ticket_issue=raw_issue,
+                no_gh_issue=is_no_gh,
+                allow_peer_takeover=bool(args.allow_peer_takeover),
+                cwd=resolved_cwd,
+            )
+            phase_timings_ms["gh_binding_ms"] = round((time.perf_counter() - t0_gh) * 1000.0, 2)
+
+            dg_ok, _ = disk_guard_future.result()
+            if not dg_ok:
+                for fut in (cap_header_future, capsule_future, sniper_future, route_future):
+                    if fut is not None:
+                        fut.cancel()
+                lf._emit_bus_decision_effect(
+                    action="cmd_launch_one",
+                    consumer_id="org_bus.single_launch_consumer",
+                    activation_mechanism="fractalpus.bus.launch:cmd_launch_one",
+                    before=f"slot:{args.slot}:pending",
+                    after="blocked:disk_guard",
+                    receipt_id=f"launch_one:{args.slot}:disk_guard",
+                    effective=False,
+                    ops_dir=(resolved_cwd / ".ops") if resolved_cwd else None,
+                    detail={"slot": str(args.slot), "reason": "disk_guard_block"},
+                )
+                phase_timings_ms["prepare_total_ms"] = round((time.perf_counter() - t_prepare_start) * 1000.0, 2)
+                return {"exit_code": 2, "phase_timings_ms": phase_timings_ms}
+
+            if isinstance(lane_pool_plan, dict) and lane_pool_plan.get("spilled_over") is True:
+                lf._emit_worktree_pool_spillover_notice(
+                    lane_pool_plan,
+                    repo_root=resolved_cwd or pathlib.Path.cwd(),
+                )
+
+            if sniper_future is not None:
+                sniper_files = sniper_future.result()
+                for sf in sniper_files:
+                    if sf.lower() not in {g.lower() for g in owned_globs}:
+                        owned_globs.append(sf)
+
+            scar_future = (
+                prep_exec.submit(
+                    _timed_call,
+                    "scars_ms",
+                    lambda: ob.format_scars_for_launch(
+                        rsi_root,
+                        owned_globs=owned_globs,
+                        tags=tags,
+                    ),
+                )
+                if not is_coord_one
+                else None
+            )
+
+            cap_header = compact_capability_hints_header(cap_header_future.result())
+            if cap_header:
+                brief_text = lf.prepend_preserving_leading_slash_command(cap_header, brief_text)
+            if scar_future is not None:
+                scar_block = scar_future.result()
+                if scar_block:
+                    brief_text = f"{brief_text}\n\n{scar_block}\n"
+            if is_sniper:
+                brief_text = (
+                    f"{brief_text}\n\n"
+                    "IMPORTANT (sniper closeout): Record your exact `conversation_id` in `DONE.json`.\n"
+                )
+            capsule_inj = str(capsule_future.result() or "")
+            if capsule_inj:
+                brief_text = lf.prepend_preserving_leading_slash_command(capsule_inj, brief_text)
+
+            resolved_model, launch_dispatch_policy = route_future.result()
+        except BaseException:
+            prep_exec.shutdown(wait=False, cancel_futures=True)
+            raise
+        finally:
+            prep_exec.shutdown(wait=False, cancel_futures=True)
+
+    pre_rsi_brief = brief_text
+    t0 = time.perf_counter()
+    brief_text = ob._enrich_brief_with_rsi(
+        repo_root=rsi_root,
+        ops_dir=rsi_root / ".ops",
+        slot=args.slot,
+        level=pcp_level,
+        role=pcp_role,
+        owned_globs=owned_globs,
+        tags=tags,
+        brief_text=brief_text,
+        wave_id=str(getattr(args, "wave_id", "") or "") or None,
+    )
+    phase_timings_ms["rsi_enrich_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    brief_text = lf.preserve_leading_slash_command_across(pre_rsi_brief, brief_text)
+    one_parent_cid = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
+    if isinstance(lane_pool_plan, dict) and lane_pool_plan:
+        pool_brief = lf._format_lane_pool_brief_section(lane_pool_plan) + "\n" + lf._worker_setup(lane_pool_plan)
+        if pool_brief:
+            brief_text = f"{brief_text.rstrip()}\n\n{pool_brief}\n"
+    elif isinstance(sniper_worktree, dict) and sniper_worktree:
+        sniper_wt_brief = lf._format_lane_pool_brief_section(sniper_worktree) + "\n" + lf._worker_setup(sniper_worktree)
+        if sniper_wt_brief:
+            brief_text = f"{brief_text.rstrip()}\n\n{sniper_wt_brief}\n"
+    brief_text = lf._append_push_closeout_mandate(brief_text, parent_cid=one_parent_cid)
+
     if not str(resolved_model or "").strip():
         from fractalpus.config_loader import load_config, resolve_model
 
@@ -391,6 +546,7 @@ def prepare_launch_one_context(
             file=sys.stderr,
         )
 
+    phase_timings_ms["prepare_total_ms"] = round((time.perf_counter() - t_prepare_start) * 1000.0, 2)
     return {
         "resolved_cwd": resolved_cwd,
         "lane_pool_plan": lane_pool_plan,
@@ -399,6 +555,8 @@ def prepare_launch_one_context(
         "proj_id": proj_id,
         "out_dir": out_dir,
         "brief_text": brief_text,
+        "preloaded_capsule_injection": capsule_inj,
+        "phase_timings_ms": phase_timings_ms,
         "handoff_from_cid": handoff_from_cid,
         "handoff_synthesis_summary": handoff_synthesis_summary,
         "tags": tags,

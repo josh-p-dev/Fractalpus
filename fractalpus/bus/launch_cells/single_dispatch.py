@@ -6,6 +6,7 @@ import copy
 import json
 import pathlib
 import sys
+import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -115,6 +116,8 @@ def dispatch_launch_one_lane(
     budget_ops_dir: pathlib.Path,
 ) -> dict[str, Any]:
     """Run parallel pre-dispatch stages, bind context, reserve budget, dispatch RPC, commit rec."""
+    t_dispatch_start = time.perf_counter()
+    dispatch_timings_ms: dict[str, float] = {}
     lf = _lf()
     proj_id = ctx["proj_id"]
     out_dir = ctx["out_dir"]
@@ -196,43 +199,48 @@ def dispatch_launch_one_lane(
             )
             no_jev_flag = bool(getattr(args, "no_jev", False))
             sniper_skip_jev = is_sniper and not explicit_jev_override
+            is_dry_run_disp = bool(getattr(args, "dry_run", False))
 
-            def _stage_bridge() -> Any:
-                bridge = ob._make_stigmergic_bridge(
-                    budget_ops_dir,
-                    repo_id=proj_id or "fractalpus",
-                    use_jev=(not is_coord_one) and (not no_jev_flag) and (not sniper_skip_jev),
-                )
-                if bridge is None:
-                    return None
-                try:
-                    return bridge.pre_launch_route_and_claim(
-                        {
-                            "slot": args.slot,
-                            "level": pcp_level,
-                            "role": pcp_role,
-                            "model": resolved_model,
-                            "owned_globs": owned_globs,
-                            "tags": tags,
-                        },
-                        task_key=str(args.slot),
+            if not is_dry_run_disp:
+                def _stage_bridge() -> Any:
+                    bridge = ob._make_stigmergic_bridge(
+                        budget_ops_dir,
+                        repo_id=proj_id or "fractalpus",
+                        use_jev=(not is_coord_one) and (not no_jev_flag) and (not sniper_skip_jev),
                     )
-                except BaseException as exc:
-                    if ob._is_budget_or_leakage_error(exc):
-                        raise
-                    print(
-                        f"[stigmergic-bridge] warn: pre_launch_route_and_claim failed ({exc})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    return None
+                    if bridge is None:
+                        return None
+                    try:
+                        return bridge.pre_launch_route_and_claim(
+                            {
+                                "slot": args.slot,
+                                "level": pcp_level,
+                                "role": pcp_role,
+                                "model": resolved_model,
+                                "owned_globs": owned_globs,
+                                "tags": tags,
+                            },
+                            task_key=str(args.slot),
+                        )
+                    except BaseException as exc:
+                        if ob._is_budget_or_leakage_error(exc):
+                            raise
+                        print(
+                            f"[stigmergic-bridge] warn: pre_launch_route_and_claim failed ({exc})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        return None
 
-            pre_stages_one["bridge"] = _stage_bridge
+                pre_stages_one["bridge"] = _stage_bridge
 
             skip_auto_spec_one = (
-                is_coord_one
-                and not getattr(args, "squad_id", "")
-                and not getattr(args, "overlay", None)
+                is_dry_run_disp
+                or (
+                    is_coord_one
+                    and not getattr(args, "squad_id", "")
+                    and not getattr(args, "overlay", None)
+                )
             )
             if callable(spec_fn_one) and not skip_auto_spec_one:
                 def _stage_spec() -> dict[str, Any]:
@@ -258,13 +266,16 @@ def dispatch_launch_one_lane(
 
                 pre_stages_one["specialization"] = _stage_spec
 
+            t_pre = time.perf_counter()
             pre_res_one, _pre_tel_one = lf._run_pre_dispatch_stages_parallel(
                 pre_stages_one,
                 fatal_predicate=ob._is_budget_or_leakage_error,
             )
+            dispatch_timings_ms["pre_stages_ms"] = round((time.perf_counter() - t_pre) * 1000.0, 2)
             bridge_result = pre_res_one.get("bridge")
             raw_spec_one = pre_res_one.get("specialization")
             pre_spec_one = raw_spec_one if isinstance(raw_spec_one, dict) else {}
+            t_bind = time.perf_counter()
             dispatched_prompt, pre_dispatch_binding, pre_effective_overlay, pre_auto_overlay_id = (
                 lf._bind_pre_dispatch_context(
                     ob,
@@ -290,8 +301,11 @@ def dispatch_launch_one_lane(
                     specialist_id=str(pre_spec_one.get("specialist_id") or getattr(args, "specialist_id", "") or ""),
                     epic_issue=epic_val,
                     ticket_issue=raw_issue,
+                    preloaded_capsule_injection=ctx.get("preloaded_capsule_injection"),
+                    dry_run=bool(getattr(args, "dry_run", False)),
                 )
             )
+            dispatch_timings_ms["context_binding_ms"] = round((time.perf_counter() - t_bind) * 1000.0, 2)
             if norm_bus_lvl == "l0":
                 dispatched_prompt, _ = lf.apply_l0_goal_prompt(
                     dispatched_prompt,
@@ -303,11 +317,13 @@ def dispatch_launch_one_lane(
                     configured_l0_model=resolved_model,
                 )
             brief_text = dispatched_prompt
+            t_bres = time.perf_counter()
             active_ledger, budget_handle = ob.budget_reserve_launch(
                 args.slot,
                 ops_runtime_dir=budget_ops_dir,
                 ledger=budget_ledger,
             )
+            dispatch_timings_ms["budget_reserve_ms"] = round((time.perf_counter() - t_bres) * 1000.0, 2)
             if active_ledger is not None and active_ledger is not budget_ledger:
                 budget_ledger = active_ledger
             cold_start_card: dict[str, Any] = {
@@ -331,6 +347,7 @@ def dispatch_launch_one_lane(
                 cold_start_card["worktree_path"] = str(sniper_worktree["worktree_path"])
                 if sniper_worktree.get("branch"):
                     cold_start_card["branch"] = str(sniper_worktree["branch"])
+            t_rpc = time.perf_counter()
             conv, used_model = lf._dispatch_lane(
                 ob,
                 lane_pool_plan,
@@ -350,6 +367,7 @@ def dispatch_launch_one_lane(
                     else None
                 ),
             )
+            dispatch_timings_ms["rpc_dispatch_ms"] = round((time.perf_counter() - t_rpc) * 1000.0, 2)
             cid = conv.get("id")
             if not cid:
                 raise RuntimeError(f"CreateConversation returned no id: {conv}")
@@ -468,6 +486,7 @@ def dispatch_launch_one_lane(
             rec=rec,
         )
 
+    dispatch_timings_ms["dispatch_total_ms"] = round((time.perf_counter() - t_dispatch_start) * 1000.0, 2)
     return {
         "cid": cid,
         "used_model": used_model,
@@ -479,4 +498,5 @@ def dispatch_launch_one_lane(
         "pre_effective_overlay": pre_effective_overlay,
         "pre_auto_overlay_id": pre_auto_overlay_id,
         "pre_spec_one": pre_spec_one,
+        "phase_timings_ms": dispatch_timings_ms,
     }

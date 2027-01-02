@@ -13,6 +13,8 @@ import os
 import pathlib
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -93,6 +95,12 @@ from fractalpus.bus.retire_cells.outcome_hooks import (
     _record_active_bai_and_specialist_memory_on_retire,
 )
 from fractalpus.bus.retire_cells.post_retire import run_post_retire_hooks
+from fractalpus.bus.retire_cells.post_retire_stages import (
+    _load_prior_costs,
+    _run_amortized_rsi_closeout,
+    _run_post_retire_tail_hooks,
+    _settle_and_record_single_cid,
+)
 from fractalpus.bus.retire_cells.targets import (
     _extract_confirmed_retired_cids,
     _is_root_retired,
@@ -630,6 +638,330 @@ def _run_retire_smartscript_and_s2_hooks(
     return summary
 
 
+_DEFERRED_SWEEP_LOCK = threading.Lock()
+_DEFERRED_SWEEP_THREADS: list[threading.Thread] = []
+_DEFERRED_SWEEP_SCHEDULED = 0
+_DEFERRED_SWEEP_COMPLETED = 0
+
+
+def _should_run_sync_retire_sweeps(context: Mapping[str, Any] | None) -> bool:
+    """Return True when caller explicitly opts in to synchronous retire cost/orphan sweeps."""
+    if not isinstance(context, Mapping):
+        return False
+    return any(
+        bool(context.get(key, False))
+        for key in ("sync_sweeps", "reap_orphans", "sync_telemetry", "kill_owned_pids")
+    )
+
+
+def deferred_retire_sweep_stats() -> dict[str, int]:
+    """Return current counts for background deferred retire sweeps."""
+    with _DEFERRED_SWEEP_LOCK:
+        scheduled = _DEFERRED_SWEEP_SCHEDULED
+        completed = _DEFERRED_SWEEP_COMPLETED
+        pending = len(_DEFERRED_SWEEP_THREADS)
+    return {
+        "scheduled": scheduled,
+        "completed": completed,
+        "pending": pending,
+    }
+
+
+def run_deferred_retire_sweeps(
+    *,
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | None = None,
+    wave_id: str | None = None,
+    retired_cids: Sequence[str] | None = None,
+    slot: str = "",
+    dry_run: bool = False,
+    context: Mapping[str, Any] | None = None,
+    resolve_org_bus_fn: Callable[[], Any] | None = None,
+    load_prior_costs_fn: Callable[[pathlib.Path], dict[str, float]] | None = None,
+    defer_prior_costs: bool = True,
+    defer_reap_expired: bool = True,
+) -> dict[str, Any]:
+    """Execute deferred cost history and expired-reservation sweeps off the retire critical path."""
+    if dry_run:
+        return {"ok": True, "skipped": "dry_run", "prior_costs_count": 0, "reaped_expired": False}
+    target_ops = (
+        pathlib.Path(ops_dir)
+        if ops_dir is not None
+        else (
+            pathlib.Path(os.environ["FRACTALPUS_OPS_DIR"])
+            if os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+            else pathlib.Path(repo_root) / ".ops"
+        )
+    )
+    summary: dict[str, Any] = {
+        "ok": True,
+        "ops_dir": str(target_ops),
+        "wave_id": wave_id,
+        "slot": slot,
+        "retired_count": len(list(retired_cids or ())),
+        "prior_costs_count": 0,
+        "reaped_expired": False,
+        "errors": [],
+    }
+    if not target_ops.exists():
+        return summary
+
+    if defer_prior_costs:
+        loader = load_prior_costs_fn if load_prior_costs_fn is not None else _load_prior_costs
+        try:
+            prior_costs = loader(target_ops)
+            summary["prior_costs_count"] = len(prior_costs) if isinstance(prior_costs, Mapping) else 0
+        except Exception as exc:  # noqa: BLE001 — fail-open background sweep
+            summary["ok"] = False
+            summary["errors"].append(f"prior_costs:{type(exc).__name__}: {exc}")
+            _log_degraded_hook("deferred_retire_prior_costs", exc, ops_dir=target_ops)
+
+    if defer_reap_expired:
+        ob = (resolve_org_bus_fn or resolve_org_bus)()
+        budget_ledger = None
+        try:
+            budget_ledger = ob.get_budget_ledger(target_ops)
+            if budget_ledger is not None:
+                budget_ledger.reap_expired()
+                summary["reaped_expired"] = True
+        except Exception as exc:  # noqa: BLE001 — fail-open background sweep
+            summary["ok"] = False
+            summary["errors"].append(f"reap_expired:{type(exc).__name__}: {exc}")
+            _log_degraded_hook("deferred_budget_reap_expired", exc, ops_dir=target_ops)
+        finally:
+            if budget_ledger is not None:
+                try:
+                    budget_ledger.close()
+                except Exception as exc:  # noqa: BLE001
+                    _log_degraded_hook("deferred_budget_ledger_close", exc, ops_dir=target_ops)
+
+    del context
+    return summary
+
+
+def schedule_deferred_retire_sweeps(
+    *,
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | None = None,
+    wave_id: str | None = None,
+    retired_cids: Sequence[str] | None = None,
+    slot: str = "",
+    dry_run: bool = False,
+    context: Mapping[str, Any] | None = None,
+    resolve_org_bus_fn: Callable[[], Any] | None = None,
+    load_prior_costs_fn: Callable[[pathlib.Path], dict[str, float]] | None = None,
+    defer_prior_costs: bool = True,
+    defer_reap_expired: bool = True,
+) -> threading.Thread:
+    """Spawn a daemon thread to run deferred cost/orphan sweeps without blocking retire."""
+    global _DEFERRED_SWEEP_SCHEDULED
+    cids_snapshot = [str(c).strip() for c in (retired_cids or ()) if str(c).strip()]
+    ctx_snapshot = dict(context) if isinstance(context, Mapping) else None
+    ob_fn = resolve_org_bus_fn or resolve_org_bus
+
+    def _runner() -> None:
+        global _DEFERRED_SWEEP_COMPLETED
+        try:
+            run_deferred_retire_sweeps(
+                repo_root=repo_root,
+                ops_dir=ops_dir,
+                wave_id=wave_id,
+                retired_cids=cids_snapshot,
+                slot=slot,
+                dry_run=dry_run,
+                context=ctx_snapshot,
+                resolve_org_bus_fn=ob_fn,
+                load_prior_costs_fn=load_prior_costs_fn,
+                defer_prior_costs=defer_prior_costs,
+                defer_reap_expired=defer_reap_expired,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-open background thread
+            _log_degraded_hook(
+                "deferred_retire_sweep_thread",
+                exc,
+                ops_dir=pathlib.Path(ops_dir) if ops_dir is not None else None,
+            )
+        finally:
+            cur = threading.current_thread()
+            with _DEFERRED_SWEEP_LOCK:
+                _DEFERRED_SWEEP_COMPLETED += 1
+                if cur in _DEFERRED_SWEEP_THREADS:
+                    _DEFERRED_SWEEP_THREADS.remove(cur)
+
+    thread = threading.Thread(target=_runner, name="bus-retire-deferred-sweeps", daemon=True)
+    with _DEFERRED_SWEEP_LOCK:
+        _DEFERRED_SWEEP_SCHEDULED += 1
+        _DEFERRED_SWEEP_THREADS.append(thread)
+    thread.start()
+    return thread
+
+
+def drain_deferred_retire_sweeps(timeout: float = 10.0) -> int:
+    """Join currently tracked deferred retire sweep threads up to ``timeout`` seconds."""
+    with _DEFERRED_SWEEP_LOCK:
+        threads = list(_DEFERRED_SWEEP_THREADS)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    joined = 0
+    for thread in threads:
+        remaining = max(0.0, deadline - time.monotonic())
+        thread.join(timeout=remaining)
+        if not thread.is_alive():
+            joined += 1
+    return joined
+
+
+def _run_post_retire_hooks_deferred_sweeps(
+    *,
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | None = None,
+    wave_id: str | None = None,
+    retired_cids: list[str] | None = None,
+    slot: str = "",
+    dry_run: bool = False,
+    context: dict[str, Any] | None = None,
+    resolve_org_bus_fn: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Run critical-path post-retire hooks while deferring cost/orphan scans."""
+    ob = (resolve_org_bus_fn or resolve_org_bus)()
+    target_ops = pathlib.Path(ops_dir) if ops_dir is not None else (pathlib.Path(repo_root) / ".ops")
+    ctx = dict(context or {})
+    cids = [str(c).strip() for c in (retired_cids or ()) if str(c).strip()]
+    rollback_flag = bool(ctx.get("rollback_budget", False))
+    actual_usd_arg = ctx.get("actual_usd")
+    if actual_usd_arg is None:
+        actual_usd_arg = ctx.get("cost_usd")
+    passed_flag = not rollback_flag
+    explicit_res_id = str(ctx.get("reservation_id") or "").strip()
+    shifts_dir_hint: pathlib.Path | None = None
+    raw_sdir = str(ctx.get("shifts_dir") or "").strip()
+    if raw_sdir:
+        shifts_dir_hint = pathlib.Path(raw_sdir)
+
+    needs_prior_costs = bool(cids and (actual_usd_arg is None or len(cids) > 1))
+    result: dict[str, Any] = {
+        "ok": True,
+        "ops_dir": str(target_ops),
+        "wave_id": wave_id,
+        "retired_count": len(cids),
+        "slot": slot,
+        "budget_settled": [],
+        "tier_outcomes_emitted": 0,
+        "role_outcomes_emitted": 0,
+        "thompson_updates": 0,
+        "pareto_bandit_updates": 0,
+        "causal_blame_records_emitted": 0,
+        "brier_outcomes_emitted": 0,
+        "backlog_transferred_count": 0,
+        "cage_cal_entries": 0,
+        "auto_evolve_ran": False,
+        "speciation_ran": False,
+        "deferred_telemetry": not bool(ctx.get("sync_telemetry", False)),
+        "deferred_sweeps": True,
+        "prior_costs_deferred": needs_prior_costs,
+        "reap_expired_deferred": False,
+    }
+
+    _run_amortized_rsi_closeout(
+        ob=ob,
+        repo_root=repo_root,
+        target_ops=target_ops,
+        wave_id=wave_id,
+        cids=cids,
+        ctx=ctx,
+        result=result,
+    )
+
+    budget_ledger = None
+    if target_ops.exists():
+        try:
+            budget_ledger = ob.get_budget_ledger(target_ops)
+        except Exception as exc:  # noqa: BLE001
+            budget_ledger = None
+            _log_degraded_hook("budget_ledger_init", exc, ops_dir=target_ops)
+    settled_ids: list[str] = []
+    seen_res_ids: set[str] = set()
+    shift_records: list[dict[str, Any]] = []
+    cards_by_cid: dict[str, dict[str, Any]] = {}
+    defer_reap_expired = budget_ledger is not None
+    result["reap_expired_deferred"] = defer_reap_expired
+    try:
+        preloaded_card = ctx.get("retired_card") if isinstance(ctx.get("retired_card"), dict) else None
+        for cid in cids:
+            card_dict, shift_record, _tier_written = _settle_and_record_single_cid(
+                ob=ob,
+                cid=cid,
+                cids_count=len(cids),
+                preloaded_card=preloaded_card,
+                shifts_dir_hint=shifts_dir_hint,
+                repo_root=repo_root,
+                target_ops=target_ops,
+                budget_ledger=budget_ledger,
+                seen_res_ids=seen_res_ids,
+                settled_ids=settled_ids,
+                explicit_res_id=explicit_res_id,
+                passed_flag=passed_flag,
+                actual_usd_arg=actual_usd_arg,
+                rollback_flag=rollback_flag,
+                prior_costs={},
+                wave_id=wave_id,
+                slot=slot,
+                ctx=ctx,
+                result=result,
+            )
+            cards_by_cid[cid] = card_dict
+            shift_records.append(shift_record)
+        if (
+            budget_ledger is not None
+            and explicit_res_id
+            and explicit_res_id not in seen_res_ids
+            and not cids
+            and _finalize_budget_reservation_on_retire(
+                ob,
+                budget_ledger,
+                explicit_res_id,
+                passed_flag=passed_flag,
+                actual_usd=actual_usd_arg,
+                rollback_flag=rollback_flag,
+                target_ops=target_ops,
+            )
+        ):
+            settled_ids.append(explicit_res_id)
+    finally:
+        if budget_ledger is not None:
+            try:
+                budget_ledger.close()
+            except Exception as exc:  # noqa: BLE001
+                _log_degraded_hook("budget_ledger_close", exc, ops_dir=target_ops)
+
+    _run_post_retire_tail_hooks(
+        repo_root=repo_root,
+        target_ops=target_ops,
+        cids=cids,
+        cards_by_cid=cards_by_cid,
+        shift_records=shift_records,
+        ctx=ctx,
+        dry_run=dry_run,
+        result=result,
+    )
+
+    if target_ops.exists() and (needs_prior_costs or defer_reap_expired):
+        schedule_deferred_retire_sweeps(
+            repo_root=repo_root,
+            ops_dir=target_ops,
+            wave_id=wave_id,
+            retired_cids=cids,
+            slot=slot,
+            dry_run=dry_run,
+            context=ctx,
+            resolve_org_bus_fn=resolve_org_bus_fn or resolve_org_bus,
+            defer_prior_costs=needs_prior_costs,
+            defer_reap_expired=defer_reap_expired,
+        )
+
+    result["budget_settled"] = settled_ids
+    return result
+
+
 def _run_post_retire_hooks(
     *,
     repo_root: pathlib.Path,
@@ -640,17 +972,38 @@ def _run_post_retire_hooks(
     dry_run: bool = False,
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Forward to post-retire orchestrator with dynamic ``resolve_org_bus`` lookup."""
-    result = run_post_retire_hooks(
-        repo_root=repo_root,
-        ops_dir=ops_dir,
-        wave_id=wave_id,
-        retired_cids=retired_cids,
-        slot=slot,
-        dry_run=dry_run,
-        context=context,
-        resolve_org_bus_fn=resolve_org_bus,
-    )
+    """Forward to post-retire orchestrator with dynamic ``resolve_org_bus`` lookup.
+
+    By default, defers synchronous cost-history scans (``_load_prior_costs``) and
+    expired-reservation reaps (``budget_ledger.reap_expired``) off the critical
+    retire path while preserving atomic budget lease release. Callers may opt in
+    to synchronous sweeps via ``context={"sync_sweeps": True}`` (or
+    ``reap_orphans=True`` / ``sync_telemetry=True`` / ``kill_owned_pids=True``).
+    """
+    if dry_run or _should_run_sync_retire_sweeps(context):
+        result = run_post_retire_hooks(
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+            wave_id=wave_id,
+            retired_cids=retired_cids,
+            slot=slot,
+            dry_run=dry_run,
+            context=context,
+            resolve_org_bus_fn=resolve_org_bus,
+        )
+        if isinstance(result, dict) and not dry_run:
+            result["deferred_sweeps"] = False
+    else:
+        result = _run_post_retire_hooks_deferred_sweeps(
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+            wave_id=wave_id,
+            retired_cids=retired_cids,
+            slot=slot,
+            dry_run=dry_run,
+            context=context,
+            resolve_org_bus_fn=resolve_org_bus,
+        )
     target_ops = (
         pathlib.Path(ops_dir)
         if ops_dir is not None
@@ -820,11 +1173,22 @@ def cmd_retire(args: argparse.Namespace) -> int:
     elif target_level in {"l1", "l2"} and bool(getattr(args, "archive", True)):
         # Retiring a completed L2 (or L1 Epic) sweeps IDLE/completed descendants cleanly.
         args.recursive = True
+    sync_sweeps_flag = bool(getattr(args, "sync_sweeps", False)) or bool(
+        policy.get("kill_owned_pids", False)
+    )
+
+    def _bound_post_retire_hooks(**kwargs: Any) -> dict[str, Any]:
+        if sync_sweeps_flag:
+            merged_ctx = dict(kwargs.get("context") or {})
+            merged_ctx.setdefault("sync_sweeps", True)
+            kwargs["context"] = merged_ctx
+        return _run_post_retire_hooks(**kwargs)
+
     try:
         rc = run_cmd_retire(
             args,
             resolve_org_bus_fn=resolve_org_bus,
-            run_post_retire_hooks_fn=_run_post_retire_hooks,
+            run_post_retire_hooks_fn=_bound_post_retire_hooks,
         )
         event_id = _record_bus_state_event_safe(
             "retire",
@@ -1021,6 +1385,13 @@ def register_retire_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
                 default=False,
                 help="Explicit opt-in to reap owned daemon PIDs during retire",
             )
+        if "--sync-sweeps" not in existing_opts:
+            p_retire.add_argument(
+                "--sync-sweeps",
+                action="store_true",
+                default=False,
+                help="Run cost-history and expired-reservation sweeps synchronously during retire",
+            )
 
 __all__ = [
     "_DECISION_EFFECT_KEYS",
@@ -1082,6 +1453,8 @@ __all__ = [
     "cmd_retire",
     "cmd_rotate",
     "cmd_rotate_shift",
+    "deferred_retire_sweep_stats",
+    "drain_deferred_retire_sweeps",
     "execute_batch_retire",
     "fast_retire_conversation",
     "find_bus_status_fast_binary",
@@ -1096,4 +1469,6 @@ __all__ = [
     "resolve_org_bus",
     "resolve_retire_targets",
     "resolve_retire_targets_fast",
+    "run_deferred_retire_sweeps",
+    "schedule_deferred_retire_sweeps",
 ]

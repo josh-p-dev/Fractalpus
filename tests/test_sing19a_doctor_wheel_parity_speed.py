@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import stat
+import subprocess
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -103,28 +107,45 @@ def test_live_wheel_plugin_parity_under_100ms() -> None:
     assert elapsed_ms < 100.0, f"_check_wheel_plugin_parity took {elapsed_ms:.2f}ms (expected < 100ms)"
 
 
+def _make_stub_cli(bin_dir: Path, name: str) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        stub = bin_dir / f"{name}.cmd"
+        stub.write_text(f"@echo off\r\necho {name} 9.9.9\r\n", encoding="utf-8")
+        return stub
+    stub = bin_dir / name
+    stub.write_text(f"#!/bin/sh\necho '{name} 9.9.9'\n", encoding="utf-8")
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return stub
+
+
 def test_dual_cli_diagnostics_runs_probes_in_parallel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    bin_dir = tmp_path / "bin"
+    _make_stub_cli(bin_dir, "claude")
+    _make_stub_cli(bin_dir, "codex")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.delenv("CLAUDE_CLI_PATH", raising=False)
+    monkeypatch.delenv("CODEX_CLI_PATH", raising=False)
+
     barrier = threading.Barrier(2, timeout=2.0)
     thread_names: dict[str, str] = {}
     lock = threading.Lock()
 
-    monkeypatch.setattr(
-        _doctor_checks_extra,
-        "_discover_cli_binary",
-        lambda name: f"/fake/bin/{name}",
-    )
-
-    def _fake_probe(binary_path: str) -> tuple[bool, str, str]:
-        name = Path(binary_path).name
+    def _fake_subprocess_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        name = Path(cmd[0]).stem.lower()
         with lock:
             thread_names[name] = threading.current_thread().name
         barrier.wait()
-        return True, f"{name} 9.9.9", "ok"
+        return SimpleNamespace(returncode=0, stdout=f"{name} 9.9.9\n", stderr="")
 
-    monkeypatch.setattr(_doctor_checks_extra, "_probe_cli_version", _fake_probe)
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
 
     rows: list[tuple[str, str, str]] = []
     result: dict[str, dict[str, Any]] = _doctor_checks_extra._check_dual_cli_diagnostics(
@@ -133,7 +154,8 @@ def test_dual_cli_diagnostics_runs_probes_in_parallel(
         lambda n, s, d: rows.append((n, s, d)),
     )
 
-    assert set(thread_names.keys()) == {"claude", "codex"}
+    assert "claude" in thread_names
+    assert "codex" in thread_names
     assert thread_names["claude"] != thread_names["codex"]
     assert result["claude"]["ready"] is True
     assert result["codex"]["ready"] is True

@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 
 import pytest
-
 from fractalpus.rsi.pareto_evolver_verifier import (
     verify_candidate_promotion,
     verify_frontier,

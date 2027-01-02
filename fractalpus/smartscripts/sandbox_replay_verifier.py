@@ -29,6 +29,7 @@ __all__ = [
     "SandboxRunResult",
     "SandboxRunSnapshot",
     "compute_combined_replay_sha384",
+    "compute_normalized_replay_sha256",
     "hash_artifact_tree",
     "normalize_line_endings_bytes",
     "normalize_line_endings_text",
@@ -93,6 +94,17 @@ class ArtifactDigestEntry:
     sha384: str
     size_bytes: int
 
+    @property
+    def passed(self) -> bool:
+        """Return True iff the replay receipt proved deterministic parity."""
+        return (
+            bool(self.deterministic)
+            and self.reason_code == REASON_DETERMINISTIC
+            and len(self.drift_details) == 0
+            and bool(self.baseline_sha384)
+            and self.baseline_sha384 == self.replay_sha384
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "rel_posix_path": self.rel_posix_path,
@@ -108,6 +120,17 @@ class SandboxRunResult:
     exit_code: int = 0
     stdout: str | bytes = ""
     artifacts_dir: Path | str | None = None
+
+    @property
+    def passed(self) -> bool:
+        """Return True iff the replay receipt proved deterministic parity."""
+        return (
+            bool(self.deterministic)
+            and self.reason_code == REASON_DETERMINISTIC
+            and len(self.drift_details) == 0
+            and bool(self.baseline_sha384)
+            and self.baseline_sha384 == self.replay_sha384
+        )
 
     def to_dict(self) -> dict[str, Any]:
         stdout_value = (
@@ -134,6 +157,17 @@ class SandboxRunSnapshot:
     artifact_tree_sha384: str
     artifacts: tuple[ArtifactDigestEntry, ...]
     combined_sha384: str
+
+    @property
+    def passed(self) -> bool:
+        """Return True iff the replay receipt proved deterministic parity."""
+        return (
+            bool(self.deterministic)
+            and self.reason_code == REASON_DETERMINISTIC
+            and len(self.drift_details) == 0
+            and bool(self.baseline_sha384)
+            and self.baseline_sha384 == self.replay_sha384
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -162,6 +196,17 @@ class ReplayVerdictReceipt:
     replay: SandboxRunSnapshot
     drift_details: tuple[str, ...] = ()
 
+    @property
+    def passed(self) -> bool:
+        """Return True iff the replay receipt proved deterministic parity."""
+        return (
+            bool(self.deterministic)
+            and self.reason_code == REASON_DETERMINISTIC
+            and len(self.drift_details) == 0
+            and bool(self.baseline_sha384)
+            and self.baseline_sha384 == self.replay_sha384
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
@@ -176,6 +221,20 @@ class ReplayVerdictReceipt:
             "replay": self.replay.to_dict(),
             "drift_details": list(self.drift_details),
         }
+
+
+def compute_normalized_replay_sha256(receipt: ReplayVerdictReceipt) -> str:
+    """Compute canonical SHA-256 digest over normalized replay receipt provenance."""
+    canonical = {
+        "schema_version": normalize_line_endings_text(receipt.schema_version).strip(),
+        "skill_id": normalize_line_endings_text(receipt.skill_id).strip(),
+        "deterministic": bool(receipt.deterministic),
+        "reason_code": receipt.reason_code,
+        "normalize_line_endings": bool(receipt.normalize_line_endings),
+        "baseline_sha384": receipt.baseline_sha384.strip().lower(),
+        "replay_sha384": receipt.replay_sha384.strip().lower(),
+    }
+    return hashlib.sha256(_canonical_json_bytes(canonical)).hexdigest()
 
 
 def hash_artifact_tree(

@@ -86,7 +86,19 @@ def record_routing_economy_outcome(
         except Exception:  # noqa: BLE001
             resolved_cfg = None
 
-    economy = RoutingEconomy(state_path=target_path, config=resolved_cfg)
+    effective_neg_path: Path | None = None
+    if negative_ledger_path is not None and str(negative_ledger_path).strip():
+        effective_neg_path = Path(negative_ledger_path)
+    else:
+        default_neg = target_path.parent / "routing_negative_ledger.jsonl"
+        if default_neg.is_file():
+            effective_neg_path = default_neg
+
+    economy = RoutingEconomy(
+        state_path=target_path,
+        config=resolved_cfg,
+        negative_ledger_path=effective_neg_path,
+    )
 
     resolved_arm_id = ""
     arm_id_clean = str(arm_id or "").strip()
@@ -138,6 +150,8 @@ def record_routing_economy_outcome(
             negative_ledger_path,
             default_arm_id=resolved_arm_id,
         )
+    elif effective_neg_path is not None:
+        economy.negative_ledger_path = str(effective_neg_path)
 
     outcome_ctx = dict(context) if isinstance(context, Mapping) else {}
     if outcome_ctx.get("role"):

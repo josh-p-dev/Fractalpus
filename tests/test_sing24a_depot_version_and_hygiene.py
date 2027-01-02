@@ -77,7 +77,9 @@ class TestDepotVerifyVersionResolution:
     def test_format_human_verify_omitting_version_resolves_package_version(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(depot_cmd, "_resolve_installed_depot_version", lambda: (True, "0.29.9"))
+        monkeypatch.setattr(
+            importlib.metadata, "version", lambda pkg: "0.29.9" if pkg == "smartscript-depot" else "0.0.0"
+        )
         out = depot_cmd._format_human(
             "verify",
             {"installed": True, "ok": True, "verified": True, "signature_verified": True, "target": "demo.json"},
@@ -89,7 +91,9 @@ class TestDepotVerifyVersionResolution:
     def test_format_human_verify_ok_without_installed_flag_resolves_version(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(depot_cmd, "_resolve_installed_depot_version", lambda: (True, "0.32.0"))
+        monkeypatch.setattr(
+            importlib.metadata, "version", lambda pkg: "0.32.0" if pkg == "smartscript-depot" else "0.0.0"
+        )
         out = depot_cmd._format_human(
             "verify",
             {"ok": True, "verified": False, "signature_verified": False, "target": "unsigned.json"},
@@ -101,7 +105,18 @@ class TestDepotVerifyVersionResolution:
     def test_format_human_uninstalled_emits_clean_diagnostic(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(depot_cmd, "_resolve_installed_depot_version", lambda: (False, None))
+        def _missing(pkg: str) -> str:
+            raise importlib.metadata.PackageNotFoundError(pkg)
+
+        monkeypatch.setattr(importlib.metadata, "version", _missing)
+        real_import = importlib.import_module
+
+        def _fake_import(name: str, package: str | None = None) -> Any:
+            if name == "smartscript_depot":
+                raise ImportError("No module named 'smartscript_depot'")
+            return real_import(name, package)
+
+        monkeypatch.setattr(importlib, "import_module", _fake_import)
         out = depot_cmd._format_human(
             "verify",
             {"installed": False, "ok": False, "verified": False, "signature_verified": False, "target": "demo.json"},
@@ -114,7 +129,18 @@ class TestDepotVerifyVersionResolution:
     def test_format_human_installed_without_resolvable_version_reports_unavailable(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(depot_cmd, "_resolve_installed_depot_version", lambda: (True, None))
+        def _missing(pkg: str) -> str:
+            raise importlib.metadata.PackageNotFoundError(pkg)
+
+        monkeypatch.setattr(importlib.metadata, "version", _missing)
+        real_import = importlib.import_module
+
+        def _fake_import(name: str, package: str | None = None) -> Any:
+            if name == "smartscript_depot":
+                return SimpleNamespace()
+            return real_import(name, package)
+
+        monkeypatch.setattr(importlib, "import_module", _fake_import)
         out = depot_cmd._format_human(
             "verify",
             {"installed": True, "ok": True, "target": "demo.json"},
@@ -125,7 +151,9 @@ class TestDepotVerifyVersionResolution:
     def test_cmd_depot_verify_json_populates_missing_version(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        monkeypatch.setattr(depot_cmd, "_resolve_installed_depot_version", lambda: (True, "0.33.1"))
+        monkeypatch.setattr(
+            importlib.metadata, "version", lambda pkg: "0.33.1" if pkg == "smartscript-depot" else "0.0.0"
+        )
         monkeypatch.setattr(
             depot_cmd,
             "verify_depot_pack",

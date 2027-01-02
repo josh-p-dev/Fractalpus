@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
 import logging
 import os
@@ -27,6 +28,21 @@ _ERROR_ACCESS_DENIED = 5
 
 PLUGIN_STATE_DIR_NAME = ".fractalpus-plugin-state"
 RUNTIME_STATE_DIRS: frozenset[str] = frozenset({".ops"})
+MIRROR_EXCLUDE_DIRS: tuple[str, ...] = (
+    ".ops",
+    "__pycache__",
+    ".git",
+    ".worktrees",
+    "worktrees",
+    "build",
+    "dist",
+    ".ruff_cache",
+    "target",
+    ".venv",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+)
 
 
 def _strip_runtime_state_dirs(slot_dir: Path) -> None:
@@ -779,11 +795,20 @@ def _is_win_lock_error(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and getattr(exc, "winerror", None) in _RETRYABLE_WINDOWS_REPLACE_ERRORS
 
 
+def _is_fallback_swap_error(exc: BaseException) -> bool:
+    """Return True for Windows lock errors (WinError 5/32) or cross-volume rename errors (EXDEV/WinError 17)."""
+    if _is_win_lock_error(exc):
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+
+
 def _robocopy_mirror(
     src_dir: Path,
     dst_dir: Path,
     *,
-    exclude_dirs: tuple[str, ...] = tuple(sorted(RUNTIME_STATE_DIRS)),
+    exclude_dirs: tuple[str, ...] = MIRROR_EXCLUDE_DIRS,
     timeout_s: float = 30.0,
 ) -> int:
     """Mirror ``src_dir`` into ``dst_dir`` via Windows ``robocopy /MIR /XJ /MT:16 /R:1 /W:0``.
@@ -792,9 +817,7 @@ def _robocopy_mirror(
     exit codes ``>= 8`` indicate a real I/O or copy failure and raise ``OSError``.
     """
     dst_dir.mkdir(parents=True, exist_ok=True)
-    merged_excludes = tuple(
-        dict.fromkeys((*exclude_dirs, *sorted(RUNTIME_STATE_DIRS), "__pycache__"))
-    )
+    merged_excludes = tuple(dict.fromkeys((*exclude_dirs, *MIRROR_EXCLUDE_DIRS)))
     cmd = [
         "robocopy",
         str(src_dir),
@@ -831,18 +854,17 @@ def _sync_tree_incremental(
     src_dir: Path,
     dst_dir: Path,
     *,
-    exclude_dirs: frozenset[str] = RUNTIME_STATE_DIRS,
+    exclude_dirs: frozenset[str] = frozenset(MIRROR_EXCLUDE_DIRS),
 ) -> None:
-    """Incremental file-level mirror from ``src_dir`` into ``dst_dir``, skipping top-level ``exclude_dirs``."""
+    """Incremental file-level mirror from ``src_dir`` into ``dst_dir``, skipping ``exclude_dirs`` at all depths."""
     dst_dir.mkdir(parents=True, exist_ok=True)
     src_files: set[Path] = set()
     src_dirs: set[Path] = set()
 
     for dirpath, dirnames, filenames in os.walk(src_dir, topdown=True, followlinks=False):
         rel_dir = Path(dirpath).relative_to(src_dir)
-        if rel_dir == Path("."):
-            dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
-        else:
+        dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
+        if rel_dir != Path("."):
             src_dirs.add(rel_dir)
             target_dir = dst_dir / rel_dir
             if target_dir.exists() and (is_link(target_dir) or not target_dir.is_dir()):
@@ -881,8 +903,7 @@ def _sync_tree_incremental(
     stale_dirs: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=True, followlinks=False):
         rel_dir = Path(dirpath).relative_to(dst_dir)
-        if rel_dir == Path("."):
-            dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
+        dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
         for fname in filenames:
             file_rel = Path(fname) if rel_dir == Path(".") else rel_dir / fname
             if file_rel not in src_files:
@@ -910,17 +931,18 @@ def mirror_tree_in_place(
     src_dir: Path,
     dst_dir: Path,
     *,
-    exclude_dirs: tuple[str, ...] = tuple(sorted(RUNTIME_STATE_DIRS)),
+    exclude_dirs: tuple[str, ...] = MIRROR_EXCLUDE_DIRS,
     timeout_s: float = 30.0,
 ) -> str:
     """Fast bounded in-place mirror (``robocopy`` on Windows, incremental sync otherwise).
 
     Propagates real I/O failures (including ``robocopy`` exit code ``>= 8``) so callers fail closed.
     """
+    merged_excludes = tuple(dict.fromkeys((*exclude_dirs, *MIRROR_EXCLUDE_DIRS)))
     if os.name == "nt" and shutil.which("robocopy"):
-        _robocopy_mirror(src_dir, dst_dir, exclude_dirs=exclude_dirs, timeout_s=timeout_s)
+        _robocopy_mirror(src_dir, dst_dir, exclude_dirs=merged_excludes, timeout_s=timeout_s)
         return "robocopy_mirror"
-    _sync_tree_incremental(src_dir, dst_dir, exclude_dirs=frozenset(exclude_dirs))
+    _sync_tree_incremental(src_dir, dst_dir, exclude_dirs=frozenset(merged_excludes))
     return "incremental_sync"
 
 
@@ -980,7 +1002,7 @@ def activate_staged_plugin(
                 try:
                     os.replace(backup, retired)
                 except OSError as exc:
-                    if not (allow_in_place_mirror and _is_win_lock_error(exc) and staged.is_dir()):
+                    if not (allow_in_place_mirror and _is_fallback_swap_error(exc) and staged.is_dir()):
                         raise
                     return _activate_with_in_place_mirror(
                         staged, live, verify, state_dir=state_dir, backup=backup
@@ -994,7 +1016,7 @@ def activate_staged_plugin(
         except OSError as exc:
             if not (
                 allow_in_place_mirror
-                and _is_win_lock_error(exc)
+                and _is_fallback_swap_error(exc)
                 and live.is_dir()
                 and staged.is_dir()
             ):
@@ -1035,8 +1057,8 @@ def _activate_with_in_place_mirror(
     state_dir: Path,
     backup: Path,
 ) -> str:
-    """Snapshot ``live`` for rollback, mirror ``staged`` into ``live`` (skipping ``.ops``), and verify."""
-    exclude = tuple(sorted(RUNTIME_STATE_DIRS))
+    """Snapshot ``live`` for rollback, mirror ``staged`` into ``live`` (skipping non-runtime dirs), and verify."""
+    exclude = MIRROR_EXCLUDE_DIRS
     mirror_rollback: Path | None = None
     if live.is_dir() and not is_link(live):
         mirror_rollback = state_dir / f"pre-mirror-{time.time_ns()}"

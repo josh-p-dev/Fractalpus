@@ -54,6 +54,10 @@ class RecoverIntentAutoTriggerReceiptV1:
     elapsed_ms: float
     harnesses_detected: tuple[str, ...] = ()
     unmined_fingerprint: str = ""
+    cache_bypassed: bool = False
+    cache_hit: bool = False
+    airgap_verified: bool = False
+    airgap_status: str = "not_checked"
     schema_version: str = "RecoverIntentAutoTriggerReceiptV1"
 
     def to_dict(self) -> dict[str, Any]:
@@ -70,6 +74,10 @@ class RecoverIntentAutoTriggerReceiptV1:
             "elapsed_ms": round(self.elapsed_ms, 3),
             "harnesses_detected": list(self.harnesses_detected),
             "unmined_fingerprint": self.unmined_fingerprint,
+            "cache_bypassed": self.cache_bypassed,
+            "cache_hit": self.cache_hit,
+            "airgap_verified": self.airgap_verified,
+            "airgap_status": self.airgap_status,
         }
 
 
@@ -226,6 +234,8 @@ def evaluate_and_trigger_recover_intent(
     )
     unmined_sessions = int(getattr(trigger, "unmined_sessions_detected", 0))
     harnesses = tuple(str(h) for h in getattr(trigger, "harnesses_detected", ()))
+    cache_bypassed = not use_cache
+    cache_hit = bool(getattr(trigger, "cache_hit", False))
 
     if not getattr(trigger, "should_trigger", False):
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -240,6 +250,10 @@ def evaluate_and_trigger_recover_intent(
             debounced=False,
             elapsed_ms=elapsed_ms,
             harnesses_detected=harnesses,
+            cache_bypassed=cache_bypassed,
+            cache_hit=cache_hit,
+            airgap_verified=False,
+            airgap_status="not_required",
         )
 
     lock_path = resolved_root / AUTO_TRIGGER_LOCK_REL_PATH
@@ -272,6 +286,10 @@ def evaluate_and_trigger_recover_intent(
             elapsed_ms=elapsed_ms,
             harnesses_detected=harnesses,
             unmined_fingerprint=current_fingerprint,
+            cache_bypassed=cache_bypassed,
+            cache_hit=cache_hit,
+            airgap_verified=False,
+            airgap_status="not_required",
         )
 
     is_debounced, prev_pid = _check_debounced(
@@ -293,14 +311,20 @@ def evaluate_and_trigger_recover_intent(
             elapsed_ms=elapsed_ms,
             harnesses_detected=harnesses,
             unmined_fingerprint=current_fingerprint,
+            cache_bypassed=cache_bypassed,
+            cache_hit=cache_hit,
+            airgap_verified=False,
+            airgap_status="not_required",
         )
 
     # Enforce Bucket-A read-only airlock fail-closed before writing lock or harvesting.
-    ensure_airgap_exclude(
+    airgap_receipt = ensure_airgap_exclude(
         resolved_root,
         probe_filename="auto_trigger_lock.json",
         create_dir=True,
     )
+    airgap_status = str(airgap_receipt.status)
+    airgap_verified = bool(airgap_receipt.git_check_ignore_passed)
 
     if normalized_mode == "sync_harvest":
         # Bucket-A read-only harvest: never mutates git-tracked files and never
@@ -328,6 +352,10 @@ def evaluate_and_trigger_recover_intent(
             elapsed_ms=elapsed_ms,
             harnesses_detected=harnesses,
             unmined_fingerprint=current_fingerprint,
+            cache_bypassed=cache_bypassed,
+            cache_hit=cache_hit,
+            airgap_verified=airgap_verified,
+            airgap_status=airgap_status,
         )
 
     # Background detached headless dispatch (Windows CREATE_NO_WINDOW safe).
@@ -373,6 +401,10 @@ def evaluate_and_trigger_recover_intent(
         elapsed_ms=elapsed_ms,
         harnesses_detected=harnesses,
         unmined_fingerprint=current_fingerprint,
+        cache_bypassed=cache_bypassed,
+        cache_hit=cache_hit,
+        airgap_verified=airgap_verified,
+        airgap_status=airgap_status,
     )
 
 

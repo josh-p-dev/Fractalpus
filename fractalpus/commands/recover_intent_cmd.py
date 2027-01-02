@@ -409,6 +409,11 @@ def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
         "mode",
         "unmined_sessions_detected",
         "debounced",
+        "cache_hit",
+        "cache_bypassed",
+        "budget_exhausted",
+        "airgap_verified",
+        "airgap_status",
         "error",
     ):
         if key in payload and payload[key] is not None:
@@ -473,6 +478,7 @@ def _run_detect(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     payload: dict[str, Any] = {
         "ok": True,
         "subcommand": "detect",
+        "cache_bypassed": no_cache,
         **trigger.to_dict(),
     }
     return 0, payload
@@ -654,9 +660,15 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     mint_receipt: dict[str, Any] = {"minted": False}
 
     # Re-verify public airgap fail-closed before minting issues or launching execution wave!
+    plan_verdict_dict = plan_result.get("public_airgap_verdict")
+    airgap_verified = bool(
+        isinstance(plan_verdict_dict, dict) and plan_verdict_dict.get("ok")
+    )
     if mint_issues or execute:
-        assert_public_plan_airgap(plan_result["action_plan"], raw_prompts_for_gate)
-        assert_public_plan_airgap(plan_result["board_apply_plan"], raw_prompts_for_gate)
+        action_verdict = assert_public_plan_airgap(plan_result["action_plan"], raw_prompts_for_gate)
+        board_verdict = assert_public_plan_airgap(plan_result["board_apply_plan"], raw_prompts_for_gate)
+        airgap_verified = bool(action_verdict.ok and board_verdict.ok)
+        plan_verdict_dict = board_verdict.to_dict()
 
     if mint_issues:
         mint_cmd = [
@@ -740,6 +752,8 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "board_apply_plan_path": plan_result["board_apply_plan_path"],
         "manifest_path": plan_result["manifest_path"],
         "report_md_path": plan_result["report_md_path"],
+        "airgap_verified": airgap_verified,
+        "public_airgap_verdict": plan_verdict_dict,
         "mint_issues": mint_receipt,
         "execution": execution_receipt,
     }

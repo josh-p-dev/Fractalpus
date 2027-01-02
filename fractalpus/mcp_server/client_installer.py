@@ -9,6 +9,7 @@ other servers and top-level settings, and writes atomically via temp file +
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -576,4 +577,188 @@ def install_mcp_client(
         "action": action,
         "profile": profile,
         "results": results,
+    }
+
+
+def _sha384_receipt(payload: Mapping[str, Any]) -> str:
+    """Return a deterministic lowercase hex SHA-384 digest over canonical JSON."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha384(canonical.encode("utf-8")).hexdigest()
+
+
+def repair_stale_mcp_configs(
+    *,
+    client: str = "auto",
+    profile: str = "core8",
+    dry_run: bool = False,
+    config_path: str | Path | None = None,
+    platform_name: str | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    prefer_native: bool = True,
+    native_binary: str | Path | None = None,
+    stale_commands: tuple[str, ...] | list[str] | None = None,
+) -> dict[str, Any]:
+    """Idempotently repair stale Fractalpus MCP server paths across client configs.
+
+    Only inspects existing config files. Preserves all unrelated MCP server entries
+    and top-level settings intact using atomic UTF-8 writes. Emits a deterministic
+    SHA-384 ``receipt_sha384`` over the canonical repair outcome.
+    """
+    _validate_client(client)
+    _validate_profile(profile)
+    if config_path is not None and client == "auto":
+        raise ValueError("config_path override requires an explicit client value")
+
+    detected = detect_client_paths(
+        platform_name=platform_name,
+        home=home,
+        env=env,
+    )
+    if client == "auto":
+        targets = [spec for spec in detected.values() if spec.config_path.is_file()]
+    else:
+        spec = detected[client]
+        if config_path is not None:
+            spec = ClientSpec(
+                name=spec.name,
+                server_key=spec.server_key,
+                config_path=Path(config_path),
+                config_format=spec.config_format,
+            )
+        targets = [spec] if spec.config_path.is_file() else []
+
+    stale_set = {str(c).strip() for c in (stale_commands or ()) if str(c).strip()}
+    results: list[dict[str, Any]] = []
+    ok = True
+    repaired_count = 0
+    unchanged_count = 0
+
+    for spec in targets:
+        desired = build_server_entry(
+            spec.name,
+            profile,
+            prefer_native=prefer_native,
+            native_binary=native_binary,
+            platform_name=platform_name,
+        )
+        cfg_path = spec.config_path
+        item: dict[str, Any] = {
+            "client": spec.name,
+            "config_path": str(cfg_path),
+            "server_key": spec.server_key,
+            "status": "unchanged",
+            "changed": False,
+            "backup_path": None,
+        }
+
+        if spec.config_format == "toml":
+            try:
+                raw_text = cfg_path.read_text(encoding="utf-8")
+                import tomllib
+
+                parsed = tomllib.loads(raw_text) if raw_text.strip() else {}
+            except (OSError, ValueError) as exc:
+                item["status"] = f"error: {exc}"
+                ok = False
+                results.append(item)
+                continue
+            table = parsed.get(spec.server_key)
+            current = table.get(SERVER_NAME) if isinstance(table, dict) else None
+            if not isinstance(current, dict):
+                item["status"] = "not_present"
+                unchanged_count += 1
+                results.append(item)
+                continue
+            cmd = str(current.get("command") or "").strip()
+            is_stale = current != desired or (bool(stale_set) and cmd in stale_set)
+            if not is_stale:
+                unchanged_count += 1
+                results.append(item)
+                continue
+            rendered, changed = _upsert_toml_mcp_server(raw_text, spec.server_key, SERVER_NAME, desired)
+            if not changed:
+                unchanged_count += 1
+                results.append(item)
+                continue
+            item["changed"] = True
+            repaired_count += 1
+            if dry_run:
+                item["status"] = "would_repair"
+            else:
+                item["backup_path"] = str(_create_backup(cfg_path))
+                _atomic_write_text(cfg_path, rendered)
+                item["status"] = "repaired"
+            results.append(item)
+            continue
+
+        try:
+            config = _load_existing_config(cfg_path)
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            item["status"] = f"error: {exc}"
+            ok = False
+            results.append(item)
+            continue
+        existing_servers = config.get(spec.server_key)
+        if not isinstance(existing_servers, dict) or SERVER_NAME not in existing_servers:
+            item["status"] = "not_present"
+            unchanged_count += 1
+            results.append(item)
+            continue
+        current = existing_servers.get(SERVER_NAME)
+        if isinstance(current, dict):
+            raw_cmd = current.get("command")
+            cmd = (
+                str(raw_cmd.get("path") or "").strip()
+                if isinstance(raw_cmd, dict)
+                else str(raw_cmd or "").strip()
+            )
+        else:
+            cmd = ""
+        is_stale = current != desired or (bool(stale_set) and cmd in stale_set)
+        if not is_stale:
+            unchanged_count += 1
+            results.append(item)
+            continue
+
+        servers = dict(existing_servers)
+        servers[SERVER_NAME] = desired
+        config[spec.server_key] = servers
+        item["changed"] = True
+        repaired_count += 1
+        if dry_run:
+            item["status"] = "would_repair"
+        else:
+            item["backup_path"] = str(_create_backup(cfg_path))
+            _atomic_write_json(cfg_path, config)
+            item["status"] = "repaired"
+        results.append(item)
+
+    canonical_results = [
+        {
+            "client": r["client"],
+            "config_path": r["config_path"],
+            "server_key": r["server_key"],
+            "status": r["status"],
+            "changed": r["changed"],
+        }
+        for r in results
+    ]
+    receipt_payload = {
+        "action": "repair_stale_mcp_configs",
+        "ok": ok,
+        "dry_run": bool(dry_run),
+        "profile": profile,
+        "repaired_count": repaired_count,
+        "unchanged_count": unchanged_count,
+        "results": canonical_results,
+    }
+    return {
+        "ok": ok,
+        "dry_run": bool(dry_run),
+        "profile": profile,
+        "repaired_count": repaired_count,
+        "unchanged_count": unchanged_count,
+        "results": results,
+        "receipt_sha384": _sha384_receipt(receipt_payload),
     }

@@ -118,7 +118,7 @@ from fractalpus.research.bitemporal_pyramid import (  # noqa: E402
 )
 
 # R6 dynamic concurrency / timeout / size bounds (zero invented hard caps)
-DEFAULT_MAX_TABS: int | None = None
+DEFAULT_CONCURRENCY_BUDGET: int | None = None
 MAX_CONCURRENCY_PER_HOST: int = 2
 MIN_HOST_INTERVAL_MS = 500
 DEFAULT_PER_TAB_TIMEOUT_S = 15.0
@@ -638,12 +638,6 @@ def resolve_effective_concurrency(
         "pressure_throttled": False,
         "pressure_events": 0,
     }
-
-
-def _clamp_max_concurrency(value: int | None) -> int:
-    if value is not None:
-        return max(1, int(value))
-    return int(resolve_effective_concurrency(None)["effective_concurrency"])
 
 
 def _escape_untrusted_fence_tags(value: str) -> str:
@@ -1430,7 +1424,7 @@ async def _scout_urls_mock(
     urls: list[str],
     *,
     timeout_s: float = DEFAULT_PER_TAB_TIMEOUT_S,
-    max_concurrency: int | None = DEFAULT_MAX_TABS,
+    max_concurrency: int | None = DEFAULT_CONCURRENCY_BUDGET,
     max_per_host: int | None = MAX_CONCURRENCY_PER_HOST,
     min_host_interval_ms: float = MIN_HOST_INTERVAL_MS,
     farm_wall_clock_s: float = DEFAULT_FARM_WALL_CLOCK_S,
@@ -1516,7 +1510,7 @@ async def _scout_urls_live(
     *,
     browser_path: str,
     timeout_s: float = DEFAULT_PER_TAB_TIMEOUT_S,
-    max_concurrency: int | None = DEFAULT_MAX_TABS,
+    max_concurrency: int | None = DEFAULT_CONCURRENCY_BUDGET,
     max_per_host: int | None = MAX_CONCURRENCY_PER_HOST,
     min_host_interval_ms: float = MIN_HOST_INTERVAL_MS,
     farm_wall_clock_s: float = DEFAULT_FARM_WALL_CLOCK_S,

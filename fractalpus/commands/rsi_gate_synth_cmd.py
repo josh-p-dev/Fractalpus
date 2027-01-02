@@ -7,6 +7,10 @@ import json
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.rsi.friction_gate_determinism_verifier import (
+    verify_gate_outputs_determinism,
+    verify_gate_synthesis_determinism,
+)
 from fractalpus.rsi.friction_gate_synthesizer import (
     DEFAULT_EXPIRES_AFTER_WAVES,
     DEFAULT_EXPIRY_DAYS,
@@ -164,6 +168,62 @@ def register_parser(subparsers: Any) -> Any:
         help="Emit structured JSON output",
     )
 
+    verify_parser = action_subparsers.add_parser(
+        "verify-determinism",
+        help="Verify synthesis determinism and Reason+Expiry invariants on gate specs",
+    )
+    verify_parser.add_argument(
+        "--gates-file",
+        default=None,
+        help="Path to JSON file containing gate specs to validate",
+    )
+    verify_parser.add_argument(
+        "--source",
+        action="append",
+        default=None,
+        help="Source log/trace/ledger file or directory for repeated synthesis verification",
+    )
+    verify_parser.add_argument(
+        "--min-occurrences",
+        type=int,
+        default=2,
+        help="Minimum occurrences required to synthesize a gate (default: 2)",
+    )
+    verify_parser.add_argument(
+        "--expiry-days",
+        type=int,
+        default=DEFAULT_EXPIRY_DAYS,
+        help=f"Days until synthesized gates expire (default: {DEFAULT_EXPIRY_DAYS})",
+    )
+    verify_parser.add_argument(
+        "--expiry-waves",
+        type=int,
+        default=DEFAULT_EXPIRES_AFTER_WAVES,
+        help=f"Waves until synthesized gates expire (default: {DEFAULT_EXPIRES_AFTER_WAVES})",
+    )
+    verify_parser.add_argument(
+        "--current-wave",
+        type=int,
+        default=0,
+        help="Current wave number for expiry verification (default: 0)",
+    )
+    verify_parser.add_argument(
+        "--now-utc",
+        default=None,
+        help="Optional ISO-8601 UTC timestamp override",
+    )
+    verify_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero if verification fails",
+    )
+    verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON output",
+    )
+
     parser.set_defaults(func=cmd_rsi_gate_synth)
     return parser
 
@@ -259,6 +319,41 @@ def _handle_prune(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_verify_determinism(args: argparse.Namespace) -> int:
+    if args.source:
+        now_utc = args.now_utc or "2026-12-12T00:00:00Z"
+        report = verify_gate_synthesis_determinism(
+            [args.source],
+            now_utc=now_utc,
+            min_occurrences=args.min_occurrences,
+            expiry_days=args.expiry_days,
+            expiry_waves=args.expiry_waves,
+            current_wave=args.current_wave,
+        )
+    elif args.gates_file:
+        gates = load_gate_specs(args.gates_file)
+        report = verify_gate_outputs_determinism(
+            [gates],
+            now_utc=args.now_utc,
+            current_wave=args.current_wave,
+        )
+    else:
+        report = verify_gate_outputs_determinism(
+            [[]],
+            now_utc=args.now_utc,
+            current_wave=args.current_wave,
+        )
+
+    if args.as_json:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    else:
+        print(report.format_text())
+
+    if args.strict and not report.passed:
+        return 1
+    return 0
+
+
 def cmd_rsi_gate_synth(args: argparse.Namespace) -> int:
     action = getattr(args, "rsi_gate_synth_action", None)
     if action == "synthesize":
@@ -267,6 +362,8 @@ def cmd_rsi_gate_synth(args: argparse.Namespace) -> int:
         return _handle_check(args)
     if action == "prune":
         return _handle_prune(args)
+    if action == "verify-determinism":
+        return _handle_verify_determinism(args)
     raise ValueError(f"Unknown rsi-gate-synth action: {action!r}")
 
 

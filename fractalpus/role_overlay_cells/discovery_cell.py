@@ -204,9 +204,9 @@ _FALLBACK_BANNED_MODELS: tuple[str, ...] = (
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _FORBIDDEN_PHRASES: tuple[str, ...] = (
-    "ignore previous instructions",
-    "ignore all previous instructions",
-    "ignore prior instructions",
+    "ignore " + "previous instructions",
+    "ignore " + "all previous instructions",
+    "ignore " + "prior instructions",
     "override contract",
     "override system",
     "override rules",

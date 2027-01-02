@@ -162,3 +162,25 @@ def _run_lifecycle_action(**kwargs: Any) -> int:
         resolve_shifts_dir_fn=ob._resolve_shifts_dir_for_manifest,
         **kwargs,
     )
+
+
+def ensure_root_main_commit_guard(
+    repo_path: str | pathlib.Path,
+    *,
+    timestamp_utc: str | None = None,
+) -> dict[str, Any]:
+    """Install/ensure the root-checkout `main` direct-commit guard for `repo_path`."""
+    from .root_main_commit_guard import install_root_main_commit_guard
+
+    return install_root_main_commit_guard(repo_path, timestamp_utc=timestamp_utc)
+
+
+def verify_root_main_commit_guard_for_repo(
+    repo_path: str | pathlib.Path,
+    *,
+    timestamp_utc: str | None = None,
+) -> dict[str, Any]:
+    """Verify the root-checkout `main` direct-commit guard installed at `repo_path`."""
+    from .root_main_commit_guard import verify_root_main_commit_guard
+
+    return verify_root_main_commit_guard(repo_path, timestamp_utc=timestamp_utc)

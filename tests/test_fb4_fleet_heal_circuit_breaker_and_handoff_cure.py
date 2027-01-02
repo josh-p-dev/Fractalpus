@@ -272,10 +272,30 @@ def test_handoff_caps_staleness_lock_reaper_and_rotation_thresholds(tmp_path: Pa
         def __init__(self, root: Path) -> None:
             self.repo_root = root
 
-    dummy = _DummyRotation(REPO_ROOT)
+    cfg_budgets = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))[
+        "shift_budgets"
+    ]
+    expected_yellow = float(cfg_budgets["yellow_context_pct"])
+    expected_red = float(cfg_budgets["red_context_pct"])
+    cfg_root = tmp_path / "cfg_repo"
+    cfg_ops = cfg_root / ".ops"
+    cfg_ops.mkdir(parents=True)
+    (cfg_ops / "fractalpus.json").write_text(
+        json.dumps(
+            {
+                "shift_budgets": {
+                    "yellow_context_pct": expected_yellow,
+                    "red_context_pct": expected_red,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dummy = _DummyRotation(cfg_root)
     budgets = dummy._resolve_shift_budgets_for_level("L0")
-    assert budgets["yellow_context_pct"] == 0.55
-    assert budgets["red_context_pct"] == 0.70
+    assert budgets["yellow_context_pct"] == expected_yellow
+    assert budgets["red_context_pct"] == expected_red
 
 
 def test_rsi_consult_decodes_utf8_bom_json(tmp_path: Path) -> None:

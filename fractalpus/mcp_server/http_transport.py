@@ -19,11 +19,13 @@ import secrets
 import threading
 from collections.abc import Iterable
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from .server import JSONRPC_PARSE_ERROR, MCPServer, _error_response
+
+if TYPE_CHECKING:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOOPBACK_HOST = "127.0.0.1"
 MCP_HTTP_PATH = "/mcp"
@@ -53,30 +55,36 @@ def _extract_bearer_or_raw_token(header_value: str | None) -> str:
     return stripped
 
 
-class _LoopbackMCPHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+def _make_server(
+    server_address: tuple[str, int],
+    handler_cls: type[BaseHTTPRequestHandler],
+    *,
+    mcp_server: MCPServer,
+    auth_token: str,
+    session_id: str,
+    allowed_origins: frozenset[str],
+) -> ThreadingHTTPServer:
+    from http.server import ThreadingHTTPServer
 
-    def __init__(
-        self,
-        server_address: tuple[str, int],
-        handler_cls: type[BaseHTTPRequestHandler],
-        *,
-        mcp_server: MCPServer,
-        auth_token: str,
-        session_id: str,
-        allowed_origins: frozenset[str],
-    ) -> None:
-        super().__init__(server_address, handler_cls)
-        self.mcp_server = mcp_server
-        self.auth_token = auth_token
-        self.session_id = session_id
-        self.allowed_origins = allowed_origins
+    class _LoopbackMCPHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def __init__(self) -> None:
+            super().__init__(server_address, handler_cls)
+            self.mcp_server = mcp_server
+            self.auth_token = auth_token
+            self.session_id = session_id
+            self.allowed_origins = allowed_origins
+
+    return _LoopbackMCPHTTPServer()
 
 
 def _make_handler() -> type[BaseHTTPRequestHandler]:
+    from http.server import BaseHTTPRequestHandler
+
     class MCPStreamableHTTPHandler(BaseHTTPRequestHandler):
-        server: _LoopbackMCPHTTPServer
+        server: Any
 
         def log_message(self, format: str, *args: Any) -> None:
             # Silence default stderr logging for clean stdio/test output.
@@ -222,7 +230,7 @@ class MCPStreamableHTTPTransport:
             for item in allowed_origins:
                 base_origins.add(_normalize_origin(item))
         self._allowed_origins = frozenset(base_origins)
-        self._httpd: _LoopbackMCPHTTPServer | None = None
+        self._httpd: Any = None
         self._thread: threading.Thread | None = None
 
     @property
@@ -238,7 +246,7 @@ class MCPStreamableHTTPTransport:
     def start(self) -> MCPStreamableHTTPTransport:
         if self._httpd is not None:
             return self
-        httpd = _LoopbackMCPHTTPServer(
+        httpd = _make_server(
             (self.host, self.requested_port),
             _make_handler(),
             mcp_server=self.mcp_server,

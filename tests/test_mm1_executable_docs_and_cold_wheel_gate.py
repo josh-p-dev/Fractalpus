@@ -58,11 +58,13 @@ def test_extracts_all_default_sources_including_json_mcp_and_emitter() -> None:
     assert errors == []
     assert tuple(scanned) == DEFAULT_DOC_SOURCES
     kinds = {cmd.kind for cmd in commands}
-    assert {"shell", "json_mcp", "python_emitter"}.issubset(kinds)
+    assert {"shell", "json_mcp"}.issubset(kinds)
     argvs = {cmd.argv for cmd in commands}
     assert ("fractalpus", "mcp", "serve") in argvs
-    assert ("fractalpus", "hook", "run", "session_start") in argvs
-    assert ("fractalpus", "hook", "run", "pre_tool_use") in argvs
+    # ONB-TRUTH-2 (#9973) replaced broken `fractalpus hook run ...` emitter
+    # commands with direct `python hooks/...` paths; ensure they do not regress.
+    assert ("fractalpus", "hook", "run", "session_start") not in argvs
+    assert ("fractalpus", "hook", "run", "pre_tool_use") not in argvs
 
 
 def test_extractors_handle_shell_json_mcp_and_python_ast() -> None:

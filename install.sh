@@ -92,6 +92,7 @@ RESOLVED_BASE="$(resolve_base_url)"
 
 if [ "$DRY_RUN" -eq 1 ]; then
     printf 'dry-run: platform=%s-%s asset=%s base_url=%s\n' "$OS" "$ARCH" "$ASSET" "$RESOLVED_BASE"
+    printf 'Sums manifest: %s/SHA256SUMS.txt\n' "$RESOLVED_BASE"
     printf 'dry-run: exec=%s self-install' "$ASSET"
     for arg in "$@"; do printf ' %s' "$arg"; done
     printf '\n'

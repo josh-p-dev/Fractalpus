@@ -463,7 +463,7 @@ def _is_hard_privacy_rail_path(rel_path: str) -> bool:
     for idx in range(len(parts) - 1):
         if parts[idx] == ".ops" and parts[idx + 1] == "captures":
             return True
-    if ".cul-capture." in parts[-1]:
+    if ".cul-capture." in parts[-1] or ".ghost_hands-capture." in parts[-1]:
         return True
     if any(part == "devtoolsactiveport" for part in parts):
         return True
@@ -1629,6 +1629,7 @@ _FORBIDDEN_CAPTURE_PATTERNS: tuple[str, ...] = (
     "screen_capture",
     "desktop_capture",
     ".cul-capture.",
+    ".ghost_hands-capture.",
 )
 
 _JEV_HONESTY_SELF_EXEMPT_PATHS: frozenset[str] = frozenset({

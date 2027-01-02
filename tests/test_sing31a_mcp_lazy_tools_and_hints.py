@@ -89,17 +89,17 @@ def test_tools_facade_line_budget_and_cell_layout() -> None:
     assert total_lines <= 700, f"Expected tools.py <= 700 LOC, got {total_lines}"
 
     cells_dir = REPO_ROOT / "fractalpus" / "mcp_server" / "tool_cells"
-    for expected in (
-        "__init__.py",
-        "error_hints.py",
-        "registry.py",
-        "security.py",
-        "telemetry.py",
-        "core_ops.py",
-        "audit_memory.py",
-        "smartscript_do.py",
-    ):
-        assert (cells_dir / expected).is_file(), f"Missing tool cell: {expected}"
+    assert (cells_dir / "__init__.py").is_file(), "Missing tool_cells/__init__.py"
+    from fractalpus.mcp_server.tool_cells.registry import (
+        BUILTIN_TOOL_DEFS,
+        LAZY_EXPORTS,
+    )
+
+    referenced_modules = {mod for *_, mod, _ in BUILTIN_TOOL_DEFS} | {mod for mod, _ in LAZY_EXPORTS.values()}
+    assert referenced_modules, "Expected registered tool-cell modules"
+    for mod_name in sorted(referenced_modules):
+        filename = f"{mod_name.rsplit('.', 1)[-1]}.py"
+        assert (cells_dir / filename).is_file(), f"Missing tool cell: {filename}"
 
 
 def test_cold_isolated_import_is_lazy_and_cycle_free() -> None:

@@ -7,7 +7,29 @@ are imported at module load time.
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
+
+
+def import_tool_cell(module_name: str) -> Any:
+    """Lazily import a tool-cell module via function-scoped static imports.
+
+    Using explicit branch imports keeps cold ``import fractalpus.mcp_server.tools``
+    completely lazy while ensuring static AST reachability of every cell module.
+    """
+    if module_name == "fractalpus.mcp_server.tool_cells.audit_memory":
+        from fractalpus.mcp_server.tool_cells import audit_memory
+
+        return audit_memory
+    if module_name == "fractalpus.mcp_server.tool_cells.core_ops":
+        from fractalpus.mcp_server.tool_cells import core_ops
+
+        return core_ops
+    if module_name == "fractalpus.mcp_server.tool_cells.smartscript_do":
+        from fractalpus.mcp_server.tool_cells import smartscript_do
+
+        return smartscript_do
+    return importlib.import_module(module_name)
 
 # Maps legacy private handler/helper symbol names to lazy (module, attribute) targets.
 LAZY_EXPORTS: dict[str, tuple[str, str]] = {

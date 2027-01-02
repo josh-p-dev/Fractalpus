@@ -7,7 +7,6 @@ under ``fractalpus.mcp_server.tool_cells`` and loaded lazily on first invocation
 
 from __future__ import annotations
 
-import importlib
 import json
 import time
 import uuid
@@ -23,7 +22,11 @@ from fractalpus.mcp_server.tool_cells.error_hints import (
     sanitize_error_message,
 )
 from fractalpus.mcp_server.tool_cells.error_hints import json_safe as _json_safe
-from fractalpus.mcp_server.tool_cells.registry import BUILTIN_TOOL_DEFS, LAZY_EXPORTS
+from fractalpus.mcp_server.tool_cells.registry import (
+    BUILTIN_TOOL_DEFS,
+    LAZY_EXPORTS,
+    import_tool_cell,
+)
 from fractalpus.mcp_server.tool_cells.security import (
     discover_workspace_from_cwd,
     parse_root_uri_or_path,
@@ -107,14 +110,14 @@ def __getattr__(name: str) -> Any:
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = target
-    return getattr(importlib.import_module(mod_name), attr_name)
+    return getattr(import_tool_cell(mod_name), attr_name)
 
 
 def _make_cell_loader(module_name: str, attr_name: str) -> Callable[[dict[str, Any], Path], dict[str, Any]]:
     """Build a zero-overhead lazy wrapper that imports a tool-cell module on first call."""
 
     def _invoke(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-        handler = getattr(importlib.import_module(module_name), attr_name)
+        handler = getattr(import_tool_cell(module_name), attr_name)
         return handler(args, repo_root)
 
     return _invoke

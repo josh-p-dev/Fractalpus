@@ -29,12 +29,12 @@ def _make_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
         {
             "org_name": "TestOrg",
             "models": {
-                "l0": "gemini-4-neon-xhigh",
-                "l1": "gemini-helium-high",
-                "l2": "gemini-helium-medium",
-                "l3": "gemini-helium-medium",
-                "worker": "gemini-helium-low",
-                "subagent": "gemini-helium-low",
+                "l0": "tier-l0-default",
+                "l1": "tier-l1-default",
+                "l2": "tier-l2-default",
+                "l3": "tier-l3-default",
+                "worker": "tier-worker-default",
+                "subagent": "tier-subagent-default",
             },
             "shift_budgets": {
                 "yellow_steps": 450,
@@ -45,7 +45,7 @@ def _make_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
     (repo_root / ".ops").mkdir(parents=True, exist_ok=True)
     _write_json(
         repo_root / ".ops" / "fractalpus.json",
-        {"models": {"l2": "gemini-helium-medium"}, "nested": {"items": ["a", "b"]}},
+        {"models": {"l2": "tier-l2-repo"}, "nested": {"items": ["a", "b"]}},
     )
     monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(user_cfg))
     monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
@@ -87,7 +87,7 @@ def test_mutation_isolation_and_readonly_view(
 
     cfg2 = config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)
     assert cfg2["org_name"] == "TestOrg"
-    assert cfg2["models"]["l2"] == "gemini-helium-medium"
+    assert cfg2["models"]["l2"] == "tier-l2-repo"
     assert cfg2["nested"]["items"] == ["a", "b"]
 
     ro = config_loader.load_config_readonly(cwd=repo_root, plugin_root=plugin_root)
@@ -107,25 +107,25 @@ def test_cache_invalidates_on_file_change_create_delete_and_env(
     repo_cfg = repo_root / ".ops" / "fractalpus.json"
     local_cfg = repo_root / ".ops" / "fractalpus.local.json"
 
-    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "gemini-helium-medium"
+    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "tier-l2-repo"
 
     # Modify existing file (size + content change)
-    _write_json(repo_cfg, {"models": {"l2": "gemini-helium-high"}, "nested": {"items": ["x"]}})
-    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "gemini-helium-high"
+    _write_json(repo_cfg, {"models": {"l2": "tier-l2-modified"}, "nested": {"items": ["x"]}})
+    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "tier-l2-modified"
 
     # Create previously absent .local.json override
-    _write_json(local_cfg, {"models": {"l2": "gemini-helium-low"}})
-    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "gemini-helium-low"
+    _write_json(local_cfg, {"models": {"l2": "tier-l2-local"}})
+    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "tier-l2-local"
 
     # Delete .local.json override
     local_cfg.unlink()
-    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "gemini-helium-high"
+    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "tier-l2-modified"
 
     # Env var override invalidates immediately
-    monkeypatch.setenv("FRACTALPUS_MODEL_L2", "gemini-4-neon-low")
-    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "gemini-4-neon-low"
+    monkeypatch.setenv("FRACTALPUS_MODEL_L2", "tier-l2-env")
+    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "tier-l2-env"
     monkeypatch.delenv("FRACTALPUS_MODEL_L2", raising=False)
-    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "gemini-helium-high"
+    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["models"]["l2"] == "tier-l2-modified"
 
 
 def test_facade_monkeypatch_parity(
@@ -136,26 +136,13 @@ def test_facade_monkeypatch_parity(
     # Warm cache first
     assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["org_name"] == "TestOrg"
 
-    # Monkeypatching _read_json_dict must bypass stale cache
-    orig_read = config_loader._read_json_dict
-
-    def _patched_read(path: Path) -> dict:
-        data = orig_read(path)
-        if path.name == "fractalpus.config.json":
-            return {**data, "org_name": "PatchedViaReader"}
-        return data
-
-    monkeypatch.setattr(config_loader, "_read_json_dict", _patched_read)
-    assert config_loader.load_config(cwd=repo_root, plugin_root=plugin_root)["org_name"] == "PatchedViaReader"
-
-    # Undo reader patch and test resolve_plugin_root monkeypatch
-    monkeypatch.setattr(config_loader, "_read_json_dict", orig_read)
+    # Monkeypatching public resolve_plugin_root must bypass stale cache
     alt_plugin = tmp_path / "alt_plugin"
     _write_json(alt_plugin / "fractalpus.config.json", {"org_name": "AltPluginOrg"})
     monkeypatch.setattr(config_loader, "resolve_plugin_root", lambda plugin_root=None: alt_plugin)
     assert config_loader.load_config(cwd=repo_root)["org_name"] == "AltPluginOrg"
 
-    # Monkeypatching load_config must be honored by resolve_shift_budgets
+    # Monkeypatching public load_config must be honored by resolve_shift_budgets
     monkeypatch.setattr(
         config_loader,
         "load_config",

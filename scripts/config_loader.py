@@ -139,22 +139,69 @@ LOCAL_CONFIG_FILENAME: str = _defaults_cell.LOCAL_CONFIG_FILENAME
 REPO_CONFIG_FILENAMES: tuple[str, ...] = _defaults_cell.REPO_CONFIG_FILENAMES
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
-MODEL_SLUG_ORCHESTRATOR_CARBON: str = _defaults_cell.MODEL_SLUG_ORCHESTRATOR_CARBON
-MODEL_SLUG_ORCHESTRATOR_NEON: str = _defaults_cell.MODEL_SLUG_ORCHESTRATOR_NEON
-MODEL_SLUG_GEMINI_4_CARBON_HIGH: str = _defaults_cell.MODEL_SLUG_GEMINI_4_CARBON_HIGH
-MODEL_SLUG_GEMINI_4_NEON_XHIGH: str = _defaults_cell.MODEL_SLUG_GEMINI_4_NEON_XHIGH
-MODEL_SLUG_GEMINI_4_NEON_HIGH: str = _defaults_cell.MODEL_SLUG_GEMINI_4_NEON_HIGH
-MODEL_SLUG_GEMINI_HELIUM_LOW: str = _defaults_cell.MODEL_SLUG_GEMINI_HELIUM_LOW
-MODEL_SLUG_GEMINI_HELIUM_MEDIUM: str = _defaults_cell.MODEL_SLUG_GEMINI_HELIUM_MEDIUM
-MODEL_SLUG_GPT_6_3_ASTRA: str = _defaults_cell.MODEL_SLUG_GPT_6_3_ASTRA
-MODEL_SLUG_JEV_1_16_0: str = _defaults_cell.MODEL_SLUG_JEV_1_16_0
+MODEL_SLUG_ORCHESTRATOR_CARBON: str = "Orchestrator (Carbon)"
+MODEL_SLUG_ORCHESTRATOR_NEON: str = "Orchestrator (Neon)"
+MODEL_SLUG_GEMINI_4_CARBON_HIGH: str = "gemini-4-carbon-high"
+MODEL_SLUG_GEMINI_4_NEON_XHIGH: str = "gemini-4-neon-xhigh"
+MODEL_SLUG_GEMINI_4_NEON_HIGH: str = "gemini-4-neon-high"
+MODEL_SLUG_GEMINI_HELIUM_LOW: str = "gemini-helium-low"
+MODEL_SLUG_GEMINI_HELIUM_MEDIUM: str = "gemini-helium-medium"
+MODEL_SLUG_GPT_6_3_ASTRA: str = "gpt-6.3-astra"
+MODEL_SLUG_JEV_1_16_0: str = "jev-1.16.0"
 
 CANONICAL_UNIVERSAL_BANNED_SUBSTRINGS: tuple[str, ...] = (
     _defaults_cell.CANONICAL_UNIVERSAL_BANNED_SUBSTRINGS
 )
-_BUILTIN_MODEL_ALIASES: dict[str, str] = _defaults_cell.BUILTIN_MODEL_ALIASES
+_BUILTIN_MODEL_ALIASES: dict[str, str] = {
+    "orchestrator (carbon)": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator · carbon high": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator-carbon": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator-carbon-high": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator_carbon": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator_carbon_high": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator (neon)": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator · neon high": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator · neon xhigh": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator-neon": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator-neon-xhigh": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator_neon": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator_neon_xhigh": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "gemini neon (xhigh)": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "gemini neon xhigh": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "gemini-neon-xhigh": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+}
 DEFAULT_OPERATIONAL_CAPS: dict[str, int] = _defaults_cell.DEFAULT_OPERATIONAL_CAPS
-_FALLBACK_DEFAULTS: dict[str, Any] = _defaults_cell.FALLBACK_DEFAULTS
+_FALLBACK_DEFAULTS: dict[str, Any] = _defaults_cell.build_fallback_defaults(
+    {
+        "l0": "gemini-4-neon-xhigh",
+        "l1": "gemini-helium-high",
+        "l2": "gemini-helium-medium",
+        "l3": "gemini-helium-medium",
+        "l3_subagent": "gemini-helium-low",
+        "worker": "gemini-helium-low",
+        "subagent": "gemini-helium-low",
+        "peer_sniper": "gpt-6.3-astra",
+        "peer_sniper_effort": "high",
+        "peer_sniper_enabled": False,
+        "allowed_l0_models": [
+            "gemini-4-neon-xhigh",
+            "Gemini Neon (XHigh)",
+            "Orchestrator (Neon)",
+            "gemini-4-neon-high",
+            "gemini-helium-medium",
+        ],
+        "allowed_child_models": [
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-helium-high",
+            "gemini-helium-medium",
+            "gemini-helium-low",
+        ],
+        "allowed_peer_sniper_models": ["gpt-6.3-astra"],
+        "aliases": {},
+        "role_overrides": {},
+    }
+)
 _LOCKED_MODEL_TIER_KEYS: tuple[str, ...] = _defaults_cell.LOCKED_MODEL_TIER_KEYS
 _LOCKED_MODEL_ALLOWLIST_KEYS: tuple[str, ...] = _defaults_cell.LOCKED_MODEL_ALLOWLIST_KEYS
 _LOCKED_MODEL_EXTRA_KEYS: tuple[str, ...] = _defaults_cell.LOCKED_MODEL_EXTRA_KEYS

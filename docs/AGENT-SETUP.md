@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus coupling-based 1-hop sniper fast path — zero arbitrary slot or file-count caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `230` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `94` scripts · `12` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `240` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `94` scripts · `12` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.21.79` from `CHANGELOG.md`):**
 >   - **`fractalpus/arena/__init__.py` (`#9578`, `#9581`):** Restored `wheel_subpackage_parity` (`PASS`) in `fractalpus census`.
 >   - **Windows CP1252 `0x97` Em-Dash Fix (`#9584`, `#9585`):** Replaced non-ASCII em-dashes in `fractalpus/mission_control/tui.py` Health Verdict lines emitted by `fractalpus status` with plain ASCII `-`.
@@ -145,9 +145,9 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 230 Top-Level Commands — v5.21.79)
+## 4. Native CLI Reference (All 240 Top-Level Commands — v5.21.79)
 
-Fractalpus `v5.21.79` exposes **230 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.21.79` exposes **240 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
@@ -384,41 +384,42 @@ Key nested v3 surfaces:
 | `fractalpus shatter` | `partition\|dispatch\|status\|handoff\|mcp` | Optional override CLI for AST-disjoint wave shattering |
 
 <!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:START -->
-### Complete Auto-Generated CLI Command Index (`230` Commands)
+### Complete Auto-Generated CLI Command Index (`240` Commands)
 
 `fractalpus activation-sweeper` · `fractalpus anti-mock-gate` · `fractalpus arch-map` · `fractalpus arch-svg` · `fractalpus architect` · `fractalpus arena` · `fractalpus auction`
-`fractalpus auto-upgrade` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus autopilot-health` · `fractalpus autopilot-ipc`
+`fractalpus audit-repo` · `fractalpus auto-upgrade` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus autopilot-health` · `fractalpus autopilot-ipc`
 `fractalpus autopilot-verify` · `fractalpus autopilot-watchdog` · `fractalpus autopilot-wire` · `fractalpus bench-holdout-24` · `fractalpus bench-hook-latency` · `fractalpus bench-kernel-abi`
 `fractalpus benchmark` · `fractalpus blackboard` · `fractalpus board` · `fractalpus bon-mav` · `fractalpus btw` · `fractalpus bus` · `fractalpus bus-dispatch-bench` · `fractalpus bus-resume`
 `fractalpus bus-resurrect` · `fractalpus capabilities` · `fractalpus capsule` · `fractalpus cartridge` · `fractalpus cascade` · `fractalpus catalog` · `fractalpus causal-replay` · `fractalpus cbom`
-`fractalpus ci` · `fractalpus ci-local` · `fractalpus ci-triage` · `fractalpus ci-watcher` · `fractalpus cleanroom-release` · `fractalpus commute` · `fractalpus compose`
+`fractalpus census-fix` · `fractalpus ci` · `fractalpus ci-local` · `fractalpus ci-triage` · `fractalpus ci-watcher` · `fractalpus cleanroom-release` · `fractalpus commute` · `fractalpus compose`
 `fractalpus compounding-dashboard` · `fractalpus compounding-scorecard` · `fractalpus config` · `fractalpus connect` · `fractalpus consent-onboarding` · `fractalpus contradiction-scan`
 `fractalpus contribute` · `fractalpus cost` · `fractalpus crosscheck` · `fractalpus crucible-gen4` · `fractalpus crucible-gen4-live` · `fractalpus daemon-watchdog` · `fractalpus deliverable-qa`
 `fractalpus demo` · `fractalpus depot` · `fractalpus depot-crucible` · `fractalpus depot-parity` · `fractalpus discover` · `fractalpus distill-mind` · `fractalpus do` · `fractalpus doctor`
-`fractalpus doctor-fastpath` · `fractalpus doctor-repair-nul` · `fractalpus doctrine` · `fractalpus dogfood` · `fractalpus end-user-proof` · `fractalpus epistemic` · `fractalpus epistemic-cal`
-`fractalpus eval` · `fractalpus exorcise` · `fractalpus experiment-scientist` · `fractalpus fault-taxonomy` · `fractalpus feature-bench` · `fractalpus federate` · `fractalpus federation-hub`
-`fractalpus federation-stress` · `fractalpus feedback` · `fractalpus fleet` · `fractalpus fleet-heal` · `fractalpus fleet-upgrade-verify` · `fractalpus flywheel-crucible` · `fractalpus gear`
-`fractalpus genius-capsule` · `fractalpus gh-portal` · `fractalpus ghost-hands` · `fractalpus graveyard` · `fractalpus gravity-well` · `fractalpus handoff-capsule` · `fractalpus handoff-compress`
-`fractalpus handoff-verify` · `fractalpus hands` · `fractalpus hardware-probe` · `fractalpus harness` · `fractalpus headless-audit` · `fractalpus help` · `fractalpus hemorrhage-audit`
-`fractalpus hook-bench` · `fractalpus host-governor` · `fractalpus hub-scale` · `fractalpus hud-receipts` · `fractalpus humanizer` · `fractalpus hunt-smartscripts` · `fractalpus init`
-`fractalpus install` · `fractalpus installer-slo-chaos` · `fractalpus intel` · `fractalpus intervention-credit` · `fractalpus jev` · `fractalpus jev-craft` · `fractalpus jev-tune` · `fractalpus jit`
-`fractalpus keys` · `fractalpus lab` · `fractalpus lease` · `fractalpus lifecycle-audit` · `fractalpus live-probes` · `fractalpus mcp` · `fractalpus meld-sync` · `fractalpus memory`
-`fractalpus merkle` · `fractalpus metabolic` · `fractalpus metrics` · `fractalpus models` · `fractalpus multistack-crucible` · `fractalpus native-cutover` · `fractalpus new`
-`fractalpus octopus-census` · `fractalpus offline-bundle` · `fractalpus onboard` · `fractalpus onboarding-crucible` · `fractalpus ops-gc` · `fractalpus org-learning` · `fractalpus organism-hud`
-`fractalpus orphan-sweep` · `fractalpus oss-shield` · `fractalpus override` · `fractalpus packaging-parity` · `fractalpus parity-check` · `fractalpus peer-review` · `fractalpus perturbation`
-`fractalpus plan-council` · `fractalpus playbook` · `fractalpus podcast` · `fractalpus pqc` · `fractalpus pqc-release-verify` · `fractalpus pre-pr-antibodies` · `fractalpus preset`
-`fractalpus prior-art-gate` · `fractalpus profile` · `fractalpus profile-guard` · `fractalpus projects` · `fractalpus prompt` · `fractalpus prompt-audit` · `fractalpus proof-verify`
-`fractalpus proprioception` · `fractalpus quickstart` · `fractalpus quorum` · `fractalpus race` · `fractalpus reachability` · `fractalpus recover-intent` · `fractalpus release-parity`
-`fractalpus release-precut-gate` · `fractalpus release-sim` · `fractalpus release-train` · `fractalpus reopen-ideas` · `fractalpus reopen-radar` · `fractalpus replay` · `fractalpus replay-card`
-`fractalpus reply-discussion` · `fractalpus role-tournament` · `fractalpus roles` · `fractalpus route` · `fractalpus routing` · `fractalpus routing-calibration` · `fractalpus rsi`
-`fractalpus rsi-gate-synth` · `fractalpus rsi-loop` · `fractalpus rubric-antibodies` · `fractalpus s2-floor` · `fractalpus s2-floor-activate` · `fractalpus sale-dala` · `fractalpus scar`
-`fractalpus scorecard` · `fractalpus script` · `fractalpus script-hunt` · `fractalpus shadow-rsi` · `fractalpus shatter` · `fractalpus shift` · `fractalpus ship` · `fractalpus ship-sharded`
-`fractalpus showcase-airlock` · `fractalpus skill-config` · `fractalpus smartscript-compound` · `fractalpus smartscript-heal` · `fractalpus smartscript-native` · `fractalpus smartscripts`
-`fractalpus specialization` · `fractalpus speculative` · `fractalpus stack-profile` · `fractalpus start` · `fractalpus status` · `fractalpus studio` · `fractalpus supervisor-daemon`
-`fractalpus swarm-summary` · `fractalpus tablets` · `fractalpus team` · `fractalpus telemetry` · `fractalpus top` · `fractalpus topology` · `fractalpus train` · `fractalpus transfer-crucible`
-`fractalpus triad-demo` · `fractalpus truth-check` · `fractalpus ui` · `fractalpus upgrade` · `fractalpus upgrade-chaos` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus verify-falsify`
-`fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus wheel-purity` · `fractalpus wire` · `fractalpus wire-mesh` · `fractalpus witness-audit` · `fractalpus work-market`
-`fractalpus worktree`
+`fractalpus doctor-fastpath` · `fractalpus doctor-repair-nul` · `fractalpus doctor-verify` · `fractalpus doctrine` · `fractalpus dogfood` · `fractalpus end-user-proof` · `fractalpus epistemic`
+`fractalpus epistemic-cal` · `fractalpus eval` · `fractalpus exorcise` · `fractalpus experiment-scientist` · `fractalpus fault-taxonomy` · `fractalpus feature-bench` · `fractalpus federate`
+`fractalpus federation-hub` · `fractalpus federation-stress` · `fractalpus feedback` · `fractalpus fleet` · `fractalpus fleet-heal` · `fractalpus fleet-upgrade-verify` · `fractalpus flywheel-crucible`
+`fractalpus gear` · `fractalpus genius-capsule` · `fractalpus gh-portal` · `fractalpus ghost-hands` · `fractalpus graveyard` · `fractalpus gravity-well` · `fractalpus handoff-capsule`
+`fractalpus handoff-compress` · `fractalpus handoff-verify` · `fractalpus hands` · `fractalpus hardware-probe` · `fractalpus harness` · `fractalpus headless-audit` · `fractalpus help`
+`fractalpus hemorrhage-audit` · `fractalpus hook-bench` · `fractalpus host-governor` · `fractalpus hub-scale` · `fractalpus hud` · `fractalpus hud-receipts` · `fractalpus humanizer`
+`fractalpus hunt-smartscripts` · `fractalpus init` · `fractalpus install` · `fractalpus installer-slo-chaos` · `fractalpus intel` · `fractalpus intervention-credit` · `fractalpus jev`
+`fractalpus jev-craft` · `fractalpus jev-tune` · `fractalpus jit` · `fractalpus keys` · `fractalpus lab` · `fractalpus lease` · `fractalpus lifecycle-audit` · `fractalpus live-probes`
+`fractalpus mcp` · `fractalpus meld-sync` · `fractalpus memory` · `fractalpus merkle` · `fractalpus metabolic` · `fractalpus metrics` · `fractalpus models` · `fractalpus multistack-crucible`
+`fractalpus native-cutover` · `fractalpus new` · `fractalpus octopus-census` · `fractalpus offline-bundle` · `fractalpus onboard` · `fractalpus onboarding-crucible` · `fractalpus ops-gc`
+`fractalpus org-learning` · `fractalpus organism-hud` · `fractalpus orphan-sweep` · `fractalpus oss-shield` · `fractalpus override` · `fractalpus packaging-parity` · `fractalpus parity-check`
+`fractalpus peer-review` · `fractalpus perturbation` · `fractalpus plan-council` · `fractalpus playbook` · `fractalpus podcast` · `fractalpus pqc` · `fractalpus pqc-release-verify`
+`fractalpus pre-pr-antibodies` · `fractalpus preset` · `fractalpus prior-art-gate` · `fractalpus profile` · `fractalpus profile-guard` · `fractalpus projects` · `fractalpus prompt`
+`fractalpus prompt-audit` · `fractalpus proof-verify` · `fractalpus proprioception` · `fractalpus quickstart` · `fractalpus quorum` · `fractalpus race` · `fractalpus reachability`
+`fractalpus recover-intent` · `fractalpus release-parity` · `fractalpus release-precut-gate` · `fractalpus release-sim` · `fractalpus release-train` · `fractalpus reopen-ideas`
+`fractalpus reopen-radar` · `fractalpus replay` · `fractalpus replay-card` · `fractalpus reply-discussion` · `fractalpus role-tournament` · `fractalpus roles` · `fractalpus route`
+`fractalpus routing` · `fractalpus routing-calibration` · `fractalpus rsi` · `fractalpus rsi-gate-synth` · `fractalpus rsi-loop` · `fractalpus rubric-antibodies` · `fractalpus s2-floor`
+`fractalpus s2-floor-activate` · `fractalpus sale-dala` · `fractalpus scar` · `fractalpus scorecard` · `fractalpus script` · `fractalpus script-hunt` · `fractalpus shadow-rsi` · `fractalpus shatter`
+`fractalpus shift` · `fractalpus ship` · `fractalpus ship-sharded` · `fractalpus showcase-airlock` · `fractalpus skill-config` · `fractalpus smartscript-compound` · `fractalpus smartscript-heal`
+`fractalpus smartscript-native` · `fractalpus smartscripts` · `fractalpus smartscripts-preflight` · `fractalpus smoke-check` · `fractalpus specialization` · `fractalpus speculative`
+`fractalpus stack-detect` · `fractalpus stack-profile` · `fractalpus start` · `fractalpus status` · `fractalpus studio` · `fractalpus supervisor-daemon` · `fractalpus swarm-summary`
+`fractalpus tablets` · `fractalpus team` · `fractalpus telemetry` · `fractalpus top` · `fractalpus topology` · `fractalpus train` · `fractalpus transfer-crucible` · `fractalpus triad-demo`
+`fractalpus truth-check` · `fractalpus ui` · `fractalpus upgrade` · `fractalpus upgrade-chaos` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus verify-falsify` · `fractalpus vitals`
+`fractalpus voi-plan` · `fractalpus watch` · `fractalpus watchdog` · `fractalpus wheel-purity` · `fractalpus wire` · `fractalpus wire-mesh` · `fractalpus witness-audit` · `fractalpus work-market`
+`fractalpus worktree` · `fractalpus worktree-gc` · `fractalpus worktree-pool`
 <!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:END -->
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).

@@ -1037,3 +1037,47 @@ def evict_disguised_native_binaries(
         "preserved": preserved,
         "quarantine_dir": str(qdir),
     }
+
+
+from fractalpus.upgrade_cells import (
+    shadow_eviction_parity_verifier as _shadow_eviction_parity_verifier,
+)
+
+
+def verify_shadow_eviction_parity(
+    plugins_dir: Path | str,
+    *,
+    canonical_binary: Path | str | None = None,
+    search_dirs: Sequence[Path | str] | None = None,
+    dry_run: bool = False,
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.05,
+    retry_queue_path: Path | None = None,
+    move_fn: Callable[[Path, Path], Any] | None = None,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
+    version_runner: Callable[[Path], str] | None = None,
+    probe_version: bool = False,
+    shim_names: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Delegate shadow eviction parity verification and SHA-384 receipt emission."""
+    resolved_shim_names = (
+        _shadow_eviction_parity_verifier.DEFAULT_SHIM_NAMES
+        if shim_names is None
+        else shim_names
+    )
+    return _shadow_eviction_parity_verifier.verify_shadow_eviction_parity(
+        plugins_dir,
+        canonical_binary=canonical_binary,
+        search_dirs=search_dirs,
+        dry_run=dry_run,
+        max_attempts=max_attempts,
+        retry_delay_s=retry_delay_s,
+        retry_queue_path=retry_queue_path,
+        move_fn=move_fn,
+        process_lister=process_lister,
+        process_killer=process_killer,
+        version_runner=version_runner,
+        probe_version=probe_version,
+        shim_names=resolved_shim_names,
+    )

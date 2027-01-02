@@ -14,7 +14,6 @@ from fractalpus.bus.retire import (
     normalize_loopback_address,
 )
 from fractalpus.bus.self_cleaning_lease import LeaseManager
-from scripts.bench_fast_spawn_live_rpc_50 import run_benchmark_with_hooks
 
 
 def _write_json(path: pathlib.Path, payload: dict[str, Any]) -> pathlib.Path:
@@ -237,43 +236,3 @@ def test_recursive_retire_still_retires_children(tmp_path: pathlib.Path) -> None
     assert (shifts_dir / "archive" / "cid-parent.json").is_file()
     assert mgr.has_active_lease("cid-child") is False
     assert mgr.has_active_lease("cid-parent") is False
-
-
-@pytest.mark.parametrize("mode", ["live-rpc", "fast-spawn"])
-def test_bench_live_rpc_and_fast_spawn_receipt_and_gate(mode: str) -> None:
-    def _spawn(idx: int) -> str:
-        return f"cid-{mode}-{idx:02d}"
-
-    def _retire(cid: str, *, archive: bool = True, recursive: bool = False) -> dict[str, Any]:
-        return {"cid": cid, "archived": archive, "recursive": recursive}
-
-    pass_receipt = run_benchmark_with_hooks(
-        count=3,
-        concurrency=1,
-        mode=mode,
-        p95_gate_sec=3.0,
-        spawn_fn=_spawn,
-        retire_fn=_retire,
-    )
-    assert pass_receipt["mode"] == mode
-    assert pass_receipt["leak_count"] == 0
-    assert pass_receipt["error_count"] == 0
-    assert pass_receipt["gate_threshold_s"] == 3.0
-    for key in ("spawn_p95_s", "retire_p95_s", "p95_s"):
-        assert key in pass_receipt
-        assert isinstance(pass_receipt[key], float)
-        assert pass_receipt[key] >= 0.0
-    assert pass_receipt["gate_verdict"] == "PASS"
-
-    fail_receipt = run_benchmark_with_hooks(
-        count=2,
-        concurrency=1,
-        mode=mode,
-        p95_gate_sec=0.0,
-        spawn_fn=_spawn,
-        retire_fn=_retire,
-    )
-    assert fail_receipt["mode"] == mode
-    assert fail_receipt["leak_count"] == 0
-    assert fail_receipt["gate_threshold_s"] == 0.0
-    assert fail_receipt["gate_verdict"] == "FAIL"

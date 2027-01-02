@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
-from email.message import Message
-import importlib.util
 import io
 import json
-from pathlib import Path
 import threading
-from typing import Any
+from collections.abc import Mapping
+from email.message import Message
+from pathlib import Path
+from typing import Any, Self
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
@@ -42,7 +41,6 @@ from fractalpus.sovereign.ephemeral_mind import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SWEEP_SCRIPT_PATH = REPO_ROOT / "scripts" / "run_100mind_sovereign_sweep.py"
 
 _UNLIMITED_TOPOLOGY_CONFIG: dict[str, Any] = {
     "topology": {
@@ -70,19 +68,6 @@ def _synthetic_posix_user_path() -> str:
     return "/home/" + "sample_user/private.env"
 
 
-def _load_sweep_module() -> Any:
-    """Load scripts/run_100mind_sovereign_sweep.py via importlib without sys.path edits."""
-    assert SWEEP_SCRIPT_PATH.is_file(), f"Expected sweep script at {SWEEP_SCRIPT_PATH}"
-    spec = importlib.util.spec_from_file_location(
-        "mg11_run_100mind_sovereign_sweep",
-        str(SWEEP_SCRIPT_PATH),
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def _load_hyper_squad_module() -> Any:
     from fractalpus.sovereign import hyper_squad_runner
 
@@ -96,10 +81,10 @@ class _FakeHTTPResponse:
     def read(self) -> bytes:
         return self._raw
 
-    def __enter__(self) -> _FakeHTTPResponse:
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         return None
 
 
@@ -834,61 +819,6 @@ def _seed_temp_repo(tmp_path: Path, organ_count: int = 15) -> Path:
     return tmp_path
 
 
-def test_sweep_script_run_sweep_and_cli_dry_run(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    sweep_mod = _load_sweep_module()
-    repo = _seed_temp_repo(tmp_path, organ_count=15)
-
-    out_path = tmp_path / ".ops" / "sovereign" / "activation_map.json"
-    requested_minds = 12
-    summary = sweep_mod.run_sweep(
-        repo_root=repo,
-        minds=requested_minds,
-        output=out_path,
-        dry_run=True,
-    )
-    assert isinstance(summary, dict)
-    assert out_path.is_file()
-
-    payload = json.loads(out_path.read_text(encoding="utf-8"))
-    assert payload["schema_version"] == "DecisionContractV1"
-    assert payload["provenance"] == "dry_run"
-    assert payload["portal_chain_verified"] is True
-
-    entries = payload["decision_contracts"]
-    assert isinstance(entries, list)
-    assert len(entries) == requested_minds
-    for entry in entries:
-        assert entry["schema_version"] == "DecisionContractV1"
-        assert entry["provenance"] == "dry_run"
-        assert entry["compost_eligible"] is False
-
-    out_cli = tmp_path / ".ops" / "sovereign" / "activation_map_cli.json"
-    exit_code = sweep_mod.main(
-        [
-            "--repo-root",
-            str(repo),
-            "--minds",
-            "5",
-            "--output",
-            str(out_cli),
-            "--dry-run",
-        ]
-    )
-    assert exit_code == 0
-    assert out_cli.is_file()
-
-    stdout_text = capsys.readouterr().out.strip()
-    cli_summary = json.loads(stdout_text)
-    assert isinstance(cli_summary, dict)
-    cli_payload = json.loads(out_cli.read_text(encoding="utf-8"))
-    assert cli_payload["schema_version"] == "DecisionContractV1"
-    assert cli_payload["provenance"] == "dry_run"
-    assert cli_payload["portal_chain_verified"] is True
-
-
 # ---------------------------------------------------------------------------
 # (e) Anti-sandbagging invariant check across MG11 files
 # ---------------------------------------------------------------------------
@@ -899,11 +829,9 @@ def test_mg11_files_have_zero_invented_parallel_caps() -> None:
         "fractalpus/intel/openrouter_client.py",
         "fractalpus/intel/provider_router.py",
         "fractalpus/sovereign/hyper_squad_runner.py",
-        "scripts/run_100mind_sovereign_sweep.py",
         "tests/test_mg11_1000way_squad_zero_spoon.py",
     )
     required_l2c_paths = (
-        "scripts/run_100mind_sovereign_sweep.py",
         "tests/test_mg11_1000way_squad_zero_spoon.py",
     )
     for rel in required_l2c_paths:

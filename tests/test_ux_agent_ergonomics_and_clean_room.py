@@ -2,11 +2,7 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
-import json
 import pathlib
-import subprocess
-import sys
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -26,18 +22,8 @@ from fractalpus.bus.launch_cells.context_binding import (
 from fractalpus.bus.launch_cells.worktree_and_gh import (
     enrich_lane_with_ghost_hands_context,
 )
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-DOGFOOD_SCRIPT = REPO_ROOT / "scripts" / "dogfood_clean_room_onboarding_ux.py"
-
-
-def _load_dogfood_module() -> Any:
-    spec = importlib.util.spec_from_file_location("dogfood_clean_room_onboarding_ux", DOGFOOD_SCRIPT)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 # ---------------------------------------------------------------------------
@@ -353,91 +339,3 @@ def test_sidebar_title_guard_preserves_normal_human_titles() -> None:
     normal = "Fix OAuth2 callback & retry #123"
     assert sanitize_conversation_title(normal) == normal
     assert format_sidebar_title(normal, prepend_level=False) == normal
-
-
-# ---------------------------------------------------------------------------
-# 5. Clean-room dogfood crucible
-# ---------------------------------------------------------------------------
-
-
-def test_dogfood_clean_room_scope_live() -> None:
-    proc = subprocess.run(
-        [sys.executable, str(DOGFOOD_SCRIPT), "--scope", "clean-room", "--json"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-        check=False,
-        **windows_silent_subprocess_kwargs(),
-    )
-    assert proc.returncode == 0, f"clean-room failed: stdout={proc.stdout}\nstderr={proc.stderr}"
-    payload = json.loads(proc.stdout)
-    assert payload["ok"] is True
-    names = {c["name"] for c in payload["checks"]}
-    assert {"greenfield_clean_room", "brownfield_clean_room"} <= names
-
-
-def test_dogfood_ergonomics_scope_live() -> None:
-    proc = subprocess.run(
-        [sys.executable, str(DOGFOOD_SCRIPT), "--scope", "ergonomics", "--json"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        check=False,
-        **windows_silent_subprocess_kwargs(),
-    )
-    assert proc.returncode == 0, f"ergonomics failed: stdout={proc.stdout}\nstderr={proc.stderr}"
-    payload = json.loads(proc.stdout)
-    assert payload["ok"] is True
-    names = {c["name"] for c in payload["checks"]}
-    assert "agent_ergonomics" in names
-
-
-def test_dogfood_check_readme_dual_surface_clean_and_broken(tmp_path: pathlib.Path) -> None:
-    dogfood = _load_dogfood_module()
-
-    clean_readme = tmp_path / "README_clean.md"
-    clean_readme.write_text(
-        "# Fractalpus\n\n"
-        "Run `/init` to get started.\n\n"
-        "```text\n"
-        "Short prompt line well under 86 columns.\n"
-        "```\n",
-        encoding="utf-8",
-    )
-    clean_res = dogfood.check_readme_dual_surface(REPO_ROOT, readme_path=clean_readme)
-    assert clean_res["name"] == "readme_dual_surface"
-    assert clean_res["ok"] is True
-
-    broken_link_readme = tmp_path / "README_broken_link.md"
-    broken_link_readme.write_text(
-        "# Fractalpus\n\nUse [init](slashCommand;init) here.\n",
-        encoding="utf-8",
-    )
-    link_res = dogfood.check_readme_dual_surface(REPO_ROOT, readme_path=broken_link_readme)
-    assert link_res["ok"] is False
-    assert "slashCommand" in link_res["detail"]
-
-    long_prompt_readme = tmp_path / "README_long_prompt.md"
-    long_prompt_readme.write_text(
-        "# Fractalpus\n\n```text\n" + ("x" * 95) + "\n```\n",
-        encoding="utf-8",
-    )
-    long_res = dogfood.check_readme_dual_surface(REPO_ROOT, readme_path=long_prompt_readme)
-    assert long_res["ok"] is False
-    assert "86" in long_res["detail"]
-
-
-def test_dogfood_check_pp_auto_invoke_well_formed() -> None:
-    dogfood = _load_dogfood_module()
-    assert callable(dogfood.check_pp_auto_invoke)
-    res = dogfood.check_pp_auto_invoke(REPO_ROOT)
-    assert isinstance(res, dict)
-    assert res.get("name") == "pp_auto_invoke"
-    assert isinstance(res.get("ok"), bool)
-    assert isinstance(res.get("detail"), str) and res["detail"].strip() != ""

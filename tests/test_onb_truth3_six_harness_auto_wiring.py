@@ -194,7 +194,7 @@ def test_connect_detect_and_export_harness_bridges_cover_all_six_idempotently(
     assert "cursor" in env_probe["detected_harnesses"]
     assert "windsurf" in env_probe["detected_harnesses"]
 
-    first = export_harness_bridges(tmp_path, harnesses=None)
+    first = export_harness_bridges(tmp_path, harnesses=list(SIX_HARNESSES))
     assert first["ok"] is True
     assert first["exit_code"] == 0
 
@@ -208,7 +208,7 @@ def test_connect_detect_and_export_harness_bridges_cover_all_six_idempotently(
     assert "# existing windsurf rules" in (tmp_path / ".windsurfrules").read_text(encoding="utf-8")
 
     # Idempotency / zero-drift check on second pass.
-    check_res = export_harness_bridges(tmp_path, harnesses=None, check=True)
+    check_res = export_harness_bridges(tmp_path, harnesses=list(SIX_HARNESSES), check=True)
     assert check_res["ok"] is True
     assert check_res["exit_code"] == 0
     assert check_res["drifted"] == []

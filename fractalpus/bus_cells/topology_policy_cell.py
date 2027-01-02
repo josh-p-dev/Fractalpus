@@ -1,8 +1,8 @@
 """Reservation conflict validation and Brooks's Law topology policy cell extracted verbatim from scripts/org_bus.py."""
 from __future__ import annotations
 
-from datetime import datetime
 import pathlib
+from datetime import datetime
 from typing import Any
 
 from ._shared import get_org_bus

@@ -1385,41 +1385,157 @@ def _render(view: dict[str, Any], args: Any) -> str:
     return format_dad(view)
 
 
+def _build_native_telemetry(
+    *,
+    used_native: bool,
+    latency_ms: float,
+    fallback_reason: str | None,
+) -> dict[str, Any]:
+    """Build honest native dispatch telemetry payload."""
+    is_native = bool(used_native)
+    return {
+        "used_native": is_native,
+        "latency_ms": round(max(0.0, float(latency_ms)), 3),
+        "fallback_reason": (
+            None
+            if is_native
+            else (str(fallback_reason).strip() if fallback_reason else "native_unavailable")
+        ),
+    }
+
+
+def _try_run_native_status_binary(
+    resolved_root: Path,
+    *,
+    shifts_dir: str | os.PathLike[str] | None = None,
+    timeout_s: float | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve, verify, and invoke ``fractalpus-native status --json``.
+
+    Reuses ``fractalpus.cli_native_portal.resolve_native_binary`` for fail-closed
+    SHA-256 verification. Returns ``(payload, fallback_reason)`` where
+    ``payload`` is a validated ``status_view.v1`` dict on success or ``None``
+    with a concrete ``fallback_reason`` on any failure.
+    """
+    try:
+        from fractalpus.cli_native_portal import (
+            _win_kwargs,
+            is_native_disabled,
+            resolve_native_binary,
+        )
+    except (ImportError, OSError, ValueError):
+        return None, "native_portal_unavailable"
+
+    if is_native_disabled():
+        return None, "native_disabled"
+
+    exe, _sha, reason = resolve_native_binary(resolved_root)
+    if exe is None:
+        return None, reason or "binary_not_found"
+
+    import subprocess
+
+    eff_timeout = timeout_s
+    if eff_timeout is None:
+        raw_timeout = os.environ.get("FRACTALPUS_NATIVE_PORTAL_TIMEOUT_S", "").strip()
+        try:
+            eff_timeout = max(0.1, float(raw_timeout)) if raw_timeout else 2.0
+        except ValueError:
+            eff_timeout = 2.0
+
+    native_args = [str(exe), "status", "--repo", str(resolved_root)]
+    if shifts_dir is not None:
+        native_args.extend(["--shifts-dir", str(shifts_dir)])
+    native_args.append("--json")
+
+    try:
+        proc = subprocess.run(
+            native_args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=eff_timeout,
+            check=False,
+            **_win_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return None, "native_timeout"
+    except OSError:
+        return None, "native_os_error"
+
+    if proc.returncode != 0:
+        return None, f"native_exit_{proc.returncode}"
+
+    stdout_text = (proc.stdout or "").strip()
+    if not stdout_text:
+        return None, "native_empty_stdout"
+
+    try:
+        payload = json.loads(stdout_text)
+    except (ValueError, TypeError):
+        return None, "native_invalid_json"
+
+    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
+        return None, "native_schema_mismatch"
+
+    return payload, None
+
+
+def dispatch_status_native(
+    repo_root: str | os.PathLike[str] | None = None,
+    *,
+    shifts_dir: str | os.PathLike[str] | None = None,
+    cache: dict[str, tuple[tuple[int, int], Any]] | None = None,
+    timeout_s: float | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Dispatch status through verified ``fractalpus-native status --json`` with fallback telemetry.
+
+    Returns ``(view, telemetry)`` where ``telemetry`` always carries:
+    ``used_native`` (bool), ``latency_ms`` (float), and ``fallback_reason`` (str | None).
+    """
+    t0 = time.perf_counter()
+    resolved_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+
+    payload, fallback_reason = _try_run_native_status_binary(
+        resolved_root,
+        shifts_dir=shifts_dir,
+        timeout_s=timeout_s,
+    )
+    if payload is not None:
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        telemetry = _build_native_telemetry(
+            used_native=True,
+            latency_ms=latency_ms,
+            fallback_reason=None,
+        )
+        return payload, telemetry
+
+    view = read_status(repo_root, shifts_dir=shifts_dir, cache=cache)
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    telemetry = _build_native_telemetry(
+        used_native=False,
+        latency_ms=latency_ms,
+        fallback_reason=fallback_reason,
+    )
+    return view, telemetry
+
+
 def _try_dispatch_native_status(
     repo_root: str | os.PathLike[str] | None,
     *,
     shifts_dir: str | os.PathLike[str] | None = None,
     cache: dict[str, tuple[tuple[int, int], Any]] | None = None,
 ) -> dict[str, Any]:
-    """Attempt native status dispatch in CLI mode with silent fail-open Python fallback."""
-    def _py_fallback() -> dict[str, Any]:
-        return read_status(repo_root, shifts_dir=shifts_dir, cache=cache)
-
-    if os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD") == "1":
-        return _py_fallback()
-
-    resolved_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
-    native_args: list[str] = ["--repo", str(resolved_root)]
-    if shifts_dir is not None:
-        native_args.extend(["--shifts-dir", str(shifts_dir)])
-    native_args.append("--json")
-
-    try:
-        from fractalpus.native_cutover.manager import NativeCutoverManager
-
-        manager = NativeCutoverManager(resolved_root)
-        result = manager.dispatch_hot_path(
-            "status",
-            native_args,
-            fallback_fn=_py_fallback,
-        )
-        payload = getattr(result, "value", None)
-        if isinstance(payload, dict) and payload.get("schema_version") == SCHEMA_VERSION:
-            return payload
-    except Exception:
-        pass
-
-    return _py_fallback()
+    """Attempt native status dispatch in CLI mode with fail-open Python fallback and telemetry."""
+    view, telemetry = dispatch_status_native(
+        repo_root,
+        shifts_dir=shifts_dir,
+        cache=cache,
+    )
+    enriched = dict(view)
+    enriched["native_dispatch"] = telemetry
+    return enriched
 
 
 def main(argv: list[str] | None = None) -> int:

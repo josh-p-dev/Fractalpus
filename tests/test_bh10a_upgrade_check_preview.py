@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import subprocess
 import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -65,27 +67,30 @@ def _patch_cell_deps(
     auto_hook: bool = False,
     plugin_root: Path | None = None,
 ) -> None:
-    def _fake_fetch() -> dict[str, Any]:
+    if plugin_root is not None:
+        monkeypatch.setenv("FRACTALPUS_ROOT", str(plugin_root))
+        plugin_root.mkdir(parents=True, exist_ok=True)
+        (plugin_root / "pyproject.toml").write_text(
+            f'[project]\nname = "fractalpus"\nversion = "{installed_version}"\n',
+            encoding="utf-8",
+        )
+        hooks_json = plugin_root / "hooks" / "hooks.json"
+        if auto_hook:
+            hooks_json.parent.mkdir(parents=True, exist_ok=True)
+            hooks_json.write_text(
+                json.dumps({"hooks": {"SessionStart": ["auto_upgrade"]}}),
+                encoding="utf-8",
+            )
+        elif hooks_json.exists():
+            hooks_json.unlink()
+
+    def _fake_urlopen(*_args: Any, **_kwargs: Any) -> io.BytesIO:
         if fetch_error is not None:
             raise fetch_error
-        return release if release is not None else {}
+        payload = release if release is not None else {}
+        return io.BytesIO(json.dumps(payload).encode("utf-8"))
 
-    def _fake_cli_attr(name: str, default: Any = None) -> Any:
-        mapping: dict[str, Any] = {
-            "find_plugin_root": lambda: plugin_root or Path("."),
-            "get_plugin_version": lambda _root=None: installed_version,
-            "_fetch_latest_github_release": _fake_fetch,
-            "_is_auto_upgrade_hook_enabled": lambda: auto_hook,
-            "_refresh_plugin_install": lambda **_kw: (_ for _ in ()).throw(
-                AssertionError("_refresh_plugin_install must not be called for --check")
-            ),
-            "_cmd_upgrade_from_github": lambda *_a, **_kw: (_ for _ in ()).throw(
-                AssertionError("_cmd_upgrade_from_github must not be called for --check")
-            ),
-        }
-        return mapping.get(name, default)
-
-    monkeypatch.setattr(upgrade_cell, "_cli_attr", _fake_cli_attr)
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
 
 
 def test_up_to_date_text_and_json_parity(
@@ -286,6 +291,7 @@ def test_check_has_zero_side_effects(
 ) -> None:
     repo_dir = tmp_path / "repo"
     plugins_dir = tmp_path / "plugins"
+    plugin_root = tmp_path / "plugin_root"
     repo_dir.mkdir()
     plugins_dir.mkdir()
 
@@ -297,7 +303,7 @@ def test_check_has_zero_side_effects(
         monkeypatch,
         installed_version="5.21.0",
         release={"tag_name": "v5.22.0", "body": "- New feature\n"},
-        plugin_root=repo_dir,
+        plugin_root=plugin_root,
     )
 
     rc = upgrade_cell.cmd_upgrade(
@@ -314,50 +320,42 @@ def test_check_has_zero_side_effects(
 )
 def test_upgrade_cmd_routes_check_without_side_effects(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     latest: bool,
     from_github: bool,
 ) -> None:
     calls: list[str] = []
+    repo_dir = tmp_path / "repo"
+    plugins_dir = tmp_path / "plugins"
+    repo_dir.mkdir()
+    plugins_dir.mkdir()
 
     class _FakeCli:
         def cmd_upgrade(self, args: argparse.Namespace) -> int:
             calls.append(f"cli_upgrade:check={args.check}")
             return 0
 
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
-    monkeypatch.setattr(
-        upgrade_cmd,
-        "_should_run_day0_awakening",
-        lambda _a: (_ for _ in ()).throw(
-            AssertionError("_should_run_day0_awakening must not be called for --check")
-        ),
-    )
-    monkeypatch.setattr(
-        upgrade_cmd,
-        "_refresh_gh_binaries",
-        lambda **_kw: (_ for _ in ()).throw(
-            AssertionError("_refresh_gh_binaries must not be called for --check")
-        ),
-    )
-    monkeypatch.setattr(
-        upgrade_cmd,
-        "_refresh_native_blood_binaries",
-        lambda **_kw: (_ for _ in ()).throw(
-            AssertionError("_refresh_native_blood_binaries must not be called for --check")
-        ),
-    )
-    monkeypatch.setattr(
-        upgrade_cmd,
-        "_run_live_release_gate",
-        lambda **_kw: (_ for _ in ()).throw(
-            AssertionError("_run_live_release_gate must not be called for --check")
-        ),
-    )
+    def _forbid_subprocess(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("subprocess.run must not be called when routing --check")
 
-    args = _make_check_args(latest=latest, from_github=from_github)
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("urllib.request.urlopen must not be called when routing --check")
+
+    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    args = _make_check_args(
+        latest=latest,
+        from_github=from_github,
+        repo=repo_dir,
+        plugins_dir=plugins_dir,
+    )
     rc = upgrade_cmd.cmd_upgrade(args)
     assert rc == 0
     assert calls == ["cli_upgrade:check=True"]
+    assert list(repo_dir.iterdir()) == []
+    assert list(plugins_dir.iterdir()) == []
 
 
 def test_unknown_version_comparison_helper() -> None:

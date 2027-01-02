@@ -252,10 +252,10 @@ def test_graph_archive_resolution_jsonl_and_to_dict(tmp_path: Path) -> None:
     assert payload["dangling_edges"] == []
 
 
-def test_rsi_cli_organs_reports_causal_memory_integrity_verifier(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from fractalpus.rsi.cli import main as rsi_main
+def test_post_wave_orchestrator_verifies_causal_memory_integrity(tmp_path: Path) -> None:
+    from fractalpus.consolidation.sleep_engine_cells.post_wave_orchestrator import (
+        _verify_causal_memory_integrity,
+    )
 
     ops_dir = tmp_path / "ops"
     graph = BiTemporalCausalGraph(ops_dir)
@@ -269,19 +269,10 @@ def test_rsi_cli_organs_reports_causal_memory_integrity_verifier(
         )
     )
 
-    exit_code = rsi_main(
-        ["organs", "--repo-root", str(tmp_path), "--ops-dir", str(ops_dir), "--json"]
-    )
-    captured = capsys.readouterr()
-    assert exit_code == 0
-    payload = json.loads(captured.out)
-    organs = {entry["name"]: entry for entry in payload["organs"]}
-    assert "causal_memory_integrity_verifier" in organs
-    verifier_entry = organs["causal_memory_integrity_verifier"]
-    assert verifier_entry["status"] == "ready"
-    summary = verifier_entry["summary"]
-    assert summary["passed"] is True
-    assert summary["total_entries"] >= 2
-    assert summary["valid_entries"] >= 2
-    assert summary["dangling_edge_count"] == 0
-    assert summary["cycle_count"] == 0
+    receipt = _verify_causal_memory_integrity(ops_dir)
+    assert receipt["status"] == "ok"
+    assert receipt["passed"] is True
+    assert receipt["total_entries"] >= 2
+    assert receipt["valid_entries"] >= 2
+    assert receipt["dangling_edge_count"] == 0
+    assert receipt["cycle_count"] == 0

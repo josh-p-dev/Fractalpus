@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -12,10 +9,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping
 
 from fractalpus.autopilot.merge_batch_planner import (
     DEFAULT_HOSTED_JEV_TRIAGE_ENABLED as DEFAULT_HOSTED_JEV_TRIAGE_ENABLED,
@@ -119,7 +115,6 @@ from fractalpus.merge_train_cells.reconcile_loop import (
     reconcile_pr,
 )
 from fractalpus.specialization.jev_triage import (
-    HostedJevTriageReceipt,
     triage_with_hosted_jev,
 )
 from fractalpus.autopilot.merge_train_cells import (

@@ -1000,14 +1000,24 @@ def _ingest_reflex_drafts(
     deadline: float,
     shadow_replay_fn: Any,
     expected_shadow_digest: str | None,
-) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """Scan, filter, shadow-verify, and graduate genuine multi-step ``reflex_drafts/``."""
+    cursor_state: dict[str, Any] | None = None,
+) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[str], bool, bool]:
+    """Scan, filter, shadow-verify, and graduate genuine multi-step ``reflex_drafts/``.
+
+    Uses an incremental cursor in ``cursor_state["reflex_draft_cursor"]`` so multi-draft
+    ticks that hit ``deadline`` resume at the next draft on the following tick instead
+    of starving later valid drafts behind earlier ones.
+    """
     drafts_dir = repo_root / DEFAULT_REFLEX_DRAFTS_RELPATH
     if not drafts_dir.is_dir():
-        return (0, [], [], [], [], [])
+        return (0, [], [], [], [], [], False, False)
 
     from fractalpus.consolidation.reflex_cells.trace_compiler import (
         check_reflex_draft_candidate,
+    )
+    from fractalpus.smartscripts.recorder import (
+        PROVENANCE_LIVE,
+        emit_capability_ledger_event,
     )
 
     scanned = 0
@@ -1016,12 +1026,43 @@ def _ingest_reflex_drafts(
     shadow_receipts: list[dict[str, Any]] = []
     shadow_gate_rejected: list[dict[str, Any]] = []
     crystallized_names: list[str] = []
+    draft_budget_hit = False
+    draft_cursor_advanced = False
 
     target_store = store_dir if auto_activate else staged_dir
+    all_drafts = sorted(drafts_dir.glob("*.json"))
+    if not all_drafts:
+        return (0, [], [], [], [], [], False, False)
 
-    for draft_path in sorted(drafts_dir.glob("*.json")):
+    last_draft_name = ""
+    if isinstance(cursor_state, dict):
+        raw_dc = cursor_state.get("reflex_draft_cursor")
+        if isinstance(raw_dc, Mapping):
+            last_draft_name = str(raw_dc.get("last_draft_name") or "").strip()
+
+    start_idx = 0
+    if last_draft_name:
+        for idx, dp in enumerate(all_drafts):
+            if dp.name > last_draft_name:
+                start_idx = idx
+                break
+        else:
+            start_idx = 0
+            last_draft_name = ""
+
+    ordered_drafts = all_drafts[start_idx:] + all_drafts[:start_idx]
+    ledger_path = repo_root / ".ops" / "capability_ledger.jsonl"
+
+    for draft_path in ordered_drafts:
         if time.monotonic() >= deadline:
+            draft_budget_hit = True
             break
+        if isinstance(cursor_state, dict):
+            cursor_state["reflex_draft_cursor"] = {
+                "last_draft_name": draft_path.name,
+                "updated_at_utc": _utc_iso(),
+            }
+            draft_cursor_advanced = True
         name_low = draft_path.name.lower()
         if name_low in _REFLEX_DRAFT_SKIP_FILENAMES or name_low.endswith(".shadow_receipt.json"):
             continue
@@ -1156,6 +1197,24 @@ def _ingest_reflex_drafts(
                         "activated_at_utc": now_iso,
                     },
                 )
+            try:
+                emit_capability_ledger_event(
+                    ledger_path,
+                    capability_id=skill_id,
+                    state="verified",
+                    kind="smartscript",
+                    gear="S0",
+                    newly_crystallized=True,
+                    provenance=PROVENANCE_LIVE,
+                    detail={
+                        "version": 1,
+                        "script_sha256": script_sha,
+                        "source_draft": draft_path.name,
+                        "source_kind": "reflex_draft_shadow_verified",
+                    },
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                pass
 
         shadow_receipts.append(decision.to_dict())
         graduated.append(
@@ -1172,7 +1231,20 @@ def _ingest_reflex_drafts(
         )
         crystallized_names.append(skill_id)
 
-    return (scanned, rejected, graduated, shadow_receipts, shadow_gate_rejected, crystallized_names)
+    if not draft_budget_hit and isinstance(cursor_state, dict) and "reflex_draft_cursor" in cursor_state:
+        cursor_state.pop("reflex_draft_cursor", None)
+        draft_cursor_advanced = True
+
+    return (
+        scanned,
+        rejected,
+        graduated,
+        shadow_receipts,
+        shadow_gate_rejected,
+        crystallized_names,
+        draft_budget_hit,
+        draft_cursor_advanced,
+    )
 
 
 def _process_repo(
@@ -1232,6 +1304,11 @@ def _process_repo(
     reflex_drafts_graduated: list[dict[str, Any]] = []
     depot_available = _is_depot_available()
 
+    new_entries: list[dict[str, Any]] = []
+    new_bytes_read = 0
+    cursor_advanced = False
+    budget_hit = False
+
     # 0. Ingest, filter, shadow-verify, and graduate genuine multi-step reflex_drafts/
     # BEFORE the 2 MiB transcript byte-cap scan so large WAL files can never starve
     # draft graduation (#9998).
@@ -1243,6 +1320,8 @@ def _process_repo(
             d_receipts,
             d_gate_rejected,
             d_names,
+            d_budget_hit,
+            d_cursor_advanced,
         ) = _ingest_reflex_drafts(
             repo_root,
             store_dir=store_dir,
@@ -1253,12 +1332,17 @@ def _process_repo(
             deadline=deadline,
             shadow_replay_fn=shadow_replay_fn,
             expected_shadow_digest=expected_shadow_digest,
+            cursor_state=cursor_state,
         )
         reflex_drafts_scanned += d_scanned
         reflex_drafts_rejected.extend(d_rejected)
         reflex_drafts_graduated.extend(d_graduated)
         shadow_receipts.extend(d_receipts)
         shadow_gate_rejected.extend(d_gate_rejected)
+        if d_budget_hit:
+            budget_hit = True
+        if d_cursor_advanced:
+            cursor_advanced = True
         for d_item in d_graduated:
             graduated_packs.append(d_item)
             d_sid = d_item["skill_id"]
@@ -1269,11 +1353,6 @@ def _process_repo(
         for d_name in d_names:
             if d_name not in newly_crystallized_names:
                 newly_crystallized_names.append(d_name)
-
-    new_entries: list[dict[str, Any]] = []
-    new_bytes_read = 0
-    cursor_advanced = False
-    budget_hit = False
 
     for rel_path in DEFAULT_WAL_RELPATHS:
         if time.monotonic() >= deadline or bytes_remaining <= 0:
@@ -1297,7 +1376,9 @@ def _process_repo(
             break
 
     # 1. Atomic Motif Graduation via mine_and_graduate()
-    if new_entries and not budget_hit and time.monotonic() < deadline:
+    # Process any newline-aligned chunk we already read even when the byte cap set
+    # budget_hit=True, so large WAL files never starve motif graduation (#10067).
+    if new_entries and time.monotonic() < deadline:
         target_store = store_dir if auto_activate else staged_dir
         target_store.mkdir(parents=True, exist_ok=True)
         fd, tmp_wal_name = tempfile.mkstemp(prefix=".crystallizer_wal_", suffix=".jsonl")
@@ -1315,6 +1396,7 @@ def _process_repo(
                     repo_root=repo_root,
                     shadow_cwd=repo_root,
                     timeout_sec=remaining_sec,
+                    deadline=deadline,
                 )
                 for rcpt in report.receipts:
                     if rcpt.status == "graduated":
@@ -1673,7 +1755,7 @@ def run_smartscript_crystallizer_tick(
         sorted_crystallized = sorted(newly_crystallized_names)
         status = (
             "budget_exhausted"
-            if budget_hit
+            if (budget_hit and not sorted_crystallized)
             else (
                 "idle"
                 if (new_bytes_read == 0 and reflex_drafts_scanned == 0)

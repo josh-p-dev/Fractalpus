@@ -130,24 +130,18 @@ def test_rewrite_hook_command_python_with_explicit_native_exe_quotes_both() -> N
 
 
 def test_maybe_auto_cutover_version_mismatch_falls_back_to_quoted_abs_python(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
     plugin_root = _stage_minimal_plugin_copy(tmp_path)
     hooks_json = plugin_root / "hooks.json"
-    fake_bin_dir = tmp_path / "bin" / "5.21.78"
-    fake_bin_dir.mkdir(parents=True)
-    fake_exe = fake_bin_dir / ("fractalpus-native.exe" if os.name == "nt" else "fractalpus-native")
-    fake_exe.write_bytes(b"fake")
 
-    monkeypatch.setattr(
-        "fractalpus.native_cutover.hooks_rewriter._probe_native_version",
-        lambda _exe: "0.1.0",
-    )
-
+    # Use the real Python executable as a genuine binary whose ``--version``
+    # reports a SemVer token (e.g. 3.12.x) that does not match 5.21.81, so
+    # maybe_auto_cutover_hooks_json exercises the real version-mismatch fallback.
     res = maybe_auto_cutover_hooks_json(
         hooks_json,
         expected_version="5.21.81",
-        native_hooks_exe=fake_exe,
+        native_hooks_exe=Path(sys.executable),
         python_exe=sys.executable,
     )
     assert res.ok is True
@@ -165,11 +159,9 @@ def test_copy_plugin_tree_and_stripped_path_canary_pass_live(
     )
     staged_dir = tmp_path / "staged" / "fractalpus"
 
-    # Simulate the live v5.21.81 upgrade condition: native binary version mismatch (5.21.78 vs 5.21.81).
-    monkeypatch.setattr(
-        "fractalpus.native_cutover.hooks_rewriter._resolve_candidate_native_exe",
-        lambda _exe, platform=None: None,
-    )
+    # Disable native hooks via the documented env var so _copy_plugin_tree
+    # takes the quoted-absolute-python fallback path without patching internals.
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_HOOKS", "1")
 
     _copy_plugin_tree(
         source_root,

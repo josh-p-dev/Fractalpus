@@ -1,3 +1,4 @@
+# wiring-exempt: reason=statically_imported_by_scripts_rsi_metrics_loaded_dynamically_by_profile_cmd expiry=2027-06-30
 """Pure-stdlib helper cells extracted from scripts/rsi_metrics.py (HYP-7B, #9609).
 
 Contains wave sorting, Levenshtein/parent-CID anomaly detection, wave delta

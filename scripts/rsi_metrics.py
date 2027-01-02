@@ -2887,7 +2887,7 @@ def _run_self_test() -> int:
         rec = _new_record(f"res-{i}")
         rec.update({
             "role": "researcher",
-            "model": "gemini-helium-medium",
+            "model": "mock-helium-medium",
             "status": "completed",
             "launch_utc": f"2026-12-19T0{i}:00:00Z",
             "completed_utc": f"2026-12-19T0{i}:02:00Z",
@@ -2896,7 +2896,7 @@ def _run_self_test() -> int:
         })
         sample_records.append(rec)
     low_rec = _new_record("arc-0")
-    low_rec.update({"role": "architect", "model": "gemini-4-neon-medium", "status": "completed"})
+    low_rec.update({"role": "architect", "model": "mock-neon-medium", "status": "completed"})
     sample_records.append(low_rec)
 
     scs = build_role_scorecards(sample_records, min_samples=3)
@@ -2931,7 +2931,7 @@ def _run_self_test() -> int:
     ro_ban = recommend_role_overrides(
         banned_card,
         min_samples=3,
-        cfg={"models": {"worker": "gemini-4-neon-high"}},
+        cfg={"models": {"worker": "mock-neon-high"}},
     )
     assert ro_ban["role_overrides"] == {}, ro_ban
 
@@ -2939,8 +2939,8 @@ def _run_self_test() -> int:
     assert _norm_level("l3") == "L3"
     assert _classify_model_tier("l3") == "l3"
     assert _classify_model_tier("l3_subagent") == "l3_subagent"
-    assert _classify_model_tier("gemini-helium-medium", level="L3") == "l3"
-    assert _classify_model_tier("gemini-helium-medium") == "worker"
+    assert _classify_model_tier("mock-helium-medium", level="L3") == "l3"
+    assert _classify_model_tier("mock-helium-medium") == "worker"
     cyc_nodes = {
         "a": {**_new_record("a"), "level": "L1", "parent_conversation_id": "b"},
         "b": {**_new_record("b"), "level": "L2", "parent_conversation_id": "a"},

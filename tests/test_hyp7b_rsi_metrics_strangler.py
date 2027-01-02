@@ -40,7 +40,7 @@ def _minimal_report() -> dict[str, Any]:
             "model_tier_mix": {
                 "coverage": {"recorded": 2, "total": 2},
                 "by_tier": {"l3": {"count": 1, "pct": 50.0}, "l2": {"count": 1, "pct": 50.0}},
-                "by_model": {"gemini-helium-low": {"count": 2, "pct": 100.0}},
+                "by_model": {"fixture-worker-low": {"count": 2, "pct": 100.0}},
             },
             "rotation": {"shift_handoffs_count": 0, "rotation_rate": 0.0, "trigger_levels": {}},
             "compactions": {"avg_per_shift": 0.0, "recorded_count": 2, "total_count": 2},
@@ -127,7 +127,7 @@ def _minimal_report() -> dict[str, Any]:
                 "level": "L0",
                 "role": "coordinator",
                 "slot": "l0-root",
-                "model": "gemini-helium-low",
+                "model": "fixture-worker-low",
                 "status": "completed",
             },
             {
@@ -136,7 +136,7 @@ def _minimal_report() -> dict[str, Any]:
                 "level": "L3",
                 "role": "builder",
                 "slot": "l3-b",
-                "model": "gemini-helium-low",
+                "model": "fixture-worker-low",
                 "status": "completed",
             },
         ],

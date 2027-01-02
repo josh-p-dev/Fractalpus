@@ -253,62 +253,74 @@ def _record_active_bai_and_specialist_memory_on_retire(
         _log_degraded_hook("routing_economy.retire_negative_ledger", exc, ops_dir=target_ops)
 
     # 1. Closed-loop RoleOutcomeV1 + bandit posterior + capability ledger attribution
+    # Always persist an honest RoleOutcomeV1 row on retire (both decisive-verified and
+    # UNVERIFIED_RETIREMENT_ONLY / non-decisive shifts) so .ops/roles/outcomes.jsonl and
+    # .ops/specialization/role_outcomes.jsonl stay live without fabricating pass credit.
     out["role_outcome_recorded"] = False
     out["role_outcome_effective"] = False
     _decisive_verified = five_state in {"VERIFIED_PASS", "VERIFIED_FAIL", "ROLLED_BACK"} and (
         evidence.get("outcome_verified") is True or five_state == "ROLLED_BACK"
     )
-    if _decisive_verified:
-        try:
-            from fractalpus.roles.outcomes import RoleOutcomeV1, record_role_outcome
+    _outcome_verified = bool(_decisive_verified)
+    try:
+        from fractalpus.roles.outcomes import RoleOutcomeV1, record_role_outcome
 
-            _role_id = str(role_val or specialist_id or "builder").strip()
-            _overlay_id = ",".join(overlay_ids) if overlay_ids else ""
-            _scar_count = int(evidence.get("scar_count") or 0)
-            _tokens_used = int(evidence.get("tokens_used") or 0)
-            _tokens_saved = int(evidence.get("tokens_saved") or 0)
-            _first_pass_ci = bool(evidence.get("first_pass_ci", five_state == "VERIFIED_PASS"))
+        _role_id = str(role_val or specialist_id or "builder").strip()
+        _overlay_id = ",".join(overlay_ids) if overlay_ids else ""
+        _scar_count = int(evidence.get("scar_count") or 0)
+        _tokens_used = int(evidence.get("tokens_used") or 0)
+        _tokens_saved = int(evidence.get("tokens_saved") or 0)
+        if _decisive_verified:
             _verified_pass = five_state == "VERIFIED_PASS"
+            _first_pass_ci = bool(evidence.get("first_pass_ci", five_state == "VERIFIED_PASS"))
             _effective = bool(evidence.get("effective", _verified_pass and _scar_count == 0))
-            _rec = RoleOutcomeV1(
-                role_id=_role_id,
-                version=str(evidence.get("role_version") or "1"),
-                overlay_id=_overlay_id,
-                shift_id=str(evidence.get("shift_id") or observation_id or ""),
-                cid=str(cid or ""),
-                verified_pass=_verified_pass,
-                first_pass_ci=_first_pass_ci,
-                scar_count=_scar_count,
-                tokens_used=_tokens_used,
-                tokens_saved=_tokens_saved,
-                effective=_effective,
-                metadata={
-                    "five_state": five_state,
-                    "task_family": task_family,
-                    "gear": gear_val,
-                    "squad_id": squad_id,
-                    "specialist_id": specialist_id,
-                    "reward_scalar": eff_reward,
-                    "fallback_arm": fallback_arm,
-                    "position_slot": position_slot,
-                    "is_placebo": bool(is_placebo),
-                    "persona_pair_id": persona_pair_id,
-                },
-            )
-            _ro_res = record_role_outcome(
-                target_ops.parent,
-                _rec,
-                trigger_auto_evolve=True,
-            )
-            out["role_outcome_recorded"] = bool(_ro_res.get("recorded"))
-            out["role_outcome_effective"] = bool(_ro_res.get("effective"))
-            out["role_outcome_bandit_entry"] = _ro_res.get("bandit_entry")
-            out["role_outcome_auto_evolve"] = _ro_res.get("auto_evolve")
-            out["bai_racer_updated"] = bool(_ro_res.get("recorded"))
-            out["specialist_memory_recorded"] = bool(_ro_res.get("recorded"))
-        except (OSError, ValueError, TypeError, ImportError, RuntimeError) as exc:
-            out["role_outcome_error"] = f"{type(exc).__name__}: {exc}"
-            _log_degraded_hook("roles.outcomes.record_role_outcome", exc, ops_dir=target_ops)
+        else:
+            _verified_pass = False
+            _first_pass_ci = False
+            _effective = False
+        _rec = RoleOutcomeV1(
+            role_id=_role_id,
+            version=str(evidence.get("role_version") or "1"),
+            overlay_id=_overlay_id,
+            shift_id=str(evidence.get("shift_id") or observation_id or ""),
+            cid=str(cid or ""),
+            verified_pass=_verified_pass,
+            first_pass_ci=_first_pass_ci,
+            scar_count=_scar_count,
+            tokens_used=_tokens_used,
+            tokens_saved=_tokens_saved,
+            effective=_effective,
+            metadata={
+                "five_state": five_state,
+                "outcome_verified": _outcome_verified,
+                "task_family": task_family,
+                "gear": gear_val,
+                "squad_id": squad_id,
+                "specialist_id": specialist_id,
+                "reward_scalar": eff_reward,
+                "fallback_arm": fallback_arm,
+                "position_slot": position_slot,
+                "is_placebo": bool(is_placebo),
+                "persona_pair_id": persona_pair_id,
+            },
+        )
+        _ro_res = record_role_outcome(
+            target_ops.parent,
+            _rec,
+            trigger_auto_evolve=True,
+        )
+        out["role_outcome_recorded"] = bool(_ro_res.get("recorded"))
+        out["role_outcome_effective"] = bool(_ro_res.get("effective"))
+        out["role_outcome_verified"] = _outcome_verified
+        out["role_outcome_bandit_entry"] = _ro_res.get("bandit_entry")
+        out["role_outcome_auto_evolve"] = _ro_res.get("auto_evolve")
+        out["bai_racer_updated"] = bool(
+            _ro_res.get("bandit_updated", _decisive_verified and bool(_ro_res.get("recorded")))
+        )
+        out["specialist_memory_recorded"] = bool(_ro_res.get("recorded"))
+    except (OSError, ValueError, TypeError, ImportError, RuntimeError) as exc:
+        out["role_outcome_error"] = f"{type(exc).__name__}: {exc}"
+        _log_degraded_hook("roles.outcomes.record_role_outcome", exc, ops_dir=target_ops)
 
     # 2. Live personality_chemistry trait evolution -> <ops_dir>/specialization/personas.jsonl (state='ACTIVE')
     # Gate strictly on decisive verified outcomes (VERIFIED_PASS / VERIFIED_FAIL / ROLLED_BACK);

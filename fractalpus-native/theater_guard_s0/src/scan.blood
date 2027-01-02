@@ -1,0 +1,1006 @@
+namespace theater_guard_s0
+
+@derive(Eq, Show, std.Json)
+pub struct TheaterFinding {
+    pub rule: str,
+    pub file: str,
+    pub line: u64,
+    pub message: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TheaterScanReceipt {
+    pub ok: bool,
+    pub findings: Vec<TheaterFinding>,
+    pub files_scanned: u64,
+    pub violations_count: u64,
+    pub engine: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TheaterHealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub version: str,
+    pub engine: str,
+    pub unsafe_free: bool,
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(to_lower_ascii(bytes[i]))
+    }
+    match (try out.to_str()) {
+        .Ok(res) => res,
+        .Err(_) => s.clone(),
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || is_ascii_digit(b) || b == 95u8
+}
+
+priv fn normalize_slashes(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+priv fn basename_of(rel_path: str) -> str {
+    let norm = normalize_slashes(rel_path)
+    let parts = norm.split("/")
+    if parts.is_empty() {
+        return norm
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn is_test_rel_path(rel_path: str) -> bool {
+    let norm = ascii_lower_str(normalize_slashes(rel_path))
+    let name = basename_of(norm)
+    if name.starts_with("test_") || name.ends_with("_test.py") {
+        return true
+    }
+    let parts = norm.split("/")
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        if part == "test" || part == "tests" || part == "__pycache__" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_skipped_dir_name(name: str) -> bool {
+    name == ".git"
+        || name == "__pycache__"
+        || name == ".worktrees"
+        || name == "worktrees"
+        || name == ".ops"
+        || name == "build"
+        || name == "dist"
+        || name == "node_modules"
+        || name == ".pytest_cache"
+        || name == ".mypy_cache"
+        || name == ".ruff_cache"
+        || name == ".venv"
+        || name == "venv"
+        || name == "target"
+        || name.ends_with(".egg-info")
+}
+
+priv fn is_skipped_worktree_rel(rel_path: str) -> bool {
+    let norm = normalize_slashes(rel_path)
+    let parts = norm.split("/")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p == "worktrees" || p == ".worktrees" || p == "build" || p == "dist" {
+            return true
+        }
+        if i + 1u64 < parts.len() && p == ".ops" && parts[i + 1u64] == "worktrees" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn leading_indent(line: str) -> u64 {
+    let b = std.bytes.of_str(line)
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn split_lines(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || bytes[i] == 10u8 {
+            let end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let slice_res = try std.text.from_utf8_slice(bytes[start..end])
+            match slice_res {
+                .Ok(s) => out.push(s),
+                .Err(_) => out.push(""),
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn bytes_to_lossy_str(data: [u8]) -> str {
+    let n = data.len()
+    let start: u64 = if n >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    match (try std.text.from_utf8_slice(data[start..n])) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn is_wave_snapshot_name(basename: str) -> bool {
+    let low = ascii_lower_str(basename)
+    if !low.starts_with("test_") {
+        return false
+    }
+    let b = std.bytes.of_str(low)
+    let n = b.len()
+    let i: u64 = 5u64
+    if i >= n {
+        return false
+    }
+    // Check test_w<N>_, test_s<N>_, test_wave<N>_
+    let d_start: u64 = 0u64
+    if b[i] == 115u8 {
+        // 's'
+        d_start = i + 1u64
+    } else if b[i] == 119u8 {
+        // 'w'
+        if i + 4u64 < n && b[i + 1u64] == 97u8 && b[i + 2u64] == 118u8 && b[i + 3u64] == 101u8 {
+            d_start = i + 4u64
+        } else {
+            d_start = i + 1u64
+        }
+    } else {
+        return false
+    }
+    if d_start >= n || !is_ascii_digit(b[d_start]) {
+        return false
+    }
+    let j = d_start
+    while j < n && is_ascii_digit(b[j]) {
+        j += 1u64
+    }
+    j < n && b[j] == 95u8
+}
+
+priv fn is_def_line(trimmed: str) -> bool {
+    trimmed.starts_with("def ") || trimmed.starts_with("async def ")
+}
+
+priv fn find_opt(hay: str, needle: str) -> Option<u64> {
+    match (try hay.find(needle)) {
+        .Ok(pos) => .Some(pos),
+        .Err(_) => .None,
+    }
+}
+
+priv fn extract_def_name(trimmed: str) -> str {
+    let after = if trimmed.starts_with("async def ") {
+        trimmed[10u64..trimmed.len()]
+    } else if trimmed.starts_with("def ") {
+        trimmed[4u64..trimmed.len()]
+    } else {
+        return ""
+    }
+    let b = std.bytes.of_str(after)
+    let i: u64 = 0u64
+    while i < b.len() && is_ident_byte(b[i]) {
+        i += 1u64
+    }
+    if i == 0u64 {
+        return ""
+    }
+    after[0u64..i].clone()
+}
+
+priv fn has_sys_modules_subscript_assign(trimmed: str) -> bool {
+    let pos_opt = find_opt(trimmed, "sys.modules[")
+    match pos_opt {
+        .None => false,
+        .Some(pos) => {
+            let after = trimmed[pos + 12u64..trimmed.len()]
+            let close_opt = find_opt(after, "]")
+            match close_opt {
+                .None => false,
+                .Some(cpos) => {
+                    let rest = after[cpos + 1u64..after.len()].trim()
+                    rest.starts_with("=") && !rest.starts_with("==")
+                }
+            }
+        }
+    }
+}
+
+priv fn has_sys_modules_guard(trimmed: str) -> bool {
+    trimmed.contains("sys.modules.get(")
+        || trimmed.contains("in sys.modules")
+}
+
+priv fn is_dict_key_value_int(line: str, key: str, expected_val: str) -> bool {
+    let dq = "\"$key\""
+    let sq = "'$key'"
+    let kpos_opt: Option<u64> = match find_opt(line, dq) {
+        .Some(p) => .Some(p + dq.len()),
+        .None => match find_opt(line, sq) {
+            .Some(p) => .Some(p + sq.len()),
+            .None => .None,
+        },
+    }
+    match kpos_opt {
+        .None => false,
+        .Some(kpos) => {
+            let rest = line[kpos..line.len()].trim()
+            if !rest.starts_with(":") {
+                return false
+            }
+            let val_raw = rest[1u64..rest.len()].trim()
+            if !val_raw.starts_with(expected_val) {
+                return false
+            }
+            let after_len = expected_val.len()
+            if val_raw.len() == after_len {
+                return true
+            }
+            let nb = std.bytes.of_str(val_raw)[after_len]
+            if nb == 44u8 || nb == 125u8 || nb == 32u8 || nb == 9u8 || nb == 13u8 || nb == 10u8 {
+                return true
+            }
+            if nb == 46u8 {
+                // Allow 0.0 or 100.0
+                let frac = val_raw[after_len + 1u64..val_raw.len()]
+                if frac.starts_with("0") {
+                    if frac.len() == 1u64 {
+                        return true
+                    }
+                    let fb = std.bytes.of_str(frac)[1u64]
+                    return fb == 44u8 || fb == 125u8 || fb == 32u8 || fb == 9u8 || fb == 13u8 || fb == 10u8
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn is_dict_key_false(line: str, key: str) -> bool {
+    let dq = "\"$key\""
+    let sq = "'$key'"
+    let kpos_opt: Option<u64> = match find_opt(line, dq) {
+        .Some(p) => .Some(p + dq.len()),
+        .None => match find_opt(line, sq) {
+            .Some(p) => .Some(p + sq.len()),
+            .None => .None,
+        },
+    }
+    match kpos_opt {
+        .None => false,
+        .Some(kpos) => {
+            let rest = line[kpos..line.len()].trim()
+            if !rest.starts_with(":") {
+                return false
+            }
+            let val_raw = rest[1u64..rest.len()].trim()
+            if !val_raw.starts_with("False") {
+                return false
+            }
+            if val_raw.len() == 5u64 {
+                return true
+            }
+            let nb = std.bytes.of_str(val_raw)[5u64]
+            !is_ident_byte(nb)
+        }
+    }
+}
+
+priv fn line_has_call_token(trimmed: str) -> bool {
+    // Detect any Python callable invocation foo(...) ignoring keywords like return/if/assert/def
+    let b = std.bytes.of_str(trimmed)
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 40u8 && i > 0u64 && is_ident_byte(b[i - 1u64]) {
+            let j = i
+            while j > 0u64 && is_ident_byte(b[j - 1u64]) {
+                j -= 1u64
+            }
+            let word = trimmed[j..i]
+            if word != "if" && word != "elif" && word != "while" && word != "for" && word != "return" && word != "def" && word != "class" && word != "and" && word != "or" && word != "not" && word != "in" {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn check_prod_source(lines: [str], rel_path: str, mut findings: Vec<TheaterFinding>) {
+    let n = lines.len()
+
+    // Track module-level scope for sys_modules_clobber
+    let mod_has_spec = false
+    let mod_has_guard = false
+    let mod_clobber_line: u64 = 0u64
+
+    // Track current function scope (simple indentation-based scope tracker)
+    let in_fn = false
+    let fn_indent: u64 = 0u64
+    let fn_name = ""
+    let fn_has_spec = false
+    let fn_has_guard = false
+    let fn_clobber_line: u64 = 0u64
+    let fn_has_call = false
+    let fn_ablat_stub_line: u64 = 0u64
+    let fn_ablat_pending_return = false
+    let fn_ablat_return_line: u64 = 0u64
+    let fn_ablat_has_passed_false = false
+    let fn_ablat_has_score_zero = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        let line_no = i + 1u64
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            i += 1u64
+            continue
+        }
+        let indent = leading_indent(raw)
+
+        // Close previous function scope if dedented
+        if in_fn && indent <= fn_indent {
+            if fn_has_spec && fn_clobber_line > 0u64 && !fn_has_guard {
+                findings.push(TheaterFinding {
+                    rule: "sys_modules_clobber",
+                    file: rel_path.clone(),
+                    line: fn_clobber_line,
+                    message: "$fn_name: spec_from_file_location() paired with sys.modules[...] assignment without checking sys.modules.get(...) or `... in sys.modules` first.",
+                })
+            }
+            if fn_ablat_stub_line > 0u64 && !fn_has_call {
+                findings.push(TheaterFinding {
+                    rule: "hardcoded_ablation_stub",
+                    file: rel_path.clone(),
+                    line: fn_ablat_stub_line,
+                    message: "$fn_name: ablation function returns literal {'passed': False, 'score': 0.0} without executing a subprocess or callable.",
+                })
+            }
+            in_fn = false
+            fn_name = ""
+            fn_has_spec = false
+            fn_has_guard = false
+            fn_clobber_line = 0u64
+            fn_has_call = false
+            fn_ablat_stub_line = 0u64
+            fn_ablat_pending_return = false
+            fn_ablat_return_line = 0u64
+            fn_ablat_has_passed_false = false
+            fn_ablat_has_score_zero = false
+        }
+
+        if is_def_line(trimmed) {
+            in_fn = true
+            fn_indent = indent
+            fn_name = extract_def_name(trimmed)
+            fn_has_spec = false
+            fn_has_guard = false
+            fn_clobber_line = 0u64
+            fn_has_call = false
+            fn_ablat_stub_line = 0u64
+            fn_ablat_pending_return = false
+            fn_ablat_return_line = 0u64
+            fn_ablat_has_passed_false = false
+            fn_ablat_has_score_zero = false
+            i += 1u64
+            continue
+        }
+
+        if in_fn {
+            if trimmed.contains("spec_from_file_location(") {
+                fn_has_spec = true
+            }
+            if has_sys_modules_guard(trimmed) {
+                fn_has_guard = true
+            }
+            if fn_clobber_line == 0u64 && has_sys_modules_subscript_assign(trimmed) {
+                fn_clobber_line = line_no
+            }
+            if line_has_call_token(trimmed) {
+                fn_has_call = true
+            }
+            if ascii_lower_str(fn_name).contains("ablat") {
+                if trimmed.starts_with("return ") && trimmed.contains("{") {
+                    fn_ablat_pending_return = true
+                    fn_ablat_return_line = line_no
+                    fn_ablat_has_passed_false = false
+                    fn_ablat_has_score_zero = false
+                }
+                if fn_ablat_pending_return {
+                    if is_dict_key_false(trimmed, "passed") {
+                        fn_ablat_has_passed_false = true
+                    }
+                    if is_dict_key_value_int(trimmed, "score", "0") {
+                        fn_ablat_has_score_zero = true
+                    }
+                    if trimmed.contains("}") {
+                        if fn_ablat_has_passed_false && fn_ablat_has_score_zero && fn_ablat_stub_line == 0u64 {
+                            fn_ablat_stub_line = fn_ablat_return_line
+                        }
+                        fn_ablat_pending_return = false
+                    }
+                }
+            }
+        } else {
+            if trimmed.contains("spec_from_file_location(") {
+                mod_has_spec = true
+            }
+            if has_sys_modules_guard(trimmed) {
+                mod_has_guard = true
+            }
+            if mod_clobber_line == 0u64 && has_sys_modules_subscript_assign(trimmed) {
+                mod_clobber_line = line_no
+            }
+        }
+
+        // Check hardcoded_zero_safety_metric (dict literal on current line or small window)
+        if is_dict_key_value_int(trimmed, "focus_theft_events", "0") {
+            let unverified = is_dict_key_false(trimmed, "ok") || is_dict_key_false(trimmed, "focus_theft_verified")
+            if !unverified {
+                // Also peek 1-2 lines before/after in same dict block
+                let win_start = if i >= 2u64 { i - 2u64 } else { 0u64 }
+                let win_end = if i + 2u64 < n { i + 2u64 } else { n - 1u64 }
+                let k = win_start
+                while k <= win_end {
+                    let wl = lines[k].trim()
+                    if is_dict_key_false(wl, "ok") || is_dict_key_false(wl, "focus_theft_verified") {
+                        unverified = true
+                        break
+                    }
+                    k += 1u64
+                }
+            }
+            if !unverified {
+                findings.push(TheaterFinding {
+                    rule: "hardcoded_zero_safety_metric",
+                    file: rel_path.clone(),
+                    line: line_no,
+                    message: "Hardcoded dict literal 'focus_theft_events': 0 in non-test script.",
+                })
+            }
+        }
+        if is_dict_key_value_int(trimmed, "token_savings_pct", "100") {
+            findings.push(TheaterFinding {
+                rule: "hardcoded_zero_safety_metric",
+                file: rel_path.clone(),
+                line: line_no,
+                message: "Hardcoded dict literal 'token_savings_pct': 100 in non-test script.",
+            })
+        }
+
+        i += 1u64
+    }
+
+    // Flush trailing function scope
+    if in_fn {
+        if fn_has_spec && fn_clobber_line > 0u64 && !fn_has_guard {
+            findings.push(TheaterFinding {
+                rule: "sys_modules_clobber",
+                file: rel_path.clone(),
+                line: fn_clobber_line,
+                message: "$fn_name: spec_from_file_location() paired with sys.modules[...] assignment without checking sys.modules.get(...) or `... in sys.modules` first.",
+            })
+        }
+        if fn_ablat_stub_line > 0u64 && !fn_has_call {
+            findings.push(TheaterFinding {
+                rule: "hardcoded_ablation_stub",
+                file: rel_path.clone(),
+                line: fn_ablat_stub_line,
+                message: "$fn_name: ablation function returns literal {'passed': False, 'score': 0.0} without executing a subprocess or callable.",
+            })
+        }
+    }
+
+    // Flush module-level scope
+    if mod_has_spec && mod_clobber_line > 0u64 && !mod_has_guard {
+        findings.push(TheaterFinding {
+            rule: "sys_modules_clobber",
+            file: rel_path.clone(),
+            line: mod_clobber_line,
+            message: "<module>: spec_from_file_location() paired with sys.modules[...] assignment without checking sys.modules.get(...) or `... in sys.modules` first.",
+        })
+    }
+}
+
+priv fn is_legacy_pyyaml_allowlisted(rel_path: str) -> bool {
+    let norm = normalize_slashes(rel_path)
+    norm == "tests/test_awakening_a4_crucible_and_chaos.py"
+        || norm == "tests/test_ci_docs_only_pip_cache_guard.py"
+        || norm == "tests/test_feedback_skills_and_submitter.py"
+        || norm == "tests/test_fractalpus_action_pr_bot.py"
+        || norm == "tests/test_github_action_and_replay_cards.py"
+        || norm == "tests/test_release_workflow_latency_and_reuse.py"
+}
+
+priv fn line_has_literal_str_in_op(trimmed: str) -> bool {
+    // Look for `"..." in ` / `'...' in ` / `"..." not in ` / `'...' not in ` with string len >= 2
+    if !(trimmed.contains(" in ") || trimmed.contains(" not in ")) {
+        return false
+    }
+    let b = std.bytes.of_str(trimmed)
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let q = b[i]
+        if q == 34u8 || q == 39u8 {
+            let j = i + 1u64
+            while j < n && b[j] != q {
+                if b[j] == 92u8 && j + 1u64 < n {
+                    j += 2u64
+                } else {
+                    j += 1u64
+                }
+            }
+            if j < n {
+                let inner_len = j - (i + 1u64)
+                if inner_len >= 2u64 {
+                    let rest = trimmed[j + 1u64..n].trim()
+                    if rest.starts_with("in ") || rest.starts_with("not in ") {
+                        return true
+                    }
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_workflow_ref(trimmed: str) -> bool {
+    let low = ascii_lower_str(trimmed)
+    low.contains(".github/workflows/") || low.contains("ci.yml") || low.contains("release.yml")
+}
+
+priv fn has_inventory_name(s: str) -> bool {
+    let low = ascii_lower_str(s)
+    low.contains("pcp_roles")
+        || low.contains("cli_commands")
+        || low.contains("pcp_levels")
+        || low.contains("skills")
+        || low.contains("roles")
+        || low.contains("commands")
+        || low.contains("levels")
+        || low.contains("hooks")
+        || low.contains("workflows")
+        || low.contains("subcommands")
+}
+
+priv fn is_expected_inventory_assign(trimmed: str) -> bool {
+    let prefixes = ["EXPECTED_SKILLS", "EXPECTED_COMMANDS", "EXPECTED_ROLES", "EXPECTED_FILES", "EXPECTED_WORKFLOWS"]
+    for i in 0u64..prefixes.len() {
+        let p = prefixes[i]
+        if trimmed.starts_with(p) {
+            let rest = trimmed[p.len()..trimmed.len()].trim()
+            if rest.starts_with("=") && !rest.starts_with("==") {
+                let rhs = rest[1u64..rest.len()].trim()
+                if rhs.starts_with("(") || rhs.starts_with("[") || rhs.starts_with("{") || rhs.starts_with("frozenset(") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_len_inventory_eq_int(trimmed: str) -> bool {
+    let pos_opt = find_opt(trimmed, "len(")
+    match pos_opt {
+        .None => false,
+        .Some(pos) => {
+            let after = trimmed[pos + 4u64..trimmed.len()]
+            let close_opt = find_opt(after, ")")
+            match close_opt {
+                .None => false,
+                .Some(cpos) => {
+                    let arg = after[0u64..cpos]
+                    if !has_inventory_name(arg) {
+                        return false
+                    }
+                    let rest = after[cpos + 1u64..after.len()].trim()
+                    if rest.starts_with("==") {
+                        let rhs = rest[2u64..rest.len()].trim()
+                        if !rhs.is_empty() && is_ascii_digit(std.bytes.of_str(rhs)[0u64]) {
+                            return true
+                        }
+                    }
+                    if trimmed.contains("assertEqual(") && (rest.starts_with(",")) {
+                        let rhs2 = rest[1u64..rest.len()].trim()
+                        if !rhs2.is_empty() && is_ascii_digit(std.bytes.of_str(rhs2)[0u64]) {
+                            return true
+                        }
+                    }
+                    false
+                }
+            }
+        }
+    }
+}
+
+priv fn has_doc_prose_ref(trimmed: str) -> bool {
+    let low = ascii_lower_str(trimmed)
+    low.contains("readme.md")
+        || low.contains("agents.md")
+        || low.contains("changelog.md")
+        || low.contains("llms.txt")
+        || (low.contains("docs/") && low.contains(".md"))
+}
+
+priv fn extract_mock_return_literal(trimmed: str) -> Option<str> {
+    let pos_opt = find_opt(trimmed, ".return_value")
+    match pos_opt {
+        .None => .None,
+        .Some(pos) => {
+            let rest = trimmed[pos + 13u64..trimmed.len()].trim()
+            if !rest.starts_with("=") || rest.starts_with("==") {
+                return .None
+            }
+            let val = rest[1u64..rest.len()].trim()
+            if val.is_empty() {
+                return .None
+            }
+            .Some(val.clone())
+        }
+    }
+}
+
+priv fn check_test_source(lines: [str], rel_path: str, include_tests: bool, mut findings: Vec<TheaterFinding>) {
+    let base = basename_of(rel_path)
+    if is_wave_snapshot_name(base) {
+        findings.push(TheaterFinding {
+            rule: "cement_wave_snapshot_name",
+            file: rel_path.clone(),
+            line: 1u64,
+            message: "Test filename '$base' matches wave-snapshot pattern (^test_(w\\d+|wave\\d+|s\\d+)_). Name tests by behavior, not wave.",
+        })
+    }
+
+    let n = lines.len()
+    let norm = normalize_slashes(rel_path)
+    let is_under_tests = norm.starts_with("tests/") || norm.contains("/tests/")
+    let check_pyyaml = is_under_tests && !is_legacy_pyyaml_allowlisted(norm)
+
+    let has_wf_ref = false
+    let wf_flagged = false
+    let has_doc_ref = false
+    let doc_flagged = false
+    let mock_literals: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < n {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        let line_no = i + 1u64
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            i += 1u64
+            continue
+        }
+
+        if has_workflow_ref(trimmed) {
+            has_wf_ref = true
+        }
+        if has_wf_ref && !wf_flagged && trimmed.starts_with("assert ") && line_has_literal_str_in_op(trimmed) {
+            wf_flagged = true
+            findings.push(TheaterFinding {
+                rule: "cement_workflow_yaml_grep",
+                file: rel_path.clone(),
+                line: line_no,
+                message: "Test references workflow YAML and asserts literal string membership. Parse YAML or test behavior instead.",
+            })
+        }
+
+        let is_registry_ref = trimmed.contains(".__all__") || trimmed.contains(".keys()")
+        if is_registry_ref && ((trimmed.starts_with("assert ") && trimmed.contains("==")) || trimmed.contains("assertEqual(")) {
+            findings.push(TheaterFinding {
+                rule: "cement_exact_registry_eq",
+                file: rel_path.clone(),
+                line: line_no,
+                message: "Test asserts exact equality against '.__all__' or '.keys()'. Assert required subset/membership instead of exact registry freeze.",
+            })
+        }
+
+        if check_pyyaml {
+            if trimmed == "import yaml" || trimmed.starts_with("import yaml ") || trimmed.starts_with("import yaml.") || trimmed.starts_with("from yaml import ") || trimmed.starts_with("from yaml.") {
+                findings.push(TheaterFinding {
+                    rule: "test_pyyaml_import",
+                    file: rel_path.clone(),
+                    line: line_no,
+                    message: "Test imports PyYAML, which is unavailable in pure-stdlib Fast gate CI. Use stdlib parsing instead.",
+                })
+            }
+        }
+
+        if trimmed.starts_with("assert ") && has_len_inventory_eq_int(trimmed) {
+            findings.push(TheaterFinding {
+                rule: "cement_exact_count_snapshot",
+                file: rel_path.clone(),
+                line: line_no,
+                message: "Test asserts exact equality between len(...) of a repo-inventory name and an integer literal.",
+            })
+        }
+
+        if is_expected_inventory_assign(trimmed) {
+            findings.push(TheaterFinding {
+                rule: "cement_hardcoded_inventory_tuple",
+                file: rel_path.clone(),
+                line: line_no,
+                message: "Hardcoded inventory collection assigned to EXPECTED_* constant.",
+            })
+        }
+
+        if has_doc_prose_ref(trimmed) {
+            has_doc_ref = true
+        }
+        if has_doc_ref && !doc_flagged && ((trimmed.starts_with("assert ") && line_has_literal_str_in_op(trimmed)) || trimmed.contains("assertIn(")) {
+            doc_flagged = true
+            findings.push(TheaterFinding {
+                rule: "cement_doc_prose_snapshot",
+                file: rel_path.clone(),
+                line: line_no,
+                message: "Test reads real repo doc and asserts literal prose substring.",
+            })
+        }
+
+        if include_tests {
+            if trimmed == "assert True" || trimmed == "assert (True)" || trimmed == "assert(True)" || trimmed.starts_with("assert True ") || trimmed.starts_with("assert True,") {
+                findings.push(TheaterFinding {
+                    rule: "trivial_assert_true",
+                    file: rel_path.clone(),
+                    line: line_no,
+                    message: "Trivial `assert True` does not verify behavior.",
+                })
+            }
+            if is_def_line(trimmed) {
+                mock_literals.clear()
+            } else {
+                match extract_mock_return_literal(trimmed) {
+                    .Some(lit) => mock_literals.push(lit),
+                    .None => {
+                        if trimmed.starts_with("assert ") && trimmed.contains("==") {
+                            for m in 0u64..mock_literals.len() {
+                                let ml = mock_literals[m]
+                                if trimmed.ends_with("== $ml") || trimmed.ends_with("==$ml") {
+                                    findings.push(TheaterFinding {
+                                        rule: "mock_tautology",
+                                        file: rel_path.clone(),
+                                        line: line_no,
+                                        message: "Assertion echoes literal mock return_value ($ml) configured in the same test.",
+                                    })
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        i += 1u64
+    }
+}
+
+pub fn scan_source_bytes(rel_path: str, data: [u8], is_test: bool, include_tests: bool) -> Vec<TheaterFinding> {
+    let findings: Vec<TheaterFinding> = []
+    let text = bytes_to_lossy_str(data)
+    let lines = split_lines(text)
+    if is_test {
+        check_test_source(lines.view_of(), rel_path, include_tests, mut findings)
+    } else {
+        check_prod_source(lines.view_of(), rel_path, mut findings)
+    }
+    findings
+}
+
+priv fn walk_py_files(base_dir: str, rel_prefix: str, skip_root_fixtures: bool, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let stack_abs: Vec<str> = [base_dir.clone()]
+    let stack_rel: Vec<str> = [rel_prefix.clone()]
+    let stack_is_root: Vec<bool> = [skip_root_fixtures]
+
+    while !stack_abs.is_empty() {
+        let abs_dir = match (try stack_abs.pop()) { .Ok(v) => v, .Err(_) => continue }
+        let rel_dir = match (try stack_rel.pop()) { .Ok(v) => v, .Err(_) => "" }
+        let root_flag = match (try stack_is_root.pop()) { .Ok(v) => v, .Err(_) => false }
+
+        let entries_res = try std.sys.Fs.list(abs_dir)
+        let entries = match entries_res {
+            .Ok(es) => es,
+            .Err(_) => continue,
+        }
+        for i in 0u64..entries.len() {
+            let entry = entries[i]
+            let name = entry.name.clone()
+            let child_abs = std.path.join(abs_dir, name)
+            let child_rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+            match entry.kind {
+                .Dir => {
+                    if is_skipped_dir_name(name) {
+                        continue
+                    }
+                    if root_flag && ascii_lower_str(name) == "fixtures" {
+                        continue
+                    }
+                    stack_abs.push(child_abs)
+                    stack_rel.push(child_rel)
+                    stack_is_root.push(false)
+                }
+                .File => {
+                    if name.ends_with(".py") && !is_skipped_worktree_rel(child_rel) {
+                        out.push((child_rel, child_abs))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn make_rel_path(repo_root: str, raw_path: str) -> str {
+    let nr = normalize_slashes(repo_root)
+    let np = normalize_slashes(raw_path)
+    if np.starts_with(nr) {
+        let after = np[nr.len()..np.len()]
+        if after.starts_with("/") {
+            return after[1u64..after.len()].clone()
+        }
+        if !after.is_empty() {
+            return after.clone()
+        }
+    }
+    np
+}
+
+pub fn scan_repo(repo_root: str, explicit_paths: [str], include_tests: bool) -> TheaterScanReceipt needs { std.sys.Fs } {
+    let targets: Vec<(str, str)> = []
+    let root = if repo_root.is_empty() { "." } else { repo_root }
+
+    if explicit_paths.is_empty() {
+        let prod_dirs = ["scripts", "benchmarks", "fractalpus", "hooks"]
+        for i in 0u64..prod_dirs.len() {
+            let d = prod_dirs[i]
+            let abs = std.path.join(root, d)
+            let exists = std.sys.Fs.exists(abs) catch {
+                std.sys.IoError { .. } => false
+            }
+            if exists {
+                let raw_list: Vec<(str, str)> = []
+                walk_py_files(abs, d.clone(), false, mut raw_list)
+                for j in 0u64..raw_list.len() {
+                    let (rel, full) = raw_list[j]
+                    if !is_test_rel_path(rel) {
+                        targets.push((rel.clone(), full.clone()))
+                    }
+                }
+            }
+        }
+        let tests_abs = std.path.join(root, "tests")
+        let tests_exists = std.sys.Fs.exists(tests_abs) catch {
+            std.sys.IoError { .. } => false
+        }
+        if tests_exists {
+            let raw_tests: Vec<(str, str)> = []
+            walk_py_files(tests_abs, "tests", true, mut raw_tests)
+            for j in 0u64..raw_tests.len() {
+                let (rel, full) = raw_tests[j]
+                let base = ascii_lower_str(basename_of(rel))
+                if base.starts_with("test_") || base.ends_with("_test.py") {
+                    targets.push((rel.clone(), full.clone()))
+                }
+            }
+        }
+    } else {
+        for i in 0u64..explicit_paths.len() {
+            let raw_p = explicit_paths[i].clone()
+            let abs = if raw_p.starts_with("/") || (raw_p.len() >= 2u64 && std.bytes.of_str(raw_p)[1u64] == 58u8) {
+                raw_p.clone()
+            } else {
+                std.path.join(root, raw_p)
+            }
+            let rel = make_rel_path(root, abs)
+            if abs.ends_with(".py") {
+                targets.push((rel, abs))
+            } else {
+                let is_tests_dir = ascii_lower_str(basename_of(rel)) == "tests"
+                walk_py_files(abs, rel, is_tests_dir, mut targets)
+            }
+        }
+    }
+
+    let all_findings: Vec<TheaterFinding> = []
+    let scanned: u64 = 0u64
+
+    for i in 0u64..targets.len() {
+        let (rel, full) = targets[i]
+        let raw_opt: Option<Vec<u8>> = try {
+            let bytes = std.sys.Fs.read(full)?
+            .Some(bytes)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match raw_opt {
+            .Some(bytes) => {
+                scanned += 1u64
+                let is_t = is_test_rel_path(rel)
+                let f = scan_source_bytes(rel, bytes.view_of(), is_t, include_tests)
+                for k in 0u64..f.len() {
+                    all_findings.push(f[k].clone())
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let count = all_findings.len()
+    TheaterScanReceipt {
+        ok: count == 0u64,
+        findings: all_findings,
+        files_scanned: scanned,
+        violations_count: count,
+        engine: "theater_guard_s0",
+    }
+}
+
+pub fn smoke_check() -> bool {
+    let clean = std.bytes.of_str("def add(a, b):\n    return a + b\n")
+    if !scan_source_bytes("scripts/clean.py", clean.view_of(), false, false).is_empty() {
+        return false
+    }
+    let bad = std.bytes.of_str("def f():\n    s = spec_from_file_location('m', 'p')\n    sys.modules['m'] = mod\n")
+    let f = scan_source_bytes("scripts/bad.py", bad.view_of(), false, false)
+    if f.len() != 1u64 || f[0u64].rule != "sys_modules_clobber" {
+        return false
+    }
+    let wave = std.bytes.of_str("def test_ok():\n    assert 1 == 1\n")
+    let wf = scan_source_bytes("tests/test_w42_snap.py", wave.view_of(), true, false)
+    wf.len() == 1u64 && wf[0u64].rule == "cement_wave_snapshot_name"
+}
+
+pub fn health_json() -> str {
+    std.json.encode(TheaterHealthReceipt {
+        ok: smoke_check(),
+        package: "theater_guard_s0",
+        version: "0.1.0",
+        engine: "theater_guard_s0",
+        unsafe_free: true,
+    })
+}

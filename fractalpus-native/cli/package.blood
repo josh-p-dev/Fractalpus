@@ -94,6 +94,7 @@ Package {
         Dep { name: "hygiene_scan_s0", source: .Path { path: "../hygiene_scan_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "cards_index_s0", source: .Path { path: "../cards_index_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "shift_card_scan_s0", source: .Path { path: "../shift_card_scan_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "theater_guard_s0", source: .Path { path: "../theater_guard_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

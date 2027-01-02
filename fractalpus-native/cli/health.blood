@@ -5,6 +5,8 @@ priv struct VersionReceipt {
     pub ok: bool,
     pub binary: str,
     pub version: str,
+    pub git_sha: str,
+    pub verb_digest: str,
     pub blood_toolchain: str,
     pub crates: u64,
     pub unified: bool,
@@ -136,16 +138,32 @@ priv fn canonical_crates() -> Vec<str> needs {} {
     ]
 }
 
-priv fn version_json() -> str needs {} {
-    let receipt = VersionReceipt {
+priv fn version_receipt() -> VersionReceipt needs {} {
+    VersionReceipt {
         ok: true,
         binary: "fractalpus-native",
         version: "0.1.0",
+        git_sha: git_sha(),
+        verb_digest: verb_digest(),
         blood_toolchain: "0.0.23",
         crates: canonical_crates().len(),
         unified: true,
     }
-    std.json.encode(receipt)
+}
+
+priv fn version_human() -> str needs {} {
+    let r = version_receipt()
+    let bin = r.binary
+    let ver = r.version
+    let tc = r.blood_toolchain
+    let sha = r.git_sha
+    let digest = r.verb_digest
+    let n = r.crates
+    "$bin $ver+$sha (blood $tc, verbs=$digest, crates=$n)\n"
+}
+
+priv fn version_json() -> str needs {} {
+    std.json.encode(version_receipt())
 }
 
 pub fn smoke_backpressure_s0() -> bool needs {} {

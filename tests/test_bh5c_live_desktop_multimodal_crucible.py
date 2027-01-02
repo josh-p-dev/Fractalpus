@@ -181,3 +181,30 @@ def test_canon_law_1_stock_allowlist_and_bypass_rejection() -> None:
     assert bad_action.ok is False
     assert bad_action.live_verified is False
     assert bad_action.four_gear_receipt.canon_law_1_ok is False
+
+
+def test_closed_loop_agent_wires_live_desktop_crucible_honestly() -> None:
+    from fractalpus.ghost_hands.closed_loop_agent import ClosedLoopAgent
+
+    agent = ClosedLoopAgent()
+    headless_receipt = agent.run_live_desktop_crucible(
+        "notepad.exe",
+        interactive_desktop_override=False,
+        signing_key="agent-key",
+    )
+    assert headless_receipt.ok is False
+    assert headless_receipt.live_verified is False
+    assert headless_receipt.status in {"skipped", "unavailable"}
+    valid, reasons = verify_crucible_receipt(headless_receipt, signing_key="agent-key")
+    assert valid is True
+    assert reasons == ()
+
+    unavailable_receipt = agent.run_live_desktop_crucible(
+        "notepad.exe",
+        focus_guard_fn=_ok_focus,
+        interactive_desktop_override=True,
+        signing_key="agent-key",
+    )
+    assert unavailable_receipt.ok is False
+    assert unavailable_receipt.live_verified is False
+    assert unavailable_receipt.status == "unavailable"

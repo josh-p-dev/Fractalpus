@@ -1863,3 +1863,37 @@ class ClosedLoopAgent:
             vision_hook=vision_hook,
             planner_hook=planner_hook,
         )
+
+    def run_live_desktop_crucible(
+        self,
+        target_app: str = "notepad.exe",
+        *,
+        focus_guard_input: Mapping[str, Any] | None = None,
+        bypass_flags: Sequence[str] | Mapping[str, Any] | None = None,
+        hardware_action: Mapping[str, Any] | None = None,
+        focus_guard_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        hardware_runner_fn: Callable[[str], dict[str, Any]] | None = None,
+        perception_fn: Callable[[str], dict[str, Any]] | None = None,
+        crosscheck_fn: Callable[[str], dict[str, Any]] | None = None,
+        interactive_desktop_override: bool | None = None,
+        signing_key: str | bytes | None = None,
+        timestamp_utc: str | None = None,
+    ) -> Any:
+        """Run the 4-organ live desktop multimodal crucible and return a signed receipt."""
+        from fractalpus.ghost_hands.live_desktop_multimodal_crucible import (
+            run_live_desktop_crucible as _run_live_crucible,
+        )
+
+        return _run_live_crucible(
+            target_app,
+            focus_guard_input=focus_guard_input,
+            bypass_flags=bypass_flags,
+            hardware_action=hardware_action,
+            focus_guard_fn=focus_guard_fn,
+            hardware_runner_fn=hardware_runner_fn,
+            perception_fn=perception_fn,
+            crosscheck_fn=crosscheck_fn,
+            interactive_desktop_override=interactive_desktop_override,
+            signing_key=signing_key,
+            timestamp_utc=timestamp_utc,
+        )

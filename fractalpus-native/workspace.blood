@@ -121,6 +121,7 @@ Workspace {
     "hygiene_scan_s0",
     "cards_index_s0",
     "theater_guard_s0",
+    "organ_graph_s0",
   ],
   toolchain: "0.0.23",
 }

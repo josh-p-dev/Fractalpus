@@ -165,7 +165,10 @@ def _resolve_live_steps(
         return None
     try:
         ob = get_org_bus()
-        telem = ob.load_pcp_telemetry(cid, search_dirs=None)
+        try:
+            telem = ob.load_pcp_telemetry(cid, search_dirs=None, emit_telemetry=False)
+        except TypeError:
+            telem = ob.load_pcp_telemetry(cid, search_dirs=None)
         if isinstance(telem, dict) and _is_finite_num(telem.get("steps")):
             return int(telem["steps"])
     except Exception:

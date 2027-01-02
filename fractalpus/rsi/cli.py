@@ -2109,19 +2109,6 @@ def _probe_rsi_organ(
             "max_char_budget": mod.DEFAULT_MAX_CHAR_BUDGET,
             "bundle_trace_count": bundle.to_dict()["trace_count"],
         }
-    if name == "pareto_evolver_verifier":
-        from . import pareto_evolver_verifier as verifier_mod
-
-        report = verifier_mod.verify_frontier(
-            [{"id": "diagnostic", "score": 1.0}],
-            objective_keys=("score",),
-        )
-        return {
-            "schema_version": verifier_mod.SCHEMA_VERSION,
-            "sample_ok": report.ok,
-            "frontier_size": report.frontier_size,
-            "frontier_digest": report.frontier_digest,
-        }
     if name == "policy_mutator":
         mutator = mod.PolicyMutator()
         baselines = mutator.default_baselines()

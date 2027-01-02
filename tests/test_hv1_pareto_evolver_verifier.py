@@ -181,29 +181,11 @@ def test_verify_frontier_transition_rejects_dropped_and_regressed_entry() -> Non
     assert "transition_protected_regression" in codes
 
 
-def test_rsi_package_and_cli_organs_entrypoint_wire_pareto_evolver_verifier(
-    tmp_path: object,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    import json
-    from pathlib import Path
-
+def test_rsi_package_exports_pareto_evolver_verifier() -> None:
     import fractalpus.rsi as rsi_pkg
-    from fractalpus.rsi.cli import main as rsi_main
 
     assert rsi_pkg.verify_frontier is verify_frontier
     assert rsi_pkg.pareto_evolver_verifier.verify_frontier is verify_frontier
-
-    exit_code = rsi_main(["organs", "--repo-root", str(Path(str(tmp_path))), "--json"])
-    assert exit_code == 0
-    payload = json.loads(capsys.readouterr().out)
-    entry = next(o for o in payload["organs"] if o["name"] == "pareto_evolver_verifier")
-    assert entry["status"] == "ready"
-    summary = entry["summary"]
-    assert summary["schema_version"] == "fractalpus.rsi.pareto_evolver_verifier.v1"
-    assert summary["sample_ok"] is True
-    assert summary["frontier_size"] == 1
-    assert len(summary["frontier_digest"]) == 64
 
 
 def test_consolidation_overlay_evolver_uses_pareto_evolver_verifier() -> None:

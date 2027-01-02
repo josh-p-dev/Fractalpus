@@ -1,11 +1,11 @@
-# Fractalpus Capabilities & Roadmap (v5.21.84)
+# Fractalpus Capabilities & Roadmap (v5.21.85)
 
-> **Single Source of Truth** for what is **Live Today in v5.21.84** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
+> **Single Source of Truth** for what is **Live Today in v5.21.85** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
 ---
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live Today (v5.21.84)
+## Live Today (v5.21.85)
 
 | Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |
 | :--- | :--- | :--- | :--- |
@@ -33,7 +33,7 @@
 
 ## Planned Roadmap
 
-Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v5.21.84` capabilities:
+Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v5.21.85` capabilities:
 
 - **`v5.x / Future` — Downstream-Validated Unlocks & Consent-Gated Federation**: Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation.
 
@@ -44,7 +44,7 @@ For full milestone details, Mermaid roadmap graph, and architectural invariants,
 
 ## Ground-Truth Runtime Defaults (`fractalpus.config.json`)
 
-Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v5.21.84/fractalpus-5.21.84-py3-none-any.whl`; latest: `https://github.com/josh-p-dev/Fractalpus/releases/latest`):
+Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v5.21.85/fractalpus-5.21.85-py3-none-any.whl`; latest: `https://github.com/josh-p-dev/Fractalpus/releases/latest`):
 
 - **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20`.
 - **Live Model Defaults (`fractalpus.config.json`):** `l0`: `gemini-4-neon-xhigh`, `l1`: `gemini-helium-high`, `l2`: `gemini-helium-medium`, `l3`: `gemini-helium-medium`, `l3_subagent` / `worker` / `subagent`: `gemini-helium-low`, `peer_sniper`: `gpt-6.3-astra` (disabled by default; opt-in only).

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.85] - 2027-01-02
+
+**Emergent Human-Centered Onboarding (`Epic #9999`), Runtime/Upgrade/Autopilot & Native-Routing Cures (`Epic #10000`), Cold-Wheel Crucible & Release-Parity Cures (`Epic #10014`), Pure-Blood S0 (`SING-16B`) & SmartScripts/Epistemic Wave (`SING-39/40`, Wave-8)** (**41/41 consecutive published green micro-releases!**) shipping **22 merged commits** since `v5.21.84`!
+
+### Added & Wired — Emergent Onboarding (`Epic #9999`), SmartScripts, Epistemic Integrity & Pure-Blood S0
+- **Emergent Human-Centered Onboarding (`Epic #9999`: `EMERG-1..4`, `#10042`):** Replaced static menu-driven onboarding with a personalized, emergent human-centered onboarding engine.
+- **SmartScripts, Epistemic Integrity & Pure-Blood S0 (`#10047`, `#10046`, `#10045`, `#10044`, `#10043`, `SING-16B #10034`, `SING-40 #10036/#10030/#10033/#10027`, `SING-39 #10038/#10039/#10031/#10028`):** Enforced Honesty Ladder & SHA-384 provenance in shift handoffs; wired closed-loop deopt auto-healer to canary pack rollout; added anti-vanity non-plumbing ROI attribution; bridged CI failure digests to cement-free gate proposals; quarantined phantom-completion organs; added pure-Blood S0 `organ_graph_s0` crate; live-wired 3-gear `exorcise-fast`, `update-and-verify`, dynamic `guide` superpower navigator, and `plan-to-board`; cured 32 silent-zero bus handlers and decomposed `check_organ_wiring`, `ghost_hands_research_scout`, and `rsi_metrics` into cell packages.
+
+### Fixed & Hardened — Runtime, Upgrade, Autopilot, Cold-Wheel Crucible & Release-Parity (`Epic #10000`, `Epic #10014`)
+- **Runtime, Upgrade, Autopilot & Native-Routing Cures (`Epic #10000`: `P0-RUC-1..4`, `#10029`, `#10037`, `#10032`, `#10026`):** Cured post-staging CPU spin in `upgrade --local-main` with dead-PID lock reaping & stage timeouts; cured `ci-unblock` flaky marker scan; added non-blocking async repo tick dispatch curing 240s autopilot hub stalls; emitted honest native cutover engine tags & live route receipts.
+- **Cold-Wheel Crucible & Release-Parity Cures (`Epic #10014`: `#10041`, `#10035`, `#10040`):** Cured cold stripped-PATH pip debris timeout, checksum conflict, and canary 0/5 (`CRUC-1`); exposed wheel site-packages to `-S/-I` hooks on cold repos; taught `release-parity --local-parity` to discover all `ISO4` Pythons and match platform-qualified `SHA256SUMS.txt` entries.
+
 ## [5.21.84] - 2027-01-02
 
 **ALL 3 Founder P0 Truth & Meta-Meta Epics 100% Merged (`#9946`, `#9959`, `#9966`), Singularity Cellular Wave (`SING-37`, `SING-38`) & Pure-Blood S0 (`SING-16A`)** (**40/40 consecutive published green micro-releases!**) shipping **14 merged commits** since `v5.21.83`!

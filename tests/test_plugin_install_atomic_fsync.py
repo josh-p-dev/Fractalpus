@@ -46,7 +46,7 @@ def test_install_plugin_target_uses_real_fsync_and_replace_with_zero_tmp_residue
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Copy install calls real os.fsync + os.replace for every copied file and leaves no .tmp residue."""
+    """Copy install stages without per-file os.fsync storms, swaps atomically, and leaves no .tmp residue."""
     src = _create_plugin_tree(tmp_path / "src_plugin", version="2.0.0", extra_body="v2")
     dst_parent = tmp_path / "plugins"
     dst = dst_parent / "fractalpus"
@@ -71,11 +71,12 @@ def test_install_plugin_target_uses_real_fsync_and_replace_with_zero_tmp_residue
 
     assert ok is True, msg
     assert actual_mode == "copy"
-    # 4 files in plugin tree -> at least 4 real fsyncs and 4 temp->dst atomic file replaces
-    # (plus the staging dir -> dst_abs replace).
-    assert len(fsync_calls) >= 4
+    # Bulk staging uses fast copy2 (no per-file temp + fsync + replace storm on NTFS);
+    # crash safety comes from validating the sibling staging dir and atomically swapping it into dst.
+    assert len(fsync_calls) < 4
     tmp_to_file_replaces = [pair for pair in replace_calls if pair[0].endswith(".tmp")]
-    assert len(tmp_to_file_replaces) == 4
+    assert len(tmp_to_file_replaces) == 0
+    assert any(Path(pair[1]) == dst for pair in replace_calls)
     assert json.loads((dst / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.0.0"
     assert (dst / "rules" / "AGENTS.md").read_text(encoding="utf-8") == "# Rules v2\n"
     assert (dst / "skills" / "demo" / "SKILL.md").read_text(encoding="utf-8") == "skill v2\n"
@@ -127,9 +128,9 @@ def test_install_plugin_target_win_sharing_fallback_still_uses_atomic_fsync_copy
     assert ok2 is True, msg2
     assert actual_mode == "copy"
     assert "in-place fallback" in msg2
-    # 4 files copied into staged_dir + 4 files copied in-place into dst = 8 atomic file writes.
-    assert fsync_count >= 8
-    assert len(tmp_replaces) == 8
+    # Bulk staging uses fast copy2; the 4 live in-place fallback writes into dst still use atomic fsync+replace.
+    assert fsync_count >= 4
+    assert len(tmp_replaces) == 4
     assert json.loads((dst / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.0"
     assert (dst / "rules" / "AGENTS.md").read_text(encoding="utf-8") == "# Rules v2-locked\n"
     assert _find_tmp_residue(dst_parent) == []

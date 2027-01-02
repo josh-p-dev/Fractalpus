@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,45 @@ _RAW_SECRET_PATTERNS = (
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+)
+
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(authorization\s*:\s*bearer\s+)[A-Za-z0-9._\-+/=]{8,}")
+_TOKEN_ASSIGN_RE = re.compile(
+    r"(?i)\b((?:github_token|gh_token|api_key|secret_key|access_token|auth_token|password|token)\s*[:=]\s*['\"]?)"
+    r"([A-Za-z0-9._\-+/=]{8,})(['\"]?)"
+)
+_WIN_HOST_PATH_RE = re.compile(r"[A-Za-z]:[\\/][Uu]sers[\\/][^\s\"',;:)>\]]+")
+_POSIX_HOST_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+(?:/[^\s\"',;:)>\]]*)?")
+_CI_SEVERITY_ALIASES: dict[str, str] = {
+    "p0": "critical",
+    "crit": "critical",
+    "critical": "critical",
+    "sev0": "critical",
+    "sev1": "critical",
+    "p1": "high",
+    "high": "high",
+    "error": "high",
+    "failure": "high",
+    "failed": "high",
+    "sev2": "high",
+    "p2": "medium",
+    "med": "medium",
+    "medium": "medium",
+    "warn": "medium",
+    "warning": "medium",
+    "sev3": "medium",
+    "p3": "low",
+    "low": "low",
+    "info": "low",
+}
+_CI_SEVERITY_RANK: dict[str, int] = {
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+}
+_REPO_REL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:py|json|jsonl|yml|yaml|toml|md|rs|ts|js)\b"
 )
 
 _SAFE_PYTHON_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.]+)?$")
@@ -350,17 +390,21 @@ def validate_workflow_yaml(content: str) -> dict[str, Any]:
 
     # Optional PyYAML parse if installed, without requiring it.
     parsed_with_pyyaml = False
+    yaml_mod: Any = None
     try:
         import yaml  # type: ignore[import-untyped]
 
-        parsed = yaml.safe_load(content)
-        parsed_with_pyyaml = True
-        if not isinstance(parsed, dict) or "jobs" not in parsed:
-            errors.append("PyYAML parse did not produce a valid workflow mapping with 'jobs'.")
+        yaml_mod = yaml
     except ImportError:
-        pass
-    except Exception as exc:
-        errors.append(f"PyYAML parse error: {exc}")
+        yaml_mod = None
+    if yaml_mod is not None:
+        try:
+            parsed = yaml_mod.safe_load(content)
+            parsed_with_pyyaml = True
+            if not isinstance(parsed, dict) or "jobs" not in parsed:
+                errors.append("PyYAML parse did not produce a valid workflow mapping with 'jobs'.")
+        except (yaml_mod.YAMLError, ValueError, TypeError) as exc:
+            errors.append(f"PyYAML parse error: {exc}")
 
     return {
         "valid": len(errors) == 0,
@@ -387,7 +431,7 @@ def write_gh_actions_workflow(
             raise ValueError("Invalid out_path: null byte rejected.")
         if _WIN_DRIVE_RELATIVE_RE.match(raw_out):
             raise ValueError(f"Invalid out_path: drive-relative path rejected '{raw_out}'.")
-        if raw_out.startswith("\\\\") or raw_out.startswith("//"):
+        if raw_out.startswith(("\\\\", "//")):
             raise ValueError(f"Invalid out_path: UNC/network path rejected '{raw_out}'.")
         is_posix = _is_posix_host()
         if is_posix and _WIN_DRIVE_ABSOLUTE_RE.match(raw_out):
@@ -446,3 +490,184 @@ def write_gh_actions_workflow(
         "bytes": len(installed),
         "validation": validation,
     }
+
+
+def _redact_ci_text(text: str) -> str:
+    """Redact secrets, tokens, and machine-local host paths from CI failure text."""
+    redacted = str(text)
+    for pattern in _RAW_SECRET_PATTERNS:
+        redacted = pattern.sub("<REDACTED_SECRET>", redacted)
+    redacted = _BEARER_TOKEN_RE.sub(r"\1<REDACTED_SECRET>", redacted)
+    redacted = _TOKEN_ASSIGN_RE.sub(r"\1<REDACTED_SECRET>\3", redacted)
+    redacted = _WIN_HOST_PATH_RE.sub("<REDACTED_HOST_PATH>", redacted)
+    redacted = _POSIX_HOST_PATH_RE.sub("<REDACTED_HOST_PATH>", redacted)
+    return " ".join(redacted.split())
+
+
+def _normalize_ci_severity(raw: Any, default_severity: str) -> str:
+    if raw not in (None, ""):
+        mapped = _CI_SEVERITY_ALIASES.get(str(raw).strip().lower())
+        if mapped:
+            return mapped
+    return _CI_SEVERITY_ALIASES.get(default_severity.strip().lower(), "high")
+
+
+def _sanitize_ci_target_path(raw_target: Any, fallback_text: str) -> str:
+    if raw_target not in (None, ""):
+        candidate = str(raw_target).strip()
+        if (
+            _WIN_HOST_PATH_RE.search(candidate)
+            or _POSIX_HOST_PATH_RE.search(candidate)
+            or _WIN_DRIVE_ABSOLUTE_RE.match(candidate)
+            or _WIN_DRIVE_RELATIVE_RE.match(candidate)
+            or candidate.startswith("\\\\")
+        ):
+            return ""
+        redacted = _redact_ci_text(candidate).replace("\\", "/")
+        if "<REDACTED_HOST_PATH>" in redacted or "<REDACTED_SECRET>" in redacted:
+            return ""
+        return redacted
+    match = _REPO_REL_PATH_RE.search(fallback_text)
+    return match.group(0) if match else ""
+
+
+def _extract_ci_entries(digest: Any) -> list[Any]:
+    if digest is None:
+        return []
+    if isinstance(digest, str):
+        stripped = digest.strip()
+        if not stripped:
+            return []
+        if stripped.startswith(("[", "{")):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if parsed is not None:
+                return _extract_ci_entries(parsed)
+        return [line.strip() for line in stripped.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if isinstance(digest, Mapping):
+        for container_key in ("failures", "errors", "failed_steps", "scars", "items"):
+            container = digest.get(container_key)
+            if isinstance(container, list):
+                return list(container)
+        jobs = digest.get("jobs")
+        if isinstance(jobs, list):
+            extracted: list[Any] = []
+            for job in jobs:
+                if not isinstance(job, Mapping):
+                    extracted.append(job)
+                    continue
+                conclusion = str(job.get("conclusion") or job.get("status") or "").strip().lower()
+                steps = job.get("failed_steps") or job.get("steps")
+                if isinstance(steps, list) and steps:
+                    for step in steps:
+                        if isinstance(step, Mapping):
+                            step_conc = str(step.get("conclusion") or step.get("status") or "").strip().lower()
+                            if step_conc in ("", "failure", "failed", "error", "timed_out", "cancelled"):
+                                enriched = dict(step)
+                                if "job" not in enriched and job.get("name"):
+                                    enriched["job"] = job["name"]
+                                extracted.append(enriched)
+                        elif step:
+                            extracted.append(step)
+                elif conclusion in ("", "failure", "failed", "error", "timed_out"):
+                    extracted.append(job)
+            return extracted
+        return [digest]
+    if isinstance(digest, Iterable):
+        return list(digest)
+    raise TypeError(f"Unsupported CI failure digest type: {type(digest).__name__}")
+
+
+def _coerce_ci_hit_count(entry: Mapping[str, Any]) -> int:
+    raw_hits = entry.get("hit_count", entry.get("count", entry.get("occurrences", 1)))
+    try:
+        hit_count = int(raw_hits)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid CI failure hit_count: {raw_hits!r}") from exc
+    if hit_count < 1:
+        raise ValueError(f"CI failure hit_count must be >= 1, got {hit_count}")
+    return hit_count
+
+
+def build_ci_failure_scar_records(
+    digest: Any,
+    *,
+    default_severity: str = "high",
+) -> list[dict[str, Any]]:
+    """Normalize a GitHub Actions CI failure digest into Bucket-A-safe ScarRecord dicts.
+
+    Accepts a raw log/JSON string, a digest mapping (with ``failures`` / ``errors`` /
+    ``failed_steps`` / ``jobs`` or a single failure object), or an iterable of failure
+    entries. Secrets, tokens, and machine-local host paths are deterministically redacted,
+    and identical redacted signatures are aggregated with summed ``hit_count``.
+    """
+    entries = _extract_ci_entries(digest)
+    aggregated: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for entry in entries:
+        if isinstance(entry, str):
+            text = _redact_ci_text(entry)
+            if not text:
+                continue
+            category = ""
+            severity = _normalize_ci_severity(None, default_severity)
+            target_path = _sanitize_ci_target_path("", text)
+            hit_count = 1
+            explicit_id = ""
+        elif isinstance(entry, Mapping):
+            parts: list[str] = []
+            for key in ("workflow", "job", "step", "name"):
+                val = entry.get(key)
+                if val not in (None, ""):
+                    cleaned = _redact_ci_text(str(val))
+                    if cleaned and cleaned not in parts:
+                        parts.append(cleaned)
+            for key in ("title", "summary", "message", "error", "description", "log", "text"):
+                val = entry.get(key)
+                if val not in (None, ""):
+                    cleaned = _redact_ci_text(str(val))
+                    if cleaned and cleaned not in parts:
+                        parts.append(cleaned)
+            text = " — ".join(parts) if parts else _redact_ci_text(json.dumps(dict(entry), sort_keys=True))
+            if not text:
+                continue
+            raw_cat = entry.get("family_id") or entry.get("family") or entry.get("category") or entry.get("kind") or ""
+            category = _redact_ci_text(str(raw_cat)) if raw_cat not in (None, "") else ""
+            raw_sev = entry.get("severity") or entry.get("priority") or entry.get("level") or entry.get("conclusion")
+            severity = _normalize_ci_severity(raw_sev, default_severity)
+            raw_target = entry.get("target_path") or entry.get("target") or entry.get("file") or entry.get("path") or ""
+            target_path = _sanitize_ci_target_path(raw_target, text)
+            hit_count = _coerce_ci_hit_count(entry)
+            raw_id = entry.get("scar_id") or entry.get("id")
+            explicit_id = _redact_ci_text(str(raw_id)) if raw_id not in (None, "") else ""
+        else:
+            raise TypeError(f"Unsupported CI failure entry type: {type(entry).__name__}")
+
+        sig_key = (text, category, target_path)
+        existing = aggregated.get(sig_key)
+        if existing is not None:
+            existing["hit_count"] += hit_count
+            if _CI_SEVERITY_RANK.get(severity, 0) > _CI_SEVERITY_RANK.get(existing["severity"], 0):
+                existing["severity"] = severity
+            continue
+
+        if explicit_id:
+            scar_id = explicit_id
+        else:
+            digest_hex = hashlib.sha256(f"{category}|{target_path}|{text}".encode()).hexdigest()[:12]
+            scar_id = f"ci-scar-{digest_hex}"
+
+        aggregated[sig_key] = {
+            "scar_id": scar_id,
+            "text": text,
+            "category": category,
+            "severity": severity,
+            "target_path": target_path,
+            "hit_count": hit_count,
+        }
+
+    records = list(aggregated.values())
+    records.sort(key=lambda rec: (-int(rec["hit_count"]), str(rec["scar_id"])))
+    return records

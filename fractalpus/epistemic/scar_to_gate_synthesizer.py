@@ -658,11 +658,58 @@ def _render_test_case(spec: FailureFamilySpec, affected_targets: tuple[str, ...]
     return target_comment + spec.test_template
 
 
+_CEMENT_TEST_ANTIPATTERN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "hardcoded_line_count_pin",
+        re.compile(
+            r"(?i)\b(?:line_count|loc|max_lines|num_lines|len\s*\(\s*lines\s*\)|splitlines\s*\(\s*\)\s*\))\s*"
+            r"(?:==|<=|>=|<|>)\s*\d+"
+        ),
+    ),
+    (
+        "python_version_string_pin",
+        re.compile(
+            r"(?i)(?:python_version|requires[-_]python|sys\.version)\s*(?:==|!=|in)\s*['\"][><=~!]*3\.\d+"
+            r"|assert\s+['\"]3\.\d+['\"]\s+in\b"
+        ),
+    ),
+    (
+        "dunder_all_pin",
+        re.compile(
+            r"(?i)(?:__all__\s*==|set\s*\(\s*__all__\s*\)\s*==|len\s*\(\s*__all__\s*\)\s*(?:==|<=|>=|<|>)\s*\d+)"
+        ),
+    ),
+    (
+        "skill_or_registry_count_pin",
+        re.compile(
+            r"(?i)(?:len\s*\(\s*(?:skills|commands|tools|families|default_failure_families)\s*\)\s*"
+            r"(?:==|<=|>=|<|>)\s*\d+|(?:skill_count|command_count|tool_count)\s*(?:==|<=|>=|<|>)\s*\d+)"
+        ),
+    ),
+    (
+        "ci_workflow_filename_pin",
+        re.compile(r"(?i)assert\s+['\"][^'\"]*ci\.yml['\"]\s+in\b"),
+    ),
+)
+
+
+def detect_cement_test_antipatterns(text: str) -> tuple[str, ...]:
+    """Return sorted rule IDs for brittle cement-test antipatterns found in ``text``."""
+    haystack = str(text or "")
+    matched = [
+        rule_id
+        for rule_id, pattern in _CEMENT_TEST_ANTIPATTERN_RULES
+        if pattern.search(haystack)
+    ]
+    return tuple(sorted(set(matched)))
+
+
 def synthesize_scar_to_gate_proposals(
     scars: Iterable[Any],
     *,
     min_hits: int = 1,
     extra_families: Sequence[FailureFamilySpec] | None = None,
+    reject_cement_antipatterns: bool = False,
 ) -> ScarToGateReport:
     """Cluster scars by failure family and emit ROI-ranked GateProposals."""
     if min_hits < 1:
@@ -738,6 +785,7 @@ def synthesize_scar_to_gate_proposals(
 
     proposals: list[GateProposal] = []
     unpromoted: list[str] = []
+    rejected_cement: list[dict[str, Any]] = []
 
     for family_id, members in clusters.items():
         spec = specs_by_family[family_id]
@@ -750,6 +798,18 @@ def synthesize_scar_to_gate_proposals(
         source_ids = tuple(dict.fromkeys(m.scar_id for m in members))
         targets = tuple(sorted({m.target_path for m in members if m.target_path}))
         evidence = tuple(dict.fromkeys(m.text for m in members))[:3]
+        rendered_test = _render_test_case(spec, targets)
+        if reject_cement_antipatterns:
+            antipatterns = detect_cement_test_antipatterns(f"{spec.target_invariant}\n{rendered_test}")
+            if antipatterns:
+                rejected_cement.append(
+                    {
+                        "family_id": spec.family_id,
+                        "reasons": list(antipatterns),
+                        "source_scar_ids": list(source_ids),
+                    }
+                )
+                continue
         roi = compute_compounding_roi(
             hit_count=hit_count,
             severity=severity,
@@ -765,7 +825,7 @@ def synthesize_scar_to_gate_proposals(
                 roi_score=roi,
                 target_invariant=spec.target_invariant,
                 proposed_gate_path=spec.proposed_gate_path,
-                proposed_test_case=_render_test_case(spec, targets),
+                proposed_test_case=rendered_test,
                 source_scar_ids=source_ids,
                 affected_targets=targets,
                 sample_evidence=evidence,
@@ -774,6 +834,9 @@ def synthesize_scar_to_gate_proposals(
 
     proposals.sort(key=lambda p: (-p.roi_score, -p.hit_count, p.family_id))
     unpromoted.sort()
+    if rejected_cement:
+        rejected_cement.sort(key=lambda item: str(item["family_id"]))
+        s0_receipts["rejected_cement_proposals"] = rejected_cement
 
     return ScarToGateReport(
         schema_version=SCHEMA_VERSION,
@@ -783,6 +846,45 @@ def synthesize_scar_to_gate_proposals(
         proposals=tuple(proposals),
         unpromoted_families=tuple(unpromoted),
         s0_receipts=s0_receipts,
+    )
+
+
+def synthesize_ci_failure_gate_proposals(
+    ci_digest: Any,
+    *,
+    min_hits: int = 1,
+    extra_families: Sequence[FailureFamilySpec] | None = None,
+    reject_cement_antipatterns: bool = True,
+) -> ScarToGateReport:
+    """Ingest a GitHub Actions CI failure digest and synthesize behavioral GateProposals.
+
+    Normalizes the digest via ``gh_actions_bridge.build_ci_failure_scar_records`` so
+    secrets, tokens, and machine-local host paths are redacted before synthesis, and
+    filters out brittle cement-test antipatterns by default.
+    """
+    from fractalpus.bridges.gh_actions_bridge import build_ci_failure_scar_records
+
+    scar_dicts = build_ci_failure_scar_records(ci_digest)
+    report = synthesize_scar_to_gate_proposals(
+        scar_dicts,
+        min_hits=min_hits,
+        extra_families=extra_families,
+        reject_cement_antipatterns=reject_cement_antipatterns,
+    )
+    rejected_count = len(report.s0_receipts.get("rejected_cement_proposals", ()))
+    receipts = dict(report.s0_receipts)
+    receipts["ci_bridge"] = {
+        "scars_normalized": len(scar_dicts),
+        "rejected_cement_count": rejected_count,
+    }
+    return ScarToGateReport(
+        schema_version=report.schema_version,
+        total_scars_ingested=report.total_scars_ingested,
+        total_hits=report.total_hits,
+        min_hits=report.min_hits,
+        proposals=report.proposals,
+        unpromoted_families=report.unpromoted_families,
+        s0_receipts=receipts,
     )
 
 
@@ -1019,9 +1121,11 @@ __all__ = [
     "ScarToGateReport",
     "classify_scar_family",
     "compute_compounding_roi",
+    "detect_cement_test_antipatterns",
     "evaluate_preflight_s0_rule_table",
     "load_scars_from_path",
     "normalize_scar",
+    "synthesize_ci_failure_gate_proposals",
     "synthesize_preflight_s0_rule_table",
     "synthesize_scar_to_gate_proposals",
 ]

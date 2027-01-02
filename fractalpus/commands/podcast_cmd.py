@@ -30,7 +30,7 @@ def cmd_podcast(args: argparse.Namespace) -> int:
     if subcmd == "probe-tts":
         from fractalpus.podcast.tts_providers.router import probe_all_providers
 
-        info = probe_all_providers()
+        info = probe_all_providers(deep_import=not bool(getattr(args, "fast", False)))
         print(json.dumps(info, indent=2, sort_keys=True))
         return 0 if info.get("available") else 1
 
@@ -264,6 +264,11 @@ def register_parser(subparsers: argparse._SubParsersAction) -> argparse.Argument
     sub = p.add_subparsers(dest="podcast_cmd")
 
     p_probe = sub.add_parser("probe-tts", help="Probe all local and cloud TTS providers")
+    p_probe.add_argument(
+        "--fast",
+        action="store_true",
+        help="Use fast find_spec probe instead of deep import verification",
+    )
     p_probe.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_plan = sub.add_parser("plan", help="Plan a 1..N host podcast episode")

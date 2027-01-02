@@ -200,7 +200,7 @@ def _strip_yaml_quotes(value: str) -> str:
 
 def _parse_frontmatter(text: str) -> tuple[bool, str, str]:
     """Parse optional YAML frontmatter for (hidden, description, frontmatter_name)."""
-    lines = text.splitlines()
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
     if not lines or lines[0].strip() != "---":
         return False, "", ""
 
@@ -262,7 +262,7 @@ def _parse_frontmatter(text: str) -> tuple[bool, str, str]:
 
 
 def _parse_skill_edges(skill_name: str, skill_md: Path) -> list[SkillEdge]:
-    text = skill_md.read_text(encoding="utf-8-sig")
+    text = skill_md.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     edges: list[SkillEdge] = []
     for line_no, line in enumerate(text.splitlines(), start=1):
         for match in SLASH_COMMAND_EDGE_RE.finditer(line):

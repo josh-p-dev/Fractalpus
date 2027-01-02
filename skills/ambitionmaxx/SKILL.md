@@ -48,6 +48,11 @@ Before asking questions or modifying code, inspect live workspace signals and `.
 2. Execute the Box A+Z design so quality, speed, cost, security, and UX improve together.
 3. Verify live end-user behavior with real command receipts (`live_verified`, not just `unit_verified`).
 
+## Advanced / Power-User Options
+
+- **Saved Ambition Defaults:** Persist repo- or user-scoped preferences in `.ops/skill_prefs.json` via `fractalpus skill-config set ambitionmaxx --scope repo --set key=value`.
+- **Direct Prompt Composition:** Compose `@prompt:AmbitionMaxx` directly into custom prompts or SmartScripts via [prompts](slashCommand;prompts).
+
 ## 1-Tap Handoffs
 
 - Expand the design space with structured planning: [plan](slashCommand;plan)

@@ -225,3 +225,51 @@ def test_capability_compass_plain_english_pills_and_token_budget(tmp_path: Path)
     assert "cid=" not in out.lower()
     assert "slot=" not in out.lower()
     assert estimate_tokens(out) < 250
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"])
+def test_skill_frontmatter_parsers_normalize_line_endings(eol: str) -> None:
+    from fractalpus.quality.skill_lint_remediator import remediate_skill_content
+    from fractalpus.skills_mesh.graph_validator import (
+        _parse_frontmatter as gv_parse_frontmatter,
+    )
+    from fractalpus.skills_mesh.handoff_auditor import (
+        _parse_skill_frontmatter as ha_parse_skill_frontmatter,
+    )
+
+    sample = eol.join(
+        [
+            "---",
+            "name: sample-skill",
+            "description: Handle CRLF and LF frontmatter cleanly. (Fractalpus)",
+            "disable-slash-command: true",
+            "---",
+            "",
+            "# Sample",
+            "",
+        ]
+    )
+
+    hidden, desc, fm_name = gv_parse_frontmatter(sample)
+    assert hidden is True
+    assert fm_name == "sample-skill"
+    assert desc == "Handle CRLF and LF frontmatter cleanly. (Fractalpus)"
+
+    fm = ha_parse_skill_frontmatter(sample)
+    assert fm.present is True
+    assert fm.disable_slash_command is True
+    assert fm.name == "sample-skill"
+    assert fm.description == "Handle CRLF and LF frontmatter cleanly. (Fractalpus)"
+
+    updated, changes = remediate_skill_content(sample, path="sample/SKILL.md")
+    assert updated == sample
+    assert changes == []
+
+
+@pytest.mark.parametrize("skill_name", ["pp", "pcp"])
+def test_pp_and_pcp_skills_use_lf_line_endings(skill_name: str) -> None:
+    skill_path = SKILLS_DIR / skill_name / "SKILL.md"
+    raw = skill_path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), f"{skill_name} must be BOM-less UTF-8"
+    assert b"\r\n" not in raw and b"\r" not in raw, f"{skill_name} must use LF-only line endings"
+

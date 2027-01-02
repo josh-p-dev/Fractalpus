@@ -129,9 +129,9 @@ def remediate_skill_content(
     path: str = "SKILL.md",
 ) -> tuple[str, list[dict[str, Any]]]:
     """Remediate frontmatter lint violations in a ``SKILL.md`` document string."""
-    newline = "\r\n" if "\r\n" in content else "\n"
-    trailing_nl = content.endswith(("\n", "\r\n"))
-    lines = content.splitlines()
+    newline = "\r\n" if "\r\n" in content else ("\r" if "\r" in content else "\n")
+    trailing_nl = content.endswith(("\r\n", "\n", "\r"))
+    lines = content.replace("\r\n", "\n").replace("\r", "\n").splitlines()
     changes: list[dict[str, Any]] = []
 
     if not lines or lines[0].strip() != "---":

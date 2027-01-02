@@ -229,7 +229,7 @@ def _parse_skill_frontmatter(text: str) -> _SkillFrontmatter:
     """Parse optional YAML frontmatter (``--- ... ---``) from a SKILL.md string."""
     if not isinstance(text, str):
         raise TypeError(f"text must be a str, got {type(text).__name__}")
-    lines = text.splitlines()
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
     if not lines or lines[0].strip() != "---":
         return _SkillFrontmatter(present=False)
 
@@ -511,7 +511,7 @@ def audit_handoffs(
 
     for file_path, surface in targets:
         rel_path = file_path.relative_to(root).as_posix()
-        text = file_path.read_text(encoding="utf-8", errors="replace")
+        text = file_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         in_fence = False
         for line_num, raw_line in enumerate(text.splitlines(), start=1):
             if _FENCE_RE.match(raw_line):

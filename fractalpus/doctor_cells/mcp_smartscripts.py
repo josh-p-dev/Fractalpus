@@ -203,6 +203,7 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
     cache_hits = 0
     disk_cache = _load_disk_cache("smartscripts_integrity_v1")
     disk_dirty = False
+    manifest_cls: Any = None
     for manifest in sorted(ss_dir.glob("*/v1.manifest.json")):
         checked += 1
         script_path = manifest.parent / "v1_script.py"
@@ -257,16 +258,22 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
             k in data for k in ("skill_id", "workflow_name", "version")
         ):
             try:
-                from fractalpus.smartscripts.compiler import SmartScriptManifest
-                from fractalpus.smartscripts.runtime_cells.store import SmartScriptStore
+                if manifest_cls is None:
+                    from fractalpus.smartscripts.compiler import SmartScriptManifest
 
-                parsed = SmartScriptManifest.from_dict(data)
+                    manifest_cls = SmartScriptManifest
+
+                parsed = manifest_cls.from_dict(data)
                 status, detail = parsed.classify_integrity(
                     script_path if script_path.is_file() else None,
                     raw_manifest=data,
                 )
                 if status == "legacy_schema_drift":
                     if ctx.get("apply_fix"):
+                        from fractalpus.smartscripts.runtime_cells.store import (
+                            SmartScriptStore,
+                        )
+
                         mig = SmartScriptStore(ss_dir).migrate_legacy_manifest(
                             manifest,
                             skill_id=manifest.parent.name,

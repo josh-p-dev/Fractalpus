@@ -242,10 +242,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 timings["leg"] = round((time.perf_counter() - t0) * 1000.0, 3)
 
         try:
-            if all_mode:
-                # Run v3 and legacy sequentially on the main thread in --all mode to
-                # eliminate concurrent C-extension/SQLite/ctypes/importlib races and
-                # abandoned daemon threads at Windows interpreter teardown (0xC0000005).
+            # Pre-import config_loader on the main thread before fanning out
+            # so v3 and legacy check threads never contend on its import lock.
+            try:
+                import fractalpus.config_loader  # noqa: F401
+            except ImportError:
+                pass
+            if all_mode or (os.cpu_count() or 2) <= 2:
+                # Run v3 and legacy sequentially in --all mode and on low-core
+                # hosts (e.g., 2-vCPU CI runners) to eliminate concurrent cold
+                # importlib/GIL starvation and Windows teardown races.
                 _run_v3()
                 _run_leg()
             else:

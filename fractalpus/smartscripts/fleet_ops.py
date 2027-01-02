@@ -67,6 +67,7 @@ from fractalpus.smartscripts.fleet_dispatch_cell import (
     FLEET_SKILL_IDS,
     FleetScriptSpec,
     _get_catalog,
+    _seed_manifest_payload,  # noqa: F401
     build_fleet_manifest,
     get_fleet_catalog,
     get_fleet_spec,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import pathlib
@@ -9,6 +10,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from fractalpus.bus.retire_cells.common import _read_json_dict_safe
+
+_logger = logging.getLogger(__name__)
 
 def _emit_bus_decision_effect(
     *,
@@ -25,7 +28,8 @@ def _emit_bus_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        _logger.debug("retire decision effect emitter unavailable: %s", exc)
         return None
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
     contract = {
@@ -60,7 +64,8 @@ def _emit_bus_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        _logger.debug("retire decision effect emission failed: %s", exc)
         return None
     try:
         from fractalpus.routing.decision_ledger import record_decision_effect
@@ -129,8 +134,8 @@ def _resolve_retire_wave_id(
         ver = str(getattr(fractalpus, "__version__", "") or "").strip()
         if ver:
             return f"release-v{ver.lstrip('v')}"
-    except Exception:
-        pass
+    except (ImportError, AttributeError, ValueError, TypeError) as exc:
+        _logger.debug("Could not resolve fractalpus.__version__ for wave_id fallback: %s", exc)
     return "release-untagged"
 
 

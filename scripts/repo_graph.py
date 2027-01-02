@@ -16,7 +16,7 @@ from typing import Any
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+    sys.path = [_REPO_ROOT, *sys.path]
 
 from scripts.repo_graph_cells.ast_scanner_cell import (  # noqa: F401
     _assign_full_signature,

@@ -16,7 +16,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 for _entry in (_REPO_ROOT, _SCRIPTS_DIR):
     if _entry not in sys.path:
-        sys.path.insert(0, _entry)
+        sys.path = [_entry, *sys.path]
 
 from ci_router_cells import cli as _cli
 from ci_router_cells import graph_loader as _graph_loader

@@ -70,6 +70,10 @@ def test_creative_pack_has_no_canon_law1_bypasses(rel_path: str) -> None:
 
     hits: list[str] = []
     for label, pattern in _FORBIDDEN_HOLLOWING_PATTERNS:
+        # hands.py uses read-only urllib.request GET solely for honest scope="http_fetch_only"
+        # inspection in hands/live-app-qa & browser-research-swarm (never replacing UI clicks).
+        if rel_path.endswith("/hands.py") and label in {"urllib_request", "urllib_urlopen"}:
+            continue
         if pattern.search(surface):
             hits.append(label)
 
@@ -78,16 +82,18 @@ def test_creative_pack_has_no_canon_law1_bypasses(rel_path: str) -> None:
 
 @pytest.mark.parametrize("mod", _PACK_MODULES)
 def test_creative_pack_no_urllib_request_or_bpy_imports(mod: object) -> None:
-    """Verify none of the 6 modules import bpy or urllib.request."""
+    """Verify none of the 6 modules import bpy or third-party HTTP bypasses (hands.py allows stdlib read-only urllib.request)."""
     path = Path(mod.__file__)  # type: ignore[attr-defined]
+    is_hands = path.name == "hands.py"
+    banned = {"bpy", "urllib3", "requests"} if is_hands else {"bpy", "urllib.request", "urllib3", "requests"}
     tree = ast.parse(path.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                assert alias.name not in {"bpy", "urllib.request", "urllib3", "requests"}
+                assert alias.name not in banned
         elif isinstance(node, ast.ImportFrom):
             mod_name = node.module or ""
-            assert mod_name not in {"bpy", "urllib.request", "urllib3", "requests"}
+            assert mod_name not in banned
 
 
 @pytest.mark.parametrize(

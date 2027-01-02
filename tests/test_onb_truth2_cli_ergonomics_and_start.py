@@ -27,10 +27,10 @@ def _make_cold_plugin_root(base: Path) -> Path:
         json.dumps(
             {
                 "models": {
-                    "l0": "gemini-4-neon-high",
-                    "l1": "gemini-helium-medium",
-                    "l2": "gemini-helium-low",
-                    "worker": "gemini-helium-low",
+                    "l0": "fixture-l0",
+                    "l1": "fixture-l1",
+                    "l2": "fixture-l2",
+                    "worker": "fixture-worker",
                 }
             }
         ),

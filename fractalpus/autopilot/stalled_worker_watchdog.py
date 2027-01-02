@@ -253,6 +253,56 @@ def load_shift_child_pids(ops_dir: Path | str, conversation_id: str) -> list[int
     return _extract_card_pids(data)
 
 
+_DEAD_OR_ZOMBIE_STATES: frozenset[str] = frozenset({"Z", "X", "x"})
+
+
+def _parse_proc_stat_state_and_ppid(stat_text: str) -> tuple[str, int] | None:
+    """Parse ``(state, ppid)`` from Linux ``/proc/<pid>/stat`` contents."""
+    end_comm = stat_text.rfind(")")
+    if end_comm == -1:
+        return None
+    fields = stat_text[end_comm + 2 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return fields[0], int(fields[1])
+    except ValueError:
+        return None
+
+
+def _is_posix_pid_dead_or_zombie(pid: int) -> bool:
+    """Return True when a POSIX process is in zombie/dead state (still passes kill(pid, 0))."""
+    proc_dir = Path("/proc")
+    if proc_dir.is_dir():
+        stat_file = proc_dir / str(pid) / "stat"
+        try:
+            raw = stat_file.read_text(encoding="utf-8", errors="ignore")
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        parsed = _parse_proc_stat_state_and_ppid(raw)
+        if parsed is None:
+            return False
+        return parsed[0] in _DEAD_OR_ZOMBIE_STATES
+
+    try:
+        out = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "stat="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except subprocess.CalledProcessError:
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    state = out.strip()
+    if not state:
+        return True
+    return state[0] in _DEAD_OR_ZOMBIE_STATES
+
+
 def collect_process_table() -> dict[int, int]:
     """Return ``{pid: ppid}`` for live processes using pure stdlib OS probes."""
     table: dict[int, int] = {}
@@ -315,13 +365,10 @@ def collect_process_table() -> dict[int, int]:
                 stat_file = child / "stat"
                 try:
                     raw = stat_file.read_text(encoding="utf-8", errors="ignore")
-                    end_comm = raw.rfind(")")
-                    if end_comm == -1:
-                        continue
-                    fields = raw[end_comm + 2 :].split()
-                    if len(fields) >= 2:
+                    parsed = _parse_proc_stat_state_and_ppid(raw)
+                    if parsed is not None:
                         pid = int(child.name)
-                        ppid = int(fields[1])
+                        _, ppid = parsed
                         if pid > 0:
                             table[pid] = ppid
                 except (OSError, ValueError):
@@ -421,13 +468,13 @@ def is_pid_alive(pid: int) -> bool:
 
     try:
         os.kill(checked, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return not _is_posix_pid_dead_or_zombie(checked)
     except OSError:
         return False
+    return not _is_posix_pid_dead_or_zombie(checked)
 
 
 def terminate_exact_pid(pid: int, *, timeout_s: float = 2.0) -> bool:
@@ -490,6 +537,11 @@ def terminate_exact_pid(pid: int, *, timeout_s: float = 2.0) -> bool:
         return True
     except OSError:
         return not is_pid_alive(checked)
+    kill_deadline = time.monotonic() + min(0.5, max(0.05, float(timeout_s)))
+    while time.monotonic() < kill_deadline:
+        if not is_pid_alive(checked):
+            return True
+        time.sleep(0.02)
     return not is_pid_alive(checked)
 
 

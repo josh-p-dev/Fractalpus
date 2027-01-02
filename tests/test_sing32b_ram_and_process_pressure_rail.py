@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -12,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import fractalpus.autopilot.stalled_worker_watchdog as watchdog_mod
 from fractalpus.autopilot.rss_leak_watchdog import (
     HostMemoryPressure,
     detect_host_memory_bytes,
@@ -217,6 +219,86 @@ def test_collect_process_table_includes_current_process() -> None:
     table = collect_process_table()
     assert isinstance(table, dict)
     assert os.getpid() in table
+
+
+def test_posix_proc_enumeration_and_zombie_reaping_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise Linux /proc parsing and zombie-state reaping even on Windows."""
+    fake_proc = tmp_path / "proc"
+    fake_proc.mkdir()
+    (fake_proc / "self").mkdir()  # non-numeric entry ignored
+
+    def _write_stat(pid: int, comm: str, state: str, ppid: int) -> Path:
+        pid_dir = fake_proc / str(pid)
+        pid_dir.mkdir(exist_ok=True)
+        stat_path = pid_dir / "stat"
+        stat_path.write_text(f"{pid} ({comm}) {state} {ppid} 1 1 0 -1\n", encoding="utf-8")
+        return stat_path
+
+    parent_stat = _write_stat(4100, "py worker (1)", "S", 1)
+    child_stat = _write_stat(4101, "child sleeper", "S", 4100)
+    _write_stat(4102, "defunct", "Z", 4100)
+    _write_stat(4103, "dead", "X", 1)
+
+    real_path_cls = type(tmp_path)
+
+    def _redirect_proc(arg: str | Path) -> Path:
+        if str(arg) == "/proc":
+            return fake_proc
+        return real_path_cls(arg)
+
+    signals_sent: list[tuple[int, int]] = []
+
+    def _fake_posix_kill(pid: int, sig: int) -> None:
+        signals_sent.append((pid, sig))
+        if sig == 0:
+            # Linux returns 0 for both live and zombie processes.
+            return
+        if sig == signal.SIGTERM:
+            if pid == 4100:
+                parent_stat.write_text("4100 (py worker (1)) Z 1 1 1 0 -1\n", encoding="utf-8")
+            elif pid == 4101:
+                child_stat.write_text("4101 (child sleeper) Z 4100 1 1 0 -1\n", encoding="utf-8")
+
+    monkeypatch.setattr(watchdog_mod.os, "name", "posix")
+    monkeypatch.setattr(watchdog_mod, "Path", _redirect_proc)
+    monkeypatch.setattr(watchdog_mod.os, "kill", _fake_posix_kill)
+    monkeypatch.setattr(watchdog_mod.signal, "SIGTERM", getattr(signal, "SIGTERM", 15))
+    monkeypatch.setattr(
+        watchdog_mod.signal,
+        "SIGKILL",
+        getattr(signal, "SIGKILL", 9),
+        raising=False,
+    )
+
+    table = collect_process_table()
+    assert table == {4100: 1, 4101: 4100, 4102: 4100, 4103: 1}
+
+    assert is_pid_alive(4100) is True
+    assert is_pid_alive(4101) is True
+    assert is_pid_alive(4102) is False  # zombie Z is NOT alive
+    assert is_pid_alive(4103) is False  # dead X is NOT alive
+
+    ops_dir = tmp_path / ".ops"
+    reap = reap_orphan_process_trees(
+        ops_dir,
+        [
+            {
+                "conversation_id": "cid-posix-orphan",
+                "classification": "stale_orphan",
+                "child_pids": [4100],
+            }
+        ],
+        dry_run=False,
+    )
+    assert reap["terminated_pids"] == [4101, 4100]  # leaves-first order
+    assert reap["already_exited_pids"] == [4102]  # pre-existing zombie skipped cleanly
+    assert reap["failed_pids"] == []
+    assert (4101, signal.SIGTERM) in signals_sent
+    assert (4100, signal.SIGTERM) in signals_sent
+    assert is_pid_alive(4100) is False
+    assert is_pid_alive(4101) is False
 
 
 def test_host_ram_pressure_scales_smoothly_without_hardcoded_caps() -> None:

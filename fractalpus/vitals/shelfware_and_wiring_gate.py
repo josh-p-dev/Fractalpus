@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import concurrent.futures
 import json
+import os
 import re
 import subprocess
 from collections.abc import Sequence
@@ -256,7 +258,7 @@ def _load_smartscript_record(path: Path, repo_root: Path, asset_kind: str) -> As
             broken_reason="invalid_json_root: expected object",
         )
 
-    raw_id = payload.get("id") or payload.get("skill_id")
+    raw_id = payload.get("id") or payload.get("skill_id") or payload.get("portal_id")
     if not isinstance(raw_id, str) or not raw_id.strip():
         return AssetRecord(
             asset_id=fallback_id,
@@ -264,7 +266,7 @@ def _load_smartscript_record(path: Path, repo_root: Path, asset_kind: str) -> As
             rel_path=rel_path,
             abs_path=path,
             aliases=(fallback_id,),
-            broken_reason="missing_identifier: expected non-empty 'id' or 'skill_id'",
+            broken_reason="missing_identifier: expected non-empty 'id', 'skill_id', or 'portal_id'",
         )
 
     asset_id = raw_id.strip()
@@ -315,7 +317,7 @@ def _load_cli_command_record(path: Path, repo_root: Path) -> AssetRecord:
         )
 
     try:
-        ast.parse(source, filename=rel_path)
+        compile(source, rel_path, "exec")
     except SyntaxError as exc:
         return AssetRecord(
             asset_id=asset_id,
@@ -391,14 +393,75 @@ class _PyFileFacts:
     non_call_string_literals: list[tuple[str, int]]  # string literals in static dicts/lists/etc.
 
 
-def _scan_python_file(path: Path, repo_root: Path) -> _PyFileFacts | None:
-    rel_path = _to_posix_rel(path, repo_root)
-    if _is_test_path(rel_path):
-        return None
+def _build_asset_needles(
+    assets: Sequence[AssetRecord],
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Build exact lowercase literal keys and import-module tokens from discovered assets.
+
+    Using exact quoted-literal keys and import-statement tokens lets the single-pass
+    pre-filter skip ``ast.parse()`` on Python files that cannot possibly match any
+    asset, with zero false negatives for single-line string literals or imports.
+    """
+    literal_keys: set[str] = set()
+    import_tokens: set[str] = set()
+    for asset in assets:
+        if asset.broken_reason is not None:
+            continue
+        literal_keys.update(_candidate_literal_keys(asset))
+        if asset.facade_module:
+            mod_low = asset.facade_module.lower().strip()
+            if mod_low:
+                # Match the module's leaf name (never generic package prefixes like "fractalpus").
+                import_tokens.add(mod_low.rsplit(".", 1)[-1])
+        if asset.asset_kind == ASSET_KIND_CLI_COMMAND:
+            stem = Path(asset.rel_path).stem.lower()
+            if stem:
+                import_tokens.add(stem)
+    return frozenset(literal_keys), frozenset(import_tokens)
+
+
+_QUOTED_LIT_RE = re.compile(r"""["']([^"'\r\n]{1,260})["']""")
+_IMPORT_LINE_RE = re.compile(r"""^\s*(?:from\s+[\w.]+\s+import\s+[^\r\n]+|import\s+[^\r\n]+)""", re.MULTILINE)
+_IMPORT_TOK_RE = re.compile(r"[a-z0-9_]+")
+_TEXT_SMARTSCRIPT_RUN_RE = re.compile(r"smartscript\s+run\s+[^\s]*?([a-z0-9][a-z0-9_-]*)", re.IGNORECASE)
+_TEXT_SMARTSCRIPT_REF_RE = re.compile(r"smartscript:([a-z0-9][a-z0-9_-]*)", re.IGNORECASE)
+_TEXT_SMARTSCRIPT_PATH_RE = re.compile(
+    r"smartscripts/[^\s'\"]*?([a-z0-9][a-z0-9_-]*)(?:\.smartscript)?\.json",
+    re.IGNORECASE,
+)
+_TEXT_CLI_RUN_RE = re.compile(r"fractalpus\s+([a-z0-9][a-z0-9_-]*)", re.IGNORECASE)
+
+
+def _source_mentions_any_needle(
+    source_lower: str,
+    literal_keys: frozenset[str],
+    import_tokens: frozenset[str],
+) -> bool:
+    if literal_keys:
+        for raw_val in _QUOTED_LIT_RE.findall(source_lower):
+            val = raw_val.strip()
+            if not val:
+                continue
+            if val in literal_keys:
+                return True
+            if "/" in val or "\\" in val:
+                posix = val.replace("\\", "/")
+                if posix in literal_keys or posix.rsplit("/", 1)[-1] in literal_keys:
+                    return True
+    if import_tokens:
+        for line in _IMPORT_LINE_RE.findall(source_lower):
+            if not import_tokens.isdisjoint(_IMPORT_TOK_RE.findall(line)):
+                return True
+    return False
+
+
+def _scan_python_source(
+    source: str,
+    rel_path: str,
+) -> _PyFileFacts | None:
     try:
-        source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=rel_path)
-    except (OSError, SyntaxError, UnicodeDecodeError):
+    except SyntaxError:
         return None
 
     imports: list[tuple[str, str, int]] = []
@@ -455,12 +518,16 @@ def _scan_python_file(path: Path, repo_root: Path) -> _PyFileFacts | None:
             _walk_runtime(node.func, in_call=True)
             return
 
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            entry = (node.value, getattr(node, "lineno", 0))
-            if in_call:
-                call_string_literals.append(entry)
-            else:
-                non_call_string_literals.append(entry)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                entry = (node.value, getattr(node, "lineno", 0))
+                if in_call:
+                    call_string_literals.append(entry)
+                else:
+                    non_call_string_literals.append(entry)
+            return
+
+        if isinstance(node, (ast.Name, ast.Load, ast.Store, ast.Del, ast.arg)):
             return
 
         for child in ast.iter_child_nodes(node):
@@ -476,19 +543,58 @@ def _scan_python_file(path: Path, repo_root: Path) -> _PyFileFacts | None:
     )
 
 
-def _iter_python_facts(repo_root: Path) -> list[_PyFileFacts]:
-    facts: list[_PyFileFacts] = []
+def _iter_python_facts(
+    repo_root: Path,
+    *,
+    assets: Sequence[AssetRecord] | None = None,
+) -> list[_PyFileFacts]:
+    candidate_paths: list[Path] = []
     for sub in _PYTHON_CALLER_ROOTS:
         root_dir = repo_root / sub
         if not root_dir.is_dir():
             continue
-        for path in sorted(root_dir.rglob("*.py")):
-            rel_parts = path.relative_to(repo_root).parts
-            if any(part in _IGNORED_DIR_NAMES for part in rel_parts):
-                continue
-            item = _scan_python_file(path, repo_root)
-            if item is not None:
-                facts.append(item)
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIR_NAMES)
+            for fname in sorted(filenames):
+                if not fname.endswith(".py"):
+                    continue
+                if fname.startswith("test_") or fname.endswith("_test.py"):
+                    continue
+                candidate_paths.append(Path(dirpath) / fname)
+
+    if not candidate_paths:
+        return []
+
+    literal_keys: frozenset[str] | None = None
+    import_tokens: frozenset[str] = frozenset()
+    if assets is not None:
+        literal_keys, import_tokens = _build_asset_needles(assets)
+
+    def _read_one(path: Path) -> str | None:
+        try:
+            return path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    # Overlap disk I/O with default OS-scaled thread pool (zero invented caps),
+    # then run CPU-bound single-pass filtering and AST parsing without GIL contention.
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        sources = list(executor.map(_read_one, candidate_paths))
+
+    facts: list[_PyFileFacts] = []
+    for path, source in zip(candidate_paths, sources, strict=True):
+        if source is None:
+            continue
+        rel_path = _to_posix_rel(path, repo_root)
+        if _is_test_path(rel_path):
+            continue
+        if literal_keys is not None and not _source_mentions_any_needle(
+            source.lower(), literal_keys, import_tokens
+        ):
+            continue
+        item = _scan_python_source(source, rel_path)
+        if item is not None:
+            facts.append(item)
     return facts
 
 
@@ -629,6 +735,8 @@ class _RepoIndexes:
     call_lit_index: dict[str, list[tuple[str, int]]]
     non_call_lit_index: dict[str, list[tuple[str, int]]]
     import_index: dict[str, list[tuple[str, str, int, set[str]]]]
+    text_smartscript_index: dict[str, set[str]]
+    text_cli_index: dict[str, set[str]]
     lowered_text_sources: list[tuple[str, str]]
 
 
@@ -660,11 +768,26 @@ def _build_repo_indexes(
                     (pf.rel_path, local_name, line, pf.called_names)
                 )
 
-    lowered_text = [(rel, text.lower()) for rel, text in text_sources]
+    text_smartscript_index: dict[str, set[str]] = {}
+    text_cli_index: dict[str, set[str]] = {}
+    lowered_text: list[tuple[str, str]] = []
+    for rel, text in text_sources:
+        low = text.lower()
+        lowered_text.append((rel, low))
+        for pat in (_TEXT_SMARTSCRIPT_RUN_RE, _TEXT_SMARTSCRIPT_REF_RE, _TEXT_SMARTSCRIPT_PATH_RE):
+            for match in pat.finditer(low):
+                tok = match.group(1).lower()
+                text_smartscript_index.setdefault(tok, set()).add(rel)
+        for match in _TEXT_CLI_RUN_RE.finditer(low):
+            tok = match.group(1).lower()
+            text_cli_index.setdefault(tok, set()).add(rel)
+
     return _RepoIndexes(
         call_lit_index=call_lit_index,
         non_call_lit_index=non_call_lit_index,
         import_index=import_index,
+        text_smartscript_index=text_smartscript_index,
+        text_cli_index=text_cli_index,
         lowered_text_sources=lowered_text,
     )
 
@@ -718,8 +841,16 @@ def _classify_asset(
             else:
                 theater.add(f"dummy_import:{rel_path}:{line}")
 
-    for rel_path, low_text in indexes.lowered_text_sources:
-        if _text_matches_real_dispatch(low_text, asset):
+    text_idx = (
+        indexes.text_smartscript_index
+        if asset.asset_kind in {ASSET_KIND_SMARTSCRIPT, ASSET_KIND_REFLEX_DRAFT}
+        else indexes.text_cli_index
+    )
+    for alias in asset.aliases:
+        al = alias.lower()
+        if len(al) < 3:
+            continue
+        for rel_path in text_idx.get(al, ()):
             callers.add(rel_path)
 
     matched_receipts: set[str] = set()
@@ -796,7 +927,7 @@ def classify_inventory(repo_root: Path | str) -> InventoryReport:
     """Classify every SmartScript, reflex draft, and CLI command under ``repo_root``."""
     root = Path(repo_root).resolve()
     assets = discover_assets(root)
-    py_facts = _iter_python_facts(root)
+    py_facts = _iter_python_facts(root, assets=assets)
     text_sources = _iter_text_sources(root)
     indexes = _build_repo_indexes(py_facts, text_sources)
     live_receipts = _load_live_ops_receipts(root)

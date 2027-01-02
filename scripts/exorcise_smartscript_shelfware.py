@@ -18,15 +18,23 @@ import argparse
 import hashlib
 import json
 import shutil
+import sys
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# Ensure direct CLI execution (`python -B scripts/exorcise_smartscript_shelfware.py`)
+# imports from this repository checkout instead of failing or hitting site-packages.
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if not sys.path or sys.path[0] != _REPO_ROOT:
+    sys.path[:] = [_REPO_ROOT, *(p for p in sys.path if p != _REPO_ROOT)]
+
 from fractalpus.vitals.shelfware_and_wiring_gate import (
     ASSET_KIND_REFLEX_DRAFT,
     ASSET_KIND_SMARTSCRIPT,
     CLASSIFICATION_DORMANT_SHELFWARE,
+    CLASSIFICATION_LIVE_WIRED,
     classify_inventory,
 )
 
@@ -54,31 +62,56 @@ def _resolve_archive_dir(repo_root: Path, archive_dir: str | Path | None) -> Pat
     return cand if cand.is_absolute() else (repo_root / cand)
 
 
-def _select_dormant_candidates(repo_root: Path) -> list[dict[str, Any]]:
+def _classify_smartscript_candidates(
+    repo_root: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Partition discovered SmartScripts/reflex drafts into wired, graduation, and archive buckets."""
     report = classify_inventory(repo_root)
-    candidates: list[dict[str, Any]] = []
+    dormant_candidates: list[dict[str, Any]] = []
+    graduation_candidates: list[dict[str, Any]] = []
+    wired_active: list[dict[str, Any]] = []
     for item in report.assets:
         if item.asset_kind not in {ASSET_KIND_SMARTSCRIPT, ASSET_KIND_REFLEX_DRAFT}:
             continue
         if item.is_internal_plumbing:
+            continue
+        if item.classification == CLASSIFICATION_LIVE_WIRED:
+            wired_active.append(
+                {
+                    "asset_id": item.asset_id,
+                    "asset_kind": item.asset_kind,
+                    "rel_path": item.rel_path,
+                    "production_caller_count": len(item.production_callers),
+                    "live_receipt_count": len(item.live_receipts),
+                }
+            )
             continue
         if item.classification != CLASSIFICATION_DORMANT_SHELFWARE:
             continue
         src = repo_root / item.rel_path
         if not src.is_file():
             continue
-        candidates.append(
-            {
-                "asset_id": item.asset_id,
-                "asset_kind": item.asset_kind,
-                "rel_path": item.rel_path,
-                "sha256": _sha256_file(src),
-                "size_bytes": src.stat().st_size,
-                "theater_references": list(item.theater_references),
-            }
-        )
-    candidates.sort(key=lambda row: row["rel_path"])
-    return candidates
+        row = {
+            "asset_id": item.asset_id,
+            "asset_kind": item.asset_kind,
+            "rel_path": item.rel_path,
+            "sha256": _sha256_file(src),
+            "size_bytes": src.stat().st_size,
+            "theater_references": list(item.theater_references),
+        }
+        if item.asset_kind == ASSET_KIND_REFLEX_DRAFT:
+            graduation_candidates.append(row)
+        else:
+            dormant_candidates.append(row)
+    dormant_candidates.sort(key=lambda row: row["rel_path"])
+    graduation_candidates.sort(key=lambda row: row["rel_path"])
+    wired_active.sort(key=lambda row: row["rel_path"])
+    return dormant_candidates, graduation_candidates, wired_active, dict(report.summary)
+
+
+def _select_dormant_candidates(repo_root: Path) -> list[dict[str, Any]]:
+    dormant_candidates, _graduation, _wired, _summary = _classify_smartscript_candidates(repo_root)
+    return dormant_candidates
 
 
 def run_exorcism(
@@ -91,7 +124,12 @@ def run_exorcism(
     """Audit or archive verified zero-caller dormant Bucket-B SmartScripts."""
     root = Path(repo_root).resolve()
     target_archive = _resolve_archive_dir(root, archive_dir)
-    candidates = _select_dormant_candidates(root) if archive_dormant else []
+    if archive_dormant:
+        candidates, graduation_candidates, wired_active, inventory_summary = (
+            _classify_smartscript_candidates(root)
+        )
+    else:
+        candidates, graduation_candidates, wired_active, inventory_summary = [], [], [], {}
 
     if not apply:
         return {
@@ -102,6 +140,11 @@ def run_exorcism(
             "archive_dir": str(target_archive),
             "candidate_count": len(candidates),
             "candidates": candidates,
+            "wired_active_count": len(wired_active),
+            "wired_active": wired_active,
+            "graduation_candidate_count": len(graduation_candidates),
+            "graduation_candidates": graduation_candidates,
+            "inventory_summary": inventory_summary,
             "moved": [],
             "manifest_path": None,
             "created_at": _utc_now_iso(),

@@ -105,18 +105,17 @@ def test_deferred_sweep_prior_costs_import_error_does_not_log_degraded(
     def _boom(_ops: pathlib.Path) -> dict[str, float]:
         raise ImportError("cannot import name 'normalize_complexity_bucket'")
 
-    with patch.object(retire_mod, "_log_degraded_hook") as mock_log:
-        res = retire_mod.run_deferred_retire_sweeps(
-            repo_root=tmp_path,
-            ops_dir=ops,
-            retired_cids=["cid-1"],
-            load_prior_costs_fn=_boom,
-            defer_prior_costs=True,
-            defer_reap_expired=False,
-        )
+    res = retire_mod.run_deferred_retire_sweeps(
+        repo_root=tmp_path,
+        ops_dir=ops,
+        retired_cids=["cid-1"],
+        load_prior_costs_fn=_boom,
+        defer_prior_costs=True,
+        defer_reap_expired=False,
+    )
     assert res["ok"] is False
     assert any("ImportError" in e for e in res["errors"])
-    mock_log.assert_not_called()
+    assert not (ops / "degraded_hooks.jsonl").exists()
 
 
 def test_sync_sweeps_runs_synchronously_when_requested(tmp_path: pathlib.Path) -> None:
@@ -135,10 +134,7 @@ def test_sync_sweeps_runs_synchronously_when_requested(tmp_path: pathlib.Path) -
         called["kwargs"] = kwargs
         return {"ok": True, "budget_settled": []}
 
-    with (
-        patch.object(retire_mod, "run_post_retire_hooks", side_effect=_fake_sync_hooks),
-        patch.object(retire_mod, "_record_closed_loop_retire_outcomes", return_value={"ok": True}),
-    ):
+    with patch.object(retire_mod, "run_post_retire_hooks", side_effect=_fake_sync_hooks):
         res = retire_mod._run_post_retire_hooks(
             repo_root=tmp_path,
             ops_dir=ops,
@@ -171,6 +167,12 @@ def test_no_recursive_not_overridden_and_fast_paths_single_cid(
         tree_called = True
         raise AssertionError("retire_conversation_tree MUST NOT be called when --no-recursive")
 
+    rpc_calls: list[tuple[str, dict[str, object]]] = []
+
+    def _fake_call_cs(method: str, payload: dict[str, object]) -> dict[str, object]:
+        rpc_calls.append((method, payload))
+        return {"ok": True}
+
     fake_ob = SimpleNamespace(
         retire_conversation_tree=_forbidden_tree,
         _warn_non_uuid_cid=lambda *_a, **_kw: None,
@@ -181,20 +183,13 @@ def test_no_recursive_not_overridden_and_fast_paths_single_cid(
         _best_effort_reap_orphans=lambda *_a, **_kw: None,
         _rsi_on_retire_closeout=None,
         pcp_engine=SimpleNamespace(resolve_shifts_dir=lambda ws_root, explicit_shifts_dir=None: ops / "shifts"),
-        call_cs=lambda *_a, **_kw: {"ok": True},
+        call_cs=_fake_call_cs,
     )
-
-    fast_calls: list[str] = []
-
-    def _fake_fast(cid: str, **_kwargs: object) -> dict[str, object]:
-        fast_calls.append(cid)
-        return {"conversation_id": cid, "archived": True, "ok": True, "retired_descendants": []}
 
     args = _make_retire_args(cid=target, repo_root=tmp_path, ops_dir=ops, recursive=False)
     t0 = time.perf_counter()
     with (
         patch.object(retire_mod, "resolve_org_bus", return_value=fake_ob),
-        patch.object(retire_mod, "_fast_retire_conversation_impl", side_effect=_fake_fast),
         patch.object(retire_mod, "run_cmd_retire", wraps=retire_mod.run_cmd_retire),
     ):
         rc = retire_mod.cmd_retire(args)
@@ -203,5 +198,5 @@ def test_no_recursive_not_overridden_and_fast_paths_single_cid(
     assert rc == 0
     assert args.recursive is False
     assert tree_called is False
-    assert fast_calls == [target]
+    assert any(payload.get("conversationId") == target for _m, payload in rpc_calls)
     assert elapsed_ms < 3000.0, f"--no-recursive took {elapsed_ms:.1f}ms on 500 cards"

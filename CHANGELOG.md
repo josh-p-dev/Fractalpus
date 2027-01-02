@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.77] - 2027-01-02
+
+**P1 `claude -p` Defect-Zero Cure (`CL2 #9394` 3/3) + `HR #9349`, `HS #9356`, `HV #9373`, `HW #9380`, `HZ #9404`, `GS-2/3` & `IA-1`** (**34/34 consecutive published green micro-releases!**) shipping **18 merged commits** since `v5.21.76`!
+
+### Fixed — P1 Downstream `claude -p` Cure (`CL2 #9394` 3/3)
+- **`CL2-1` Peer-Review Diff Hygiene & Unified Metadata (`#9423`):** Excluded `.ops`/`.git`/`*.lock` diffs, unified `claude_code` metadata, and always writes meta-JSON on failure.
+- **`CL2-1b` Unified `claude_code` Status Key (`#9426`, `#9435`):** Unified `claude_code` status key and aligned `cl1`/`cl3` tests.
+- **`CL2-2` Windows RAM Headroom, Aliases & Plain-English Explain (`#9398`, `#9425`):** Added Windows `GlobalMemoryStatusEx` RAM headroom detection, manifest `id`/`slot` aliases, and plain-English `explain` output.
+
+### Added & Refactored — RSI (`HR`, `HV`, `HZ`), Ghost Hands Canon Law 1 (`HS`, `HW`, `IA-1`) & Scale Crucibles (`GS-2/3`)
+- **`HR-2` & `HR-3` (`#9352` `#9366`, `#9354` `#9369`):** Friction-gate determinism verifier and causal-memory integrity & decay verifier (completing **`HR #9349` 3/3**).
+- **`HS-2` DCC/DAW Hardware-Pack Canon Law 1 Verifier (`#9360`, `#9367`):** Completes **`HS #9356` 3/3**.
+- **`HV-1`, `HV-2` & `HV-3` (`#9374` `#9400`, `#9376` `#9395`, `#9378` `#9397`):** Pareto-evolver dominance & non-regression verifier, harvest deduplication & SHA-384 evidence verifier, and retire safety & active-lease guard verifier (**Epic `HV #9373` 3/3**).
+- **`HW-1`, `HW-2` & `HW-3` (`#9382` `#9399`, `#9383` `#9393`, `#9385` `#9415`):** Private-chrome CC0 Canon Law 1 verifier, Cycles workflow Canon Law 1 verifier, and `contradiction_detector` & `status_reader` strangler-fig helpers (**Epic `HW #9380` 3/3**).
+- **`HZ-1`, `HZ-2` & `HZ-3` (`#9406` `#9427`, `#9408` `#9430`, `#9410` `#9434`):** Organism HUD telemetry freshness & no-ETA verifier, anomaly & synthesis determinism verifier, and board common path normalization & hygiene verifier (**Epic `HZ #9404` 3/3**).
+- **`GS-2`, `GS-3` & `IA-1` (`#9200` `#9421`, `#9203` `#9424`, `#9413` `#9431`):** Multi-tenant GitHub quota fairness & 429/Retry-After crucible, 100K-message bus storm & SHA-384 soak crucible, and parallel Chrome CC0 installer Canon Law 1 verifier.
+
 ## [5.21.76] - 2027-01-02
 
 **Pure-Blood `backpressure_s0` (`GG #9098`), Atomic UTF-8 BOM-Free `DONE.json` Guard (`HJ-1 #9370`), 100K-Node Upgrade Soak (`GO-3`), `HP #9343` (3/3), `HN #9318` (3/3), `HL-2/3`, `HO-3` & `HR-1`** (**33/33 consecutive published green micro-releases!**) shipping **12 merged commits** since `v5.21.75`!

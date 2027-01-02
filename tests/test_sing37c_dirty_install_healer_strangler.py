@@ -226,6 +226,7 @@ def test_heal_receipt_and_zero_touch_convergence_cycle(
     heal_res = dirty_install_healer.heal_dirty_install(
         repo_root=repo,
         plugins_dir=plugins_dir,
+        home_dir=tmp_path,
         site_packages_dirs=[sp_dir],
         receipt_path=receipt_path,
         process_lister=list,
@@ -296,6 +297,7 @@ def test_facade_monkeypatch_parity_propagates_to_cells(
     heal = dirty_install_healer.heal_dirty_install(
         repo_root=repo,
         plugins_dir=plugins_dir,
+        home_dir=tmp_path,
         site_packages_dirs=[discovered_sp],
         dry_run=True,
         process_lister=list,

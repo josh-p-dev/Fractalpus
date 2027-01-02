@@ -7,7 +7,6 @@ import pathlib
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
@@ -19,6 +18,7 @@ def _make_stub_ob(
     *,
     bind_fn=None,
     peer_fn=None,
+    route_fn=None,
 ) -> SimpleNamespace:
     class _StubPCP:
         VALID_ROLES = ("coordinator", "researcher", "builder", "skeptic")
@@ -105,6 +105,17 @@ def _make_stub_ob(
         def build_dry_role_prompt(self, brief_text, *, level="", role="") -> str:
             return brief_text
 
+        def route_model_for_role(self, level: str, role: str, *, explicit: str = "", **kwargs) -> str:
+            if route_fn is not None:
+                model, policy = route_fn(level, role, explicit=explicit, **kwargs)
+                self._last_policy = policy
+                return model
+            self._last_policy = {"routing_engine": "stub"}
+            return "test-local-model"
+
+        def get_last_dispatch_policy(self) -> dict[str, object] | None:
+            return getattr(self, "_last_policy", {"routing_engine": "stub"})
+
     return _StubOB()  # type: ignore[return-value]
 
 
@@ -165,21 +176,6 @@ def _make_args(tmp_path: pathlib.Path, *, dry_run: bool = False, **overrides) ->
     return argparse.Namespace(**defaults)
 
 
-def _make_stub_lf(route_fn):
-    return SimpleNamespace(
-        _is_worktree_pool_disabled=lambda args: True,
-        _resolve_lane_worktree_pool=lambda *a, **kw: None,
-        _extract_worktree_pool_metadata=lambda plan: {},
-        _is_coordinator_lane=lambda lvl, role: False,
-        _enforce_prelaunch_disk_guard=lambda *a, **kw: (True, {}),
-        _route_launch_model=route_fn,
-        prepend_preserving_leading_slash_command=lambda prefix, body: f"{prefix}\n{body}" if prefix else body,
-        preserve_leading_slash_command_across=lambda prev, nxt: nxt,
-        _append_push_closeout_mandate=lambda body, *, parent_cid="": body,
-        _emit_bus_decision_effect=lambda **kw: None,
-    )
-
-
 def test_gh_binding_runs_concurrently_and_burst_hits_cache_under_50ms(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -199,29 +195,27 @@ def test_gh_binding_runs_concurrently_and_burst_hits_cache_under_50ms(
         time.sleep(0.15)
 
     ob = _make_stub_ob(bind_fn=_slow_bind, peer_fn=_slow_peer)
-    lf = _make_stub_lf(lambda *a, **kw: ("test-local-model", {"routing_engine": "stub"}))
     args = _make_args(tmp_path, dry_run=False)
 
-    with patch.object(sp, "_lf", return_value=lf):
-        ctx1 = sp.prepare_launch_one_context(args, ob=ob)
-        assert "exit_code" not in ctx1
-        assert ob.bind_calls == 1
-        assert ob.peer_calls == 1
-        # Both ran concurrently in prep_exec (barrier would deadlock if serial).
-        assert ctx1["phase_timings_ms"]["gh_binding_ms"] < 1500.0
+    ctx1 = sp.prepare_launch_one_context(args, ob=ob)
+    assert "exit_code" not in ctx1
+    assert ob.bind_calls == 1
+    assert ob.peer_calls == 1
+    # Both ran concurrently in prep_exec (barrier would deadlock if serial).
+    assert ctx1["phase_timings_ms"]["gh_binding_ms"] < 1500.0
 
-        cache_path = tmp_path / ".ops" / "cache" / "gh_binding_cache.json"
-        assert cache_path.is_file()
-        cache_data = json.loads(cache_path.read_text(encoding="utf-8"))
-        assert cache_data.get("version") == 1
-        assert len(cache_data.get("entries", {})) == 2
+    cache_path = tmp_path / ".ops" / "cache" / "gh_binding_cache.json"
+    assert cache_path.is_file()
+    cache_data = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cache_data.get("version") == 1
+    assert len(cache_data.get("entries", {})) == 2
 
-        # Second burst launch on same Epic/Issue must hit cache in <50ms.
-        ctx2 = sp.prepare_launch_one_context(args, ob=ob)
-        assert "exit_code" not in ctx2
-        assert ob.bind_calls == 1
-        assert ob.peer_calls == 1
-        assert ctx2["phase_timings_ms"]["gh_binding_ms"] < 50.0
+    # Second burst launch on same Epic/Issue must hit cache in <50ms.
+    ctx2 = sp.prepare_launch_one_context(args, ob=ob)
+    assert "exit_code" not in ctx2
+    assert ob.bind_calls == 1
+    assert ob.peer_calls == 1
+    assert ctx2["phase_timings_ms"]["gh_binding_ms"] < 50.0
 
 
 def test_gh_binding_cache_expires_after_ttl(
@@ -233,18 +227,16 @@ def test_gh_binding_cache_expires_after_ttl(
     sp._ROUTE_MEMO_CACHE.clear()
 
     ob = _make_stub_ob()
-    lf = _make_stub_lf(lambda *a, **kw: ("test-local-model", {"routing_engine": "stub"}))
     args = _make_args(tmp_path, dry_run=False)
 
-    with patch.object(sp, "_lf", return_value=lf):
-        sp.prepare_launch_one_context(args, ob=ob)
-        assert ob.bind_calls == 1
-        assert ob.peer_calls == 1
+    sp.prepare_launch_one_context(args, ob=ob)
+    assert ob.bind_calls == 1
+    assert ob.peer_calls == 1
 
-        time.sleep(0.08)
-        sp.prepare_launch_one_context(args, ob=ob)
-        assert ob.bind_calls == 2
-        assert ob.peer_calls == 2
+    time.sleep(0.08)
+    sp.prepare_launch_one_context(args, ob=ob)
+    assert ob.bind_calls == 2
+    assert ob.peer_calls == 2
 
 
 def test_gh_binding_cache_never_caches_errors_and_honors_bypass(
@@ -262,38 +254,36 @@ def test_gh_binding_cache_never_caches_errors_and_honors_bypass(
             raise RuntimeError("issue #9823 is CLOSED")
 
     ob = _make_stub_ob(bind_fn=_maybe_fail)
-    lf = _make_stub_lf(lambda *a, **kw: ("test-local-model", {"routing_engine": "stub"}))
     args = _make_args(tmp_path, dry_run=False)
 
-    with patch.object(sp, "_lf", return_value=lf):
-        with pytest.raises(RuntimeError, match="CLOSED"):
-            sp.prepare_launch_one_context(args, ob=ob)
-        assert ob.bind_calls == 1
-
-        cache_path = tmp_path / ".ops" / "cache" / "gh_binding_cache.json"
-        if cache_path.exists():
-            entries = json.loads(cache_path.read_text(encoding="utf-8")).get("entries", {})
-            assert not any("gh_bind" in k for k in entries)
-
-        # Second call still fails closed (error was never cached).
-        with pytest.raises(RuntimeError, match="CLOSED"):
-            sp.prepare_launch_one_context(args, ob=ob)
-        assert ob.bind_calls == 2
-
-        # Once healthy, cache populates.
-        should_fail = False
+    with pytest.raises(RuntimeError, match="CLOSED"):
         sp.prepare_launch_one_context(args, ob=ob)
-        assert ob.bind_calls == 3
+    assert ob.bind_calls == 1
 
-        # Bypass via --no-cache.
-        args_nc = _make_args(tmp_path, dry_run=False, no_cache=True)
-        sp.prepare_launch_one_context(args_nc, ob=ob)
-        assert ob.bind_calls == 4
+    cache_path = tmp_path / ".ops" / "cache" / "gh_binding_cache.json"
+    if cache_path.exists():
+        entries = json.loads(cache_path.read_text(encoding="utf-8")).get("entries", {})
+        assert not any("gh_bind" in k for k in entries)
 
-        # Bypass via env var.
-        monkeypatch.setenv("FRACTALPUS_DISABLE_GH_BINDING_CACHE", "1")
+    # Second call still fails closed (error was never cached).
+    with pytest.raises(RuntimeError, match="CLOSED"):
         sp.prepare_launch_one_context(args, ob=ob)
-        assert ob.bind_calls == 5
+    assert ob.bind_calls == 2
+
+    # Once healthy, cache populates.
+    should_fail = False
+    sp.prepare_launch_one_context(args, ob=ob)
+    assert ob.bind_calls == 3
+
+    # Bypass via --no-cache.
+    args_nc = _make_args(tmp_path, dry_run=False, no_cache=True)
+    sp.prepare_launch_one_context(args_nc, ob=ob)
+    assert ob.bind_calls == 4
+
+    # Bypass via env var.
+    monkeypatch.setenv("FRACTALPUS_DISABLE_GH_BINDING_CACHE", "1")
+    sp.prepare_launch_one_context(args, ob=ob)
+    assert ob.bind_calls == 5
 
 
 def test_gh_binding_cache_recovers_from_corrupt_json(
@@ -308,16 +298,14 @@ def test_gh_binding_cache_recovers_from_corrupt_json(
     cache_path.write_text("{corrupt-json", encoding="utf-8")
 
     ob = _make_stub_ob()
-    lf = _make_stub_lf(lambda *a, **kw: ("test-local-model", {"routing_engine": "stub"}))
     args = _make_args(tmp_path, dry_run=False)
 
-    with patch.object(sp, "_lf", return_value=lf):
-        ctx = sp.prepare_launch_one_context(args, ob=ob)
-        assert "exit_code" not in ctx
-        assert ob.bind_calls == 1
-        repaired = json.loads(cache_path.read_text(encoding="utf-8"))
-        assert repaired["version"] == 1
-        assert len(repaired["entries"]) == 2
+    ctx = sp.prepare_launch_one_context(args, ob=ob)
+    assert "exit_code" not in ctx
+    assert ob.bind_calls == 1
+    repaired = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert repaired["version"] == 1
+    assert len(repaired["entries"]) == 2
 
 
 def test_slow_route_launch_model_is_bounded_and_falls_back_locally(
@@ -329,15 +317,15 @@ def test_slow_route_launch_model_is_bounded_and_falls_back_locally(
     sp._ROUTE_MEMO_CACHE.clear()
 
     route_calls = 0
+    release_evt = threading.Event()
 
     def _slow_route(*_a, **_kw):
         nonlocal route_calls
         route_calls += 1
-        time.sleep(5.0)
+        release_evt.wait(timeout=5.0)
         return ("never-reached-model", {"routing_engine": "slow_remote"})
 
-    ob = _make_stub_ob()
-    lf = _make_stub_lf(_slow_route)
+    ob = _make_stub_ob(route_fn=_slow_route)
     args = _make_args(tmp_path, dry_run=False, level="L2", role="builder")
 
     cfg = config_loader.load_config(tmp_path)
@@ -345,10 +333,12 @@ def test_slow_route_launch_model_is_bounded_and_falls_back_locally(
     is_banned, _ = config_loader.is_model_banned(expected_model, allow_l0=False, cfg=cfg)
     assert expected_model and not is_banned
 
-    with patch.object(sp, "_lf", return_value=lf):
+    try:
         t0 = time.perf_counter()
         ctx = sp.prepare_launch_one_context(args, ob=ob)
         elapsed_s = time.perf_counter() - t0
+    finally:
+        release_evt.set()
 
     assert elapsed_s <= 1.7, f"route budget exceeded: {elapsed_s:.3f}s (> 1.7s)"
     assert ctx["resolved_model"] == expected_model
@@ -373,13 +363,11 @@ def test_route_model_memoizes_by_level_role_gear_when_explicit_unset(
         route_calls += 1
         return ("memoized-model", {"routing_engine": "stub_router"})
 
-    ob = _make_stub_ob()
-    lf = _make_stub_lf(_fast_route)
+    ob = _make_stub_ob(route_fn=_fast_route)
     args = _make_args(tmp_path, dry_run=False, level="L2", role="builder", model="")
 
-    with patch.object(sp, "_lf", return_value=lf):
-        ctx1 = sp.prepare_launch_one_context(args, ob=ob)
-        ctx2 = sp.prepare_launch_one_context(args, ob=ob)
+    ctx1 = sp.prepare_launch_one_context(args, ob=ob)
+    ctx2 = sp.prepare_launch_one_context(args, ob=ob)
 
     assert route_calls == 1
     assert ctx1["resolved_model"] == "memoized-model"

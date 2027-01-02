@@ -278,3 +278,35 @@ def test_exorcise_restore_fails_closed_on_corrupt_checksum(tmp_path: Path) -> No
     assert restored["ok"] is False
     assert not dormant_path.exists()
     assert any("sha256_mismatch" in err for err in restored["errors"])
+
+
+def test_live_cli_command_entrypoint_discovers_and_runs_shelfware_gate(
+    tmp_path: Path, capsys
+) -> None:
+    import argparse
+
+    from fractalpus.commands import discover_commands
+
+    specs = discover_commands(reload=True)
+    assert "shelfware-gate" in specs
+    spec = specs["shelfware-gate"]
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    spec.register_parser(sub)
+
+    rel = "smartscripts/unwired_cli_entry.smartscript.json"
+    _write_json(tmp_path / rel, {"id": "unwired-cli-entry", "steps": []})
+    args = parser.parse_args(["shelfware-gate", "--repo-root", str(tmp_path), "--mode", "gate", "--paths", rel])
+    exit_code = args.func(args)
+    out = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert out["passed"] is False
+    assert out["violations"][0]["asset_id"] == "unwired-cli-entry"
+
+    audit_args = parser.parse_args(["shelfware-gate", "--repo-root", str(tmp_path), "--mode", "audit"])
+    audit_code = audit_args.func(audit_args)
+    audit_out = json.loads(capsys.readouterr().out)
+    assert audit_code == 0
+    assert audit_out["summary"]["total_assets"] == 1
+

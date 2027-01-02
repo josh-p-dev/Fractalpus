@@ -7,10 +7,11 @@ import json
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.onboarding.quickstart_v2 import detect_active_harness
 
 
 def _build_start_dry_run_preview(receipt: dict[str, Any]) -> dict[str, Any]:
-    """Build a safe, plain-English dry-run wave preview from a start receipt."""
+    """Build a safe, plain-English preview of what this check inspected."""
     cards = receipt.get("capability_cards", [])
     ready_tools = [
         str(card.get("id"))
@@ -20,12 +21,12 @@ def _build_start_dry_run_preview(receipt: dict[str, Any]) -> dict[str, Any]:
     env = receipt.get("environment", {})
     runners = list(env.get("test_runners", [])) if isinstance(env, dict) else []
     actions = [
-        "Verify local config and hook isolation (offline, $0)",
-        "Inspect detected tools without sending network requests",
-        "Keep API keys optional until you choose to enable cloud features",
+        "Verify local setup and safety checks (offline, $0, no network calls)",
+        "Detect installed tools without changing any of your source files",
+        "Keep API keys optional until you choose to turn on cloud features",
     ]
     if runners:
-        actions.append(f"Preview local test runners ready to use: {', '.join(runners)}")
+        actions.append(f"Found local test runners ready to use: {', '.join(runners)}")
     return {
         "mode": "dry-run",
         "read_only": True,
@@ -38,23 +39,23 @@ def _build_start_dry_run_preview(receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def _build_start_next_steps(receipt: dict[str, Any]) -> list[dict[str, str]]:
-    """Return plain-English actionable next steps for Day-0 onboarding."""
+    """Return warm, plain-English next steps for beginners and power users."""
     return [
         {
             "command": "fractalpus demo",
-            "why": "Re-run the read-only offline $0 tour anytime without making changes.",
+            "why": "Take the read-only offline $0 tour anytime without changing files.",
         },
         {
             "command": "fractalpus status",
-            "why": "Check workspace health and active readiness at a glance.",
+            "why": "See your project's health and active work at a glance.",
         },
         {
             "command": "fractalpus doctor",
-            "why": "Verify local CLI tools, hooks, and repository hygiene.",
+            "why": "Run a quick check on local tools, hooks, and repo hygiene.",
         },
         {
-            "command": str(receipt.get("next_command", "/fractalpus <your goal>")),
-            "why": "Start your first guided mission when you are ready.",
+            "command": str(receipt.get("next_command", "fractalpus quickstart")),
+            "why": "Start your first guided mission whenever you are ready.",
         },
     ]
 
@@ -65,21 +66,109 @@ def _format_start_extras(
 ) -> str:
     lines: list[str] = [
         "",
-        "Safe Dry-Run Wave Preview (read-only, $0, zero network calls):",
-        f"  Ready local tools: {', '.join(dry_run_preview.get('ready_tools', [])) or 'none detected (offline stdlib mode ready)'}",
+        "What This Check Did (read-only preview, $0, zero network calls):",
+        f"  Ready local tools: {', '.join(dry_run_preview.get('ready_tools', [])) or 'none yet (local offline mode is ready)'}",
     ]
     for action in dry_run_preview.get("planned_actions", []):
         lines.append(f"  - {action}")
-    lines.extend(["", "Plain-English Next Steps:"])
+    lines.extend(["", "Suggested Next Steps:"])
     for step in next_steps:
         lines.append(f"  - {step['command']}: {step['why']}")
+    return "\n".join(lines)
+
+
+def _format_warm_start_output(
+    receipt: dict[str, Any],
+    dry_run_preview: dict[str, Any],
+    next_steps: list[dict[str, str]],
+    harness: dict[str, str] | None = None,
+) -> str:
+    """Format a warm, jargon-free, harness-aware post-install quickstart summary."""
+    active_harness = harness if harness is not None else detect_active_harness()
+    env = receipt.get("environment", {}) if isinstance(receipt.get("environment"), dict) else {}
+    git_info = env.get("git", {}) if isinstance(env.get("git"), dict) else {}
+    cfg = receipt.get("config", {}) if isinstance(receipt.get("config"), dict) else {}
+    health = receipt.get("health", {}) if isinstance(receipt.get("health"), dict) else {}
+    demo = receipt.get("demo", {}) if isinstance(receipt.get("demo"), dict) else {}
+    is_dry_run = bool(receipt.get("dry_run", False))
+
+    cfg_status = str(cfg.get("status", "ready"))
+    cfg_label_map = {
+        "created": "Created starter config",
+        "preserved": "Kept your existing config",
+        "overwritten": "Updated starter config",
+        "dry_run": "Preview only (no config written)",
+    }
+    cfg_label = cfg_label_map.get(cfg_status, cfg_status)
+
+    langs = ", ".join(str(x) for x in env.get("languages", [])) or "auto-detect on first task"
+    runners = ", ".join(str(x) for x in env.get("test_runners", [])) or "none detected yet"
+    git_summary = (
+        f"Git repo on branch '{git_info.get('branch') or 'HEAD'}'"
+        if git_info.get("is_git_repo")
+        else "Not a Git repo yet (you can still explore safely)"
+    )
+    health_ok = health.get("status") == "ok"
+    health_label = "Ready to go" if health_ok else "Needs a quick look (run `fractalpus doctor`)"
+
+    title = (
+        "Fractalpus Post-Install Quickstart Preview (offline, $0, no files changed)"
+        if is_dry_run
+        else "Welcome to Fractalpus — Post-Install Quickstart & Readiness Tour"
+    )
+    lines = [
+        title,
+        "=" * len(title),
+        "",
+        "You already have Fractalpus installed. Here is a quick, offline $0 check",
+        "of your workspace — no API keys required.",
+        "",
+        f"  Environment: {active_harness['label']}",
+        f"  Tip:         {active_harness['tip']}",
+        f"  Project:     {receipt.get('repo_root', '.')}",
+        f"  System:      {env.get('os', 'unknown')} / Python {env.get('python_version', 'unknown')}",
+        f"  Git:         {git_summary}",
+        f"  Stack:       {langs} (tests: {runners})",
+        f"  Config:      {cfg_label} -> {cfg.get('path', '.ops/fractalpus.json')}",
+        f"  Status:      {health_label}",
+        "",
+        "Why people use Fractalpus:",
+        "  - It builds itself continuously with real tests and safety checks,",
+        "    and can build any project you point it at.",
+        "  - Beginners: start with plain-English requests — everything runs locally at $0.",
+        "  - Power users: scale up to parallel workstreams, optional cloud keys, and reusable workflows.",
+    ]
+
+    if not demo.get("skipped") and demo.get("summary"):
+        lines.extend(["", "Quick Repo Tour:", str(demo["summary"])])
+
+    cards = receipt.get("capability_cards", [])
+    if isinstance(cards, list) and cards:
+        ready = [str(c.get("name", c.get("id", ""))) for c in cards if isinstance(c, dict) and c.get("detected")]
+        optional = [str(c.get("name", c.get("id", ""))) for c in cards if isinstance(c, dict) and not c.get("detected")]
+        lines.append("")
+        lines.append("Optional Helper Tools (all opt-in):")
+        if ready:
+            lines.append(f"  Ready now: {', '.join(ready)}")
+        if optional:
+            lines.append(f"  Not installed (optional): {', '.join(optional)}")
+
+    lines.append(_format_start_extras(dry_run_preview, next_steps))
+
+    warnings = receipt.get("warnings", [])
+    if isinstance(warnings, list) and warnings:
+        lines.append("")
+        lines.append("Notes:")
+        for warning in warnings:
+            lines.append(f"  - {warning}")
+
     return "\n".join(lines)
 
 
 def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         "start",
-        help="Run the 30-second offline $0 Day-0 onboarding wizard",
+        help="Run the warm, offline $0 post-install quickstart and readiness tour",
     )
     parser.add_argument(
         "--repo-root",
@@ -204,7 +293,7 @@ def _run_start_dry_run_receipt(
 
 
 def cmd_start(args: argparse.Namespace) -> int:
-    from fractalpus.onboarding.wizard import format_wizard_receipt, run_start_wizard
+    from fractalpus.onboarding.wizard import run_start_wizard
 
     repo_root = str(getattr(args, "repo_root", "."))
     non_interactive = bool(getattr(args, "non_interactive", False))
@@ -240,14 +329,13 @@ def cmd_start(args: argparse.Namespace) -> int:
     if getattr(args, "as_json", False):
         print(json.dumps(receipt, indent=2))
     else:
-        print(format_wizard_receipt(receipt))
-        print(_format_start_extras(dry_run_preview, next_steps))
+        print(_format_warm_start_output(receipt, dry_run_preview, next_steps))
     return 0 if receipt.get("ok", False) else 1
 
 
 COMMAND_SPEC = CommandSpec(
     name="start",
-    help="Run the 30-second offline $0 Day-0 onboarding wizard",
+    help="Run the warm, offline $0 post-install quickstart and readiness tour",
     register_parser=register_parser,
     handler=cmd_start,
     group="onboarding",

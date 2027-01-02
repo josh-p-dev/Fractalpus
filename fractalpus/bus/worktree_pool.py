@@ -9,6 +9,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -68,6 +69,7 @@ __all__ = [
     "lookup_card_hint",
     "provision_ephemeral_worktree",
     "prune_card_hints",
+    "recycle_worktree_to_pool",
     "register_card_hint",
     "register_pool_worktree",
     "register_worktree_pool_command",
@@ -855,6 +857,199 @@ def _owned_paths(repo: Path, entry: Mapping[str, Any]) -> tuple[Path, Path]:
     return wt, Path(paths["blood_db_path"])
 
 
+def _norm_worktree_key(path: str | Path) -> str:
+    try:
+        norm = str(Path(path).resolve())
+    except OSError:
+        norm = str(path)
+    norm = norm.replace("\\", "/").rstrip("/")
+    return norm.lower() if os.name == "nt" else norm
+
+
+def recycle_worktree_to_pool(
+    repo_root: str | Path,
+    worktree_path: str | Path,
+    *,
+    base_ref: str = "origin/main",
+    ops_dir: str | Path | None = None,
+    slot_id: str = "",
+    retired_cid: str = "",
+    active_cids: Sequence[str] = (),
+    active_worktrees: Sequence[str | Path] = (),
+    heal_locks: bool = True,
+    dry_run: bool = False,
+    run_cmd: Callable[..., Any] | None = None,
+    _skip_registry_check: bool = False,
+) -> dict[str, Any]:
+    """Recycle a clean retired linked worktree directly into the speculative warm pool.
+
+    Hard invariants:
+    - NEVER recycles a dirty worktree or an active-leased worktree.
+    - Resets cleanly to ``origin/main`` (or ``main`` ref) detached HEAD.
+    - Only heals stale git locks via ``heal_stale_worktree_locks`` (dead PID or expired mtime).
+    """
+    t0 = time.perf_counter()
+    resolved_root = Path(_checked_path(repo_root)).expanduser().resolve()
+    wt = Path(_checked_path(worktree_path)).expanduser()
+    resolved_ops = _resolve_ops_dir(resolved_root, ops_dir)
+    prewarm_reg_path = resolved_ops / PREWARM_REGISTRY_FILENAME
+
+    def _result(ok: bool, recycled: bool, reason: str = "", **extra: Any) -> dict[str, Any]:
+        return {
+            "ok": ok,
+            "recycled": recycled,
+            "reason": reason,
+            "worktree_path": str(wt),
+            "pool_path": str(prewarm_reg_path),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            **extra,
+        }
+
+    if is_reparse_point(wt) or not wt.is_dir():
+        return _result(False, False, "missing_or_redirected_worktree")
+    wt = wt.resolve()
+    if wt == resolved_root or not (wt / ".git").exists():
+        return _result(False, False, "unsafe_worktree_path")
+
+    wt_key = _norm_worktree_key(wt)
+    active_wt_keys = {_norm_worktree_key(p) for p in active_worktrees if str(p).strip()}
+    if wt_key in active_wt_keys:
+        return _result(True, False, "active_leased")
+
+    active_cid_set = {str(c).strip() for c in active_cids if str(c).strip()}
+    clean_retired_cid = str(retired_cid or "").strip()
+    if clean_retired_cid and clean_retired_cid in active_cid_set:
+        return _result(True, False, "active_leased", owner_cid=clean_retired_cid)
+
+    if not _skip_registry_check:
+        reg_path = _registry_path(resolved_root, ops_dir)
+        if reg_path.is_file():
+            try:
+                registry = _read_registry(reg_path)
+            except (OSError, ValueError) as exc:
+                return _result(False, False, "registry_unreadable", error=str(exc))
+            for entry in registry.get("entries") or ():
+                entry_wt = str(entry.get("worktree_path") or "").strip()
+                if not entry_wt or _norm_worktree_key(entry_wt) != wt_key:
+                    continue
+                owner_cid = str(entry.get("conversation_id") or "").strip()
+                if owner_cid and (owner_cid != clean_retired_cid or owner_cid in active_cid_set):
+                    return _result(True, False, "active_leased", owner_cid=owner_cid)
+
+    locks_healed = 0
+    if heal_locks and not dry_run:
+        try:
+            from fractalpus.bus_cells.worktree_lock_healer import (
+                heal_stale_worktree_locks,
+            )
+
+            heal_receipt = heal_stale_worktree_locks(wt, dry_run=False)
+            locks_healed = len(heal_receipt.get("healed_locks") or ())
+        except (ImportError, OSError, ValueError, RuntimeError):
+            locks_healed = 0
+
+    rc, out, err = _run_command(
+        ["git", "-C", str(wt), "status", "--porcelain", "--untracked-files=all"],
+        run_cmd=run_cmd,
+    )
+    if rc != 0:
+        return _result(False, False, "status_check_failed", stderr=(err or out).strip())
+    if out.strip():
+        return _result(True, False, "dirty_worktree")
+
+    candidates: list[str] = []
+    for ref in (str(base_ref or "origin/main").strip(), "origin/main", "main", "HEAD"):
+        if ref and ref not in candidates:
+            candidates.append(ref)
+    resolved_ref = ""
+    last_err = ""
+    for ref in candidates:
+        rc, out, err = _run_command(
+            ["git", "-C", str(wt), "checkout", "--detach", ref],
+            run_cmd=run_cmd,
+        )
+        if rc == 0:
+            resolved_ref = ref
+            break
+        last_err = (err or out).strip()
+    if not resolved_ref:
+        return _result(
+            False,
+            False,
+            "checkout_detach_failed",
+            base_ref=str(base_ref or "origin/main"),
+            stderr=last_err,
+        )
+
+    sid = str(slot_id or "").strip() or f"recycled-{uuid.uuid4().hex[:12]}"
+    if dry_run:
+        return _result(
+            True,
+            False,
+            "dry_run",
+            would_recycle=True,
+            slot_id=sid,
+            base_ref=resolved_ref,
+            locks_healed=locks_healed,
+        )
+
+    now_iso = _utc_now_iso()
+    prewarm_reg_path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(prewarm_reg_path, stale_s=-1):
+        try:
+            raw_pool = json.loads(prewarm_reg_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raw_pool = {"schema_version": SCHEMA_VERSION, "slots": []}
+        if not isinstance(raw_pool, dict) or not isinstance(raw_pool.get("slots"), list):
+            raise TypeError(f"Malformed prewarm pool registry: {prewarm_reg_path}")
+
+        slots: list[dict[str, Any]] = raw_pool["slots"]
+        existing = next(
+            (
+                item
+                for item in slots
+                if isinstance(item, dict)
+                and item.get("worktree_path")
+                and _norm_worktree_key(item["worktree_path"]) == wt_key
+            ),
+            None,
+        )
+        if existing is not None:
+            sid = str(existing.get("slot_id") or sid)
+            existing.update(
+                slot_id=sid,
+                worktree_path=str(wt),
+                base_ref=resolved_ref,
+                created_utc=now_iso,
+                recycled_utc=now_iso,
+                status="available",
+                recycled=True,
+            )
+        else:
+            slots.append(
+                {
+                    "slot_id": sid,
+                    "worktree_path": str(wt),
+                    "base_ref": resolved_ref,
+                    "created_utc": now_iso,
+                    "recycled_utc": now_iso,
+                    "status": "available",
+                    "recycled": True,
+                }
+            )
+        atomic_write_json(prewarm_reg_path, raw_pool)
+
+    return _result(
+        True,
+        True,
+        "recycled",
+        slot_id=sid,
+        base_ref=resolved_ref,
+        locks_healed=locks_healed,
+        recycled_utc=now_iso,
+    )
+
+
 def cleanup_retired_lanes(
     repo_root: str | Path,
     *,
@@ -863,6 +1058,8 @@ def cleanup_retired_lanes(
     cards: Sequence[Mapping[str, Any]] = (),
     ops_dir: str | Path | None = None,
     dry_run: bool = False,
+    recycle_to_pool: bool = False,
+    base_ref: str = "origin/main",
     run_cmd: Callable[..., Any] | None = None,
     record_telemetry: bool = True,
 ) -> dict[str, Any]:
@@ -871,6 +1068,7 @@ def cleanup_retired_lanes(
     reg_path = _registry_path(resolved_root, ops_dir)
     cid_set = {cid.strip() for cid in retired_cids if cid and cid.strip()}
     removed_worktrees: list[str] = []
+    recycled_worktrees: list[dict[str, Any]] = []
     skipped_worktrees: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     blood_cache_pruned = False
@@ -929,8 +1127,32 @@ def cleanup_retired_lanes(
                         removed_worktrees.append(raw)
                         continue
 
-                    # Status may have taken time. Recheck the pinned directory before removal.
+                    # Status may have taken time. Recheck the pinned directory before removal/recycling.
                     _owned_paths(resolved_root, entry)
+                    if recycle_to_pool:
+                        recycle_res = recycle_worktree_to_pool(
+                            resolved_root,
+                            wt,
+                            base_ref=base_ref,
+                            ops_dir=ops_dir,
+                            retired_cid=cid,
+                            dry_run=dry_run,
+                            run_cmd=run_cmd,
+                            _skip_registry_check=True,
+                        )
+                        if recycle_res.get("recycled"):
+                            recycled_worktrees.append(recycle_res)
+                            entries.remove(entry)
+                            continue
+                        if not recycle_res.get("ok"):
+                            errors.append({"action": "recycle_worktree", "path": raw, **recycle_res})
+                        skipped_worktrees.append(
+                            {
+                                "path": raw,
+                                "reason": str(recycle_res.get("reason") or "recycle_failed"),
+                            }
+                        )
+                        continue
                     # Unlink any Windows NTFS ReparsePoint junctions / symlinks inside the
                     # worktree BEFORE calling `git worktree remove` so targets are never wiped.
                     unlink_reparse_points(wt)
@@ -969,7 +1191,7 @@ def cleanup_retired_lanes(
                 except (OSError, RuntimeError, ValueError) as exc:
                     errors.append({"action": "unlink_blood_db", "path": str(db), "error": str(exc)})
 
-            if removed_worktrees and not dry_run:
+            if (removed_worktrees or recycled_worktrees) and not dry_run:
                 atomic_write_json(reg_path, registry)
 
     if not dry_run and (_resolve_ops_dir(resolved_root, ops_dir) / PREWARM_REGISTRY_FILENAME).is_file():
@@ -1003,6 +1225,7 @@ def cleanup_retired_lanes(
         "ok": len(errors) == 0,
         "dry_run": bool(dry_run),
         "removed_worktrees": removed_worktrees,
+        "recycled_worktrees": recycled_worktrees,
         "skipped_worktrees": skipped_worktrees,
         "pruned": pruned,
         "blood_cache_pruned": blood_cache_pruned,

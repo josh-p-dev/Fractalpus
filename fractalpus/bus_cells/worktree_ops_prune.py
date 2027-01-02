@@ -421,8 +421,16 @@ def _evaluate_worktree_safety(
         if not head:
             return "detached_unique_sha", "detached worktree has no HEAD commit"
         contains = _run_git(["branch", "-r", "--contains", head], cwd=repo_path)
-        if contains.returncode != 0 or not contains.stdout.strip():
-            return "detached_unique_sha", f"detached HEAD {head[:12]} not reachable from any remote branch"
+        has_remote_contains = contains.returncode == 0 and bool(contains.stdout.strip())
+        # In local-only repos (no remote tracking branch), accept only if
+        # HEAD is provably merged into the resolved base_ref.
+        if not has_remote_contains and (
+            "/" in remote_ref or not _is_commit_merged_into(repo_path, head, remote_ref)
+        ):
+            return (
+                "detached_unique_sha",
+                f"detached HEAD {head[:12]} not reachable from any remote branch",
+            )
         anc = _run_git(["merge-base", "--is-ancestor", head, remote_ref], cwd=repo_path)
         if anc.returncode != 0:
             return "unmerged", f"detached HEAD {head[:12]} is not an ancestor of {remote_ref}"
@@ -1040,9 +1048,16 @@ def reap_merged_or_closed_worktrees(
     shifts_dirs: list[str | Path] | None = None,
     worktree_root: str | Path | None = None,
     skip_pid_probe: bool = False,
+    prune: bool = True,
+    prune_branches: bool = True,
     cwd: str | Path | None = None,
 ) -> dict[str, Any]:
     """Safely reap clean, merged non-main worktrees (prioritizing closed epics)."""
+    from fractalpus.scale_ops.branch_and_worktree_gc import (
+        WorktreeLeakCandidate,
+        plan_branch_and_worktree_gc,
+    )
+
     ks_active = _kill_switch_active()
     effective_dry_run = True if ks_active else (not bool(apply))
     repo_path = Path(repo)
@@ -1051,6 +1066,8 @@ def reap_merged_or_closed_worktrees(
     now_epoch = time.time()
 
     removed: list[str] = []
+    pruned_branches: list[str] = []
+    pruned_metadata = False
     candidates: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -1061,6 +1078,8 @@ def reap_merged_or_closed_worktrees(
             "ok": False,
             "dry_run": effective_dry_run,
             "removed": removed,
+            "pruned_branches": pruned_branches,
+            "pruned": pruned_metadata,
             "candidates": candidates,
             "skipped": skipped,
             "errors": errors,
@@ -1073,6 +1092,8 @@ def reap_merged_or_closed_worktrees(
             "ok": False,
             "dry_run": effective_dry_run,
             "removed": removed,
+            "pruned_branches": pruned_branches,
+            "pruned": pruned_metadata,
             "candidates": candidates,
             "skipped": skipped,
             "errors": errors,
@@ -1085,6 +1106,8 @@ def reap_merged_or_closed_worktrees(
             "ok": False,
             "dry_run": effective_dry_run,
             "removed": removed,
+            "pruned_branches": pruned_branches,
+            "pruned": pruned_metadata,
             "candidates": candidates,
             "skipped": skipped,
             "errors": errors,
@@ -1143,6 +1166,7 @@ def reap_merged_or_closed_worktrees(
         eligible.append((matched_epic is not None, matched_epic, rec, root_kind))
 
     eligible.sort(key=lambda item: (0 if item[0] else 1, str(item[2].get("path", ""))))
+    removed_branch_candidates: list[WorktreeLeakCandidate] = []
 
     for is_closed_epic, matched_epic, rec, root_kind in eligible:
         wt_raw = str(rec.get("path", ""))
@@ -1171,6 +1195,19 @@ def reap_merged_or_closed_worktrees(
         )
         if rm_res.get("removed"):
             removed.append(wt_raw)
+            branch_name = str(rec.get("branch") or "").strip().removeprefix("refs/heads/")
+            if branch_name and not rec.get("detached"):
+                removed_branch_candidates.append(
+                    WorktreeLeakCandidate(
+                        branch=branch_name,
+                        path=wt_raw,
+                        is_merged=True,
+                        is_dirty=False,
+                        is_active=False,
+                        is_detached=False,
+                        is_retired=is_closed_epic,
+                    )
+                )
         else:
             err_msg = str(rm_res.get("error") or rm_res.get("reason_code") or "remove failed")
             errors.append(f"failed to remove {wt_raw}: {err_msg}")
@@ -1183,10 +1220,26 @@ def reap_merged_or_closed_worktrees(
                 )
             )
 
+    if not effective_dry_run and removed:
+        if prune:
+            prune_proc = _run_git(["worktree", "prune"], cwd=repo_path)
+            pruned_metadata = prune_proc.returncode == 0
+            if prune_proc.returncode != 0:
+                errors.append(prune_proc.stderr.strip() or "git worktree prune failed")
+        if prune_branches and removed_branch_candidates:
+            gc_plan = plan_branch_and_worktree_gc(removed_branch_candidates)
+            for cmd in gc_plan.delete_branch_commands:
+                branch_name = cmd[-1]
+                br_proc = _run_git(cmd[1:], cwd=repo_path)
+                if br_proc.returncode == 0:
+                    pruned_branches.append(branch_name)
+
     return {
         "ok": len(errors) == 0,
         "dry_run": effective_dry_run,
         "removed": removed,
+        "pruned_branches": pruned_branches,
+        "pruned": pruned_metadata,
         "candidates": candidates,
         "skipped": skipped,
         "errors": errors,

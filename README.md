@@ -11,7 +11,7 @@
 </p>
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 5.21.82" src="https://img.shields.io/badge/version-5.21.82-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 5.21.83" src="https://img.shields.io/badge/version-5.21.83-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
 </p>
@@ -20,9 +20,9 @@
 
 Built as a **native Antigravity plugin** that pairs seamlessly with **cross-family peer reviewers (Codex / Claude Code)** — and adapts cleanly to **Cursor, Windsurf, and Gemini CLI** too. Paste this block into a chat inside your project. It is **100% read-only first**: your agent will inspect your repo, explain what Fractalpus is and how it helps *your* project, interview you, and **wait for your explicit consent** before installing or modifying anything:
 
-```text
 Fractalpus's official install process is to give this prompt to whatever AI you already use. Your AI will go step by step explaining how the custom swarm plugin could help with your specific projects. It can automate the whole install and user preference setup flow right from the same chat. It won't install anything until you give explicit consent. it's just that easy ✨
-"
+
+```text
 Help me explore and onboard Fractalpus
 (https://github.com/josh-p-dev/Fractalpus) for this project.
 Do NOT install anything or modify any files yet until I give consent.
@@ -41,7 +41,7 @@ Then walk me through onboarding:
    level, model gearing, optional peer reviewers or API keys).
 3. Show me the exact release-plugin install plan (never git cloning the
    repo) and WAIT for my explicit consent before installing or modifying
-   anything on my PC — then handle setup with me step-by-step."
+   anything on my PC — then handle setup with me step-by-step.
 ```
 
 > [!TIP]
@@ -85,7 +85,7 @@ If you prefer installing manually instead of using the 1-click agent prompt abov
 ```bash
 # Install the latest pinned GitHub Release wheel (Python 3.10+, zero dependencies)
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.82/fractalpus-5.21.82-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.83/fractalpus-5.21.83-py3-none-any.whl
 
 # Install plugin rules, hooks, and skills (use --mode copy on Windows)
 fractalpus install --mode copy
@@ -98,7 +98,7 @@ fractalpus doctor
 ```
 
 > [!NOTE]
-> **Windows PowerShell note:** Use a single line for the wheel install command (`pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.82/fractalpus-5.21.82-py3-none-any.whl`). Always download from [`releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) when checking for newer builds.
+> **Windows PowerShell note:** Use a single line for the wheel install command (`pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.83/fractalpus-5.21.83-py3-none-any.whl`). Always download from [`releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) when checking for newer builds.
 
 ### Already Installed? 60-Second Quickstart (Offline, $0)
 
@@ -357,12 +357,12 @@ Run `/feedback` in this repository to help improve Fractalpus upstream
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.21.82` | `pyproject.toml` |
+| **Version** | `v5.21.83` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `241` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `48` (`16` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `92` | `scripts/*.py` |
-| **Core Python Modules** | `2348` | `fractalpus/**/*.py` |
+| **Live Scripts** | `83` | `scripts/*.py` |
+| **Core Python Modules** | `2395` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `109` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `13` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |

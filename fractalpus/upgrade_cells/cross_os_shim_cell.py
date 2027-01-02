@@ -35,6 +35,10 @@ _BARE_LEADING_PYTHON_RE = re.compile(
     r"^(\s*)(?:python(?:\d+(?:\.\d+)*)?)(?:\.exe)?(?=\s+|$)",
     re.IGNORECASE,
 )
+_BARE_LEADING_NATIVE_RE = re.compile(
+    r"^(\s*)(?:fractalpus-nativew?)(?:\.exe)?(?=\s+|$)",
+    re.IGNORECASE,
+)
 
 _SINGLE_FLIGHT_THREAD_LOCK = threading.Lock()
 _SINGLE_FLIGHT_IN_FLIGHT: dict[str, dict[str, Any]] = {}
@@ -194,14 +198,124 @@ def quote_hook_python_exe(python_exe: str) -> str:
     return f'"{exe}"'
 
 
-def rewrite_hook_command_python(command: str, quoted_exe: str) -> tuple[str, bool]:
-    """Rewrite a bare leading ``python`` / ``python3`` token to ``quoted_exe``."""
-    match = _BARE_LEADING_PYTHON_RE.match(command)
-    if not match:
+def _split_or_chain(command: str) -> list[str]:
+    """Split a shell command on unquoted ``||`` operators."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    idx = 0
+    length = len(command)
+    while idx < length:
+        ch = command[idx]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            idx += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch == "|" and idx + 1 < length and command[idx + 1] == "|":
+            segments.append("".join(buf))
+            buf = []
+            idx += 2
+            continue
+        buf.append(ch)
+        idx += 1
+    segments.append("".join(buf))
+    return segments
+
+
+def _is_python_fallback_segment(segment: str) -> bool:
+    """Return True when ``segment`` invokes Python (bare or quoted absolute)."""
+    if _BARE_LEADING_PYTHON_RE.match(segment):
+        return True
+    stripped = segment.lstrip()
+    if stripped.startswith(('"', "'")):
+        q = stripped[0]
+        end = stripped.find(q, 1)
+        if end > 1:
+            exe = stripped[1:end].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            return bool(re.match(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", exe))
+    return False
+
+
+def rewrite_hook_command_python(
+    command: str,
+    quoted_exe: str,
+    *,
+    native_exe: str | None = None,
+) -> tuple[str, bool]:
+    """Rewrite bare ``python``/``python3`` (and chained ``fractalpus-native``) tokens.
+
+    - Standalone bare leading ``python`` / ``python3`` is rewritten to ``quoted_exe``.
+    - In ``||``-chained commands (e.g.
+      ``fractalpus-native hooks ... || python3 -B ./hooks/... || python -B ./hooks/...``),
+      every bare Python segment is rewritten to ``quoted_exe``. A bare leading
+      ``fractalpus-native`` segment is rewritten to the quoted ``native_exe`` when
+      provided, or dropped when a Python fallback segment follows so no bare
+      PATH-dependent executable remains under stripped OS/GUI ``PATH``.
+    - Consecutive/duplicate segments after rewriting are deduplicated.
+    - Idempotent: already-stamped quoted absolute commands are returned unchanged.
+    """
+    if "||" not in command:
+        match = _BARE_LEADING_PYTHON_RE.match(command)
+        if match:
+            prefix = match.group(1)
+            rest = command[match.end() :]
+            return f"{prefix}{quoted_exe}{rest}", True
+        if native_exe:
+            native_match = _BARE_LEADING_NATIVE_RE.match(command)
+            if native_match:
+                quoted_native = quote_hook_python_exe(native_exe)
+                prefix = native_match.group(1)
+                rest = command[native_match.end() :]
+                return f"{prefix}{quoted_native}{rest}", True
         return command, False
-    prefix = match.group(1)
-    rest = command[match.end() :]
-    return f"{prefix}{quoted_exe}{rest}", True
+
+    raw_segments = [seg.strip() for seg in _split_or_chain(command)]
+    quoted_native = quote_hook_python_exe(native_exe) if native_exe else None
+    rewritten: list[str] = []
+    seen: set[str] = set()
+    changed = False
+
+    for idx, seg in enumerate(raw_segments):
+        if not seg:
+            changed = True
+            continue
+        native_match = _BARE_LEADING_NATIVE_RE.match(seg)
+        if native_match:
+            if quoted_native is not None:
+                new_seg = f"{quoted_native}{seg[native_match.end() :]}"
+                changed = True
+            elif any(_is_python_fallback_segment(later) for later in raw_segments[idx + 1 :]):
+                # Drop bare PATH-dependent native command when an absolute Python fallback follows.
+                changed = True
+                continue
+            else:
+                new_seg = seg
+        else:
+            py_match = _BARE_LEADING_PYTHON_RE.match(seg)
+            if py_match:
+                new_seg = f"{quoted_exe}{seg[py_match.end() :]}"
+                changed = True
+            else:
+                new_seg = seg
+        if new_seg in seen:
+            changed = True
+            continue
+        seen.add(new_seg)
+        rewritten.append(new_seg)
+
+    if not rewritten:
+        return command, False
+    final_cmd = " || ".join(rewritten)
+    if not changed and final_cmd == command:
+        return command, False
+    return final_cmd, (final_cmd != command)
 
 
 def stamp_installed_hooks_json_python(

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.83] - 2027-01-02
+
+**P0 Local Auto-Upgrade Cure (`#9904`), Onboarding Truth (`ONB-TRUTH-1/3`), SmartScripts Real-ROI (`SS-REAL-1/4`), Compounding Hardening (`COMP-1..5`), & 4 Full Epics Closed (`SING-31/32/33/36`, `SING-20A`, `SING-38A/B`)** (**39/39 consecutive published green micro-releases!**) shipping **24 merged commits** since `v5.21.82` (and removing **8,510+ dead LOC**)!
+
+### Fixed & Unblocked — P0 Upgrade Canary (`#9904`), Onboarding Truth (`ONB-TRUTH-1/3`) & CI Hygiene (`#9899`)
+- **Stripped-`PATH` Hook Auto-Upgrade Cure (`#9904` / `#9956`):** Rewrote chained bare `PATH` commands to quoted absolute paths so staged plugin canaries and local auto-upgrades pass fail-closed under minimal/stripped `PATH`.
+- **Onboarding Truth & Wheel-Safe 6-Harness Wiring (`ONB-TRUTH-1 #9975`, `ONB-TRUTH-3 #9979`):** Polished `README.md` copy-paste fence with accurate CLI/PEP 668 guidance and made 6-harness auto-wiring wheel-safe and idempotent.
+- **Main CI Regression Cure (`#9899` / `#9953`):** Resolved 3 main pytest regressions.
+
+### Added & Wired — SmartScripts Real-ROI (`SS-REAL-1/4`), Live Compounding (`COMP-1..5`) & Autonomous Worktree GC (`SING-32`)
+- **SmartScripts Honesty & Reflex Auto-Graduation (`SS-REAL-1 #9981`, `SS-REAL-4 #9982`):** Removed vanity plumbing scoreboard, fixed `_infer_gear`, filtered noisy reflex drafts, and wired `reflex_drafts/` auto-graduation into the crystallizer.
+- **Live Compounding Hardening (`COMP-1..5 #9941..#9945`):** Added composition DAG acyclicity & idempotent reconciliation, persisted honest `RoleOutcomeV1` rows on every retire, added idempotent `.ops/specialization` reconciler, OS-aware route budget & warm native cache with Loop 4 receipts, and wired `--force-while-active` into `fractalpus upgrade`.
+- **Autonomous Worktree GC, Orphan Reaping & RAM Backpressure (`SING-32A #9957`, `SING-32B #9952`, `SING-32C #9954`):** Autonomous post-merge/post-retire sniper worktree & branch GC, host RAM backpressure + exact-PID orphan tree reaping, and single-pass orphan reap / stale lock healing / pool recycling.
+
+### Accelerated & Exorcised — Singularity Wave (`SING-20A/31B/33A-C/36A-C/38A-B`)
+- **O(1) Bus, Lazy CLI & Cached Doctor (`SING-36A #9960`, `SING-36B #9972`, `SING-36C #9977`):** O(1) config lookup with zero telemetry write storms, lazy `doctor_cells` exports & indexed `cli_cells` resolution, and cached `powershell_profile`, `worktree.stale_merged`, and `split_brain` checks.
+- **Cellular Strangler-Fig & Dead-Script Exorcism (`SING-20A #9894`, `SING-31B #9917`, `SING-33A #9958`, `SING-33B #9965`, `SING-33C #9955`, `SING-38A #9967`, `SING-38B #9974`):** Removed 9 dead benchmark & crucible scripts (`-8,510` net LOC) and decomposed `hands_cmd`, `oracle_gate.py`, `ledger.py`, `self_host_dogfood`, `role_overlay`, and `proof_verifier` into clean cell packages.
+
 ## [5.21.82] - 2027-01-02
 
 **5 Full Epics Closed (`FB-1..4 #9861`, `COMP-2 #9851`, `SING-27A/B #9817`, `SING-34A/B #9874`, `SING-35A/B #9878`), Continuous Micro-Release Cadence (`#9896`), & Singularity Strangler-Fig Wave (`SING-18C/30A-C/31A/31C/33D`)** (**38/38 consecutive published green micro-releases!**) shipping **20 merged commits** since `v5.21.81`!

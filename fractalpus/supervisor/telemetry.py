@@ -68,19 +68,21 @@ def load_pcp_telemetry(
     *,
     search_dirs: list[pathlib.Path] | None = None,
     artifact_dir: str = "",
+    emit_telemetry: bool = True,
 ) -> dict[str, Any]:
     """Load real observed PCP recovery telemetry for `conversation_id` (first matching JSON wins)."""
     cid = str(conversation_id or "").strip()
     if not cid:
-        _emit_supervisor_decision_effect(
-            module_name="telemetry",
-            action="load_pcp_telemetry",
-            consumer_id="supervisor.pcp_telemetry_consumer",
-            activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
-            effective=False,
-            before={"conversation_id": ""},
-            after={"found": False, "reason": "empty_cid"},
-        )
+        if emit_telemetry:
+            _emit_supervisor_decision_effect(
+                module_name="telemetry",
+                action="load_pcp_telemetry",
+                consumer_id="supervisor.pcp_telemetry_consumer",
+                activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
+                effective=False,
+                before={"conversation_id": ""},
+                after={"found": False, "reason": "empty_cid"},
+            )
         return {}
     safe_cid = _safe_cid(cid)
     candidates: list[pathlib.Path] = []
@@ -102,16 +104,17 @@ def load_pcp_telemetry(
         if file_cid != cid:
             continue
         result = _extract_valid_telemetry(data)
-        _emit_supervisor_decision_effect(
-            module_name="telemetry",
-            action="load_pcp_telemetry",
-            consumer_id="supervisor.pcp_telemetry_consumer",
-            activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
-            effective=True,
-            before={"conversation_id": cid, "candidates_checked": len(candidates)},
-            after={"found": True, "source": str(path), "keys": sorted(result.keys())},
-            receipt_id=str(path),
-        )
+        if emit_telemetry:
+            _emit_supervisor_decision_effect(
+                module_name="telemetry",
+                action="load_pcp_telemetry",
+                consumer_id="supervisor.pcp_telemetry_consumer",
+                activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
+                effective=True,
+                before={"conversation_id": cid, "candidates_checked": len(candidates)},
+                after={"found": True, "source": str(path), "keys": sorted(result.keys())},
+                receipt_id=str(path),
+            )
         return result
 
     for d in (search_dirs or []):
@@ -131,26 +134,28 @@ def load_pcp_telemetry(
                 continue
             if str(entry.get("conversation_id") or "").strip() == cid:
                 result = _extract_valid_telemetry(entry)
-                _emit_supervisor_decision_effect(
-                    module_name="telemetry",
-                    action="load_pcp_telemetry",
-                    consumer_id="supervisor.pcp_telemetry_consumer",
-                    activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
-                    effective=True,
-                    before={"conversation_id": cid, "search_dirs_count": len(search_dirs or [])},
-                    after={"found": True, "source": str(sidecar), "keys": sorted(result.keys())},
-                    receipt_id=str(sidecar),
-                )
+                if emit_telemetry:
+                    _emit_supervisor_decision_effect(
+                        module_name="telemetry",
+                        action="load_pcp_telemetry",
+                        consumer_id="supervisor.pcp_telemetry_consumer",
+                        activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
+                        effective=True,
+                        before={"conversation_id": cid, "search_dirs_count": len(search_dirs or [])},
+                        after={"found": True, "source": str(sidecar), "keys": sorted(result.keys())},
+                        receipt_id=str(sidecar),
+                    )
                 return result
-    _emit_supervisor_decision_effect(
-        module_name="telemetry",
-        action="load_pcp_telemetry",
-        consumer_id="supervisor.pcp_telemetry_consumer",
-        activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
-        effective=False,
-        before={"conversation_id": cid, "candidates_checked": len(candidates)},
-        after={"found": False, "reason": "not_found"},
-    )
+    if emit_telemetry:
+        _emit_supervisor_decision_effect(
+            module_name="telemetry",
+            action="load_pcp_telemetry",
+            consumer_id="supervisor.pcp_telemetry_consumer",
+            activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
+            effective=False,
+            before={"conversation_id": cid, "candidates_checked": len(candidates)},
+            after={"found": False, "reason": "not_found"},
+        )
     return {}
 
 

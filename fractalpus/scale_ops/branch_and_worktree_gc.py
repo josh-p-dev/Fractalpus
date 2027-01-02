@@ -63,8 +63,30 @@ class WorktreeLeakCandidate:
     is_dirty: bool = False
     is_active: bool = False
     is_detached: bool = False
+    is_retired: bool = False
     last_active_utc: str = ""
     estimated_mb: float = 0.0
+
+
+def is_sniper_or_pool_worktree(
+    path: str,
+    branch: str = "",
+    target_prefixes: tuple[str, ...] = ("pool/", "sniper/"),
+) -> bool:
+    """Return True if *branch* or *path* basename identifies a sniper or pool worktree."""
+    branch_lower = branch.strip().removeprefix("refs/heads/").lower()
+    if branch_lower and any(branch_lower.startswith(p.lower()) for p in target_prefixes):
+        return True
+    name_lower = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower() if path else ""
+    if not name_lower:
+        return False
+    tokens = tuple(p.rstrip("/").lower() for p in target_prefixes if p.strip())
+    return any(
+        name_lower.startswith((f"{tok}-", f"{tok}_"))
+        or f"-{tok}-" in name_lower
+        or f"_{tok}_" in name_lower
+        for tok in tokens
+    )
 
 
 @dataclass(frozen=True)
@@ -235,5 +257,6 @@ def plan_branch_and_worktree_gc(
 __all__ = [
     "BranchGCPlan",
     "WorktreeLeakCandidate",
+    "is_sniper_or_pool_worktree",
     "plan_branch_and_worktree_gc",
 ]

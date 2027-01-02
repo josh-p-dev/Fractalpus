@@ -6,19 +6,20 @@ Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies).
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from ._common import (
     DEFAULT_WORKTREE_ALERT_THRESHOLD,
     _load_disk_cache,
     _make_check,
-    _save_disk_cache,
     _read_json,
     _resolve_attr,
     _resolve_ops_dir,
+    _save_disk_cache,
     windows_silent_subprocess_kwargs,
 )
 
@@ -373,6 +374,94 @@ def reap_stale_worktrees(
     }
 
 
+def _resolve_git_dirs(repo_root: Path) -> tuple[Path, Path] | None:
+    """Resolve ``(git_dir, common_dir)`` purely via filesystem reads (zero subprocesses)."""
+    dot_git = repo_root / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git, dot_git
+        if dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8").strip()
+            if not raw.startswith("gitdir:"):
+                return None
+            gd_text = raw[len("gitdir:") :].strip()
+            git_dir = Path(gd_text)
+            if not git_dir.is_absolute():
+                git_dir = (repo_root / git_dir).resolve()
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file():
+                cd_text = commondir_file.read_text(encoding="utf-8").strip()
+                common_dir = Path(cd_text)
+                if not common_dir.is_absolute():
+                    common_dir = (git_dir / common_dir).resolve()
+            else:
+                common_dir = git_dir
+            return git_dir, common_dir
+    except OSError:
+        return None
+    return None
+
+
+def _dir_stat_sig(path: Path) -> list[int] | None:
+    try:
+        st = path.stat()
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
+def _worktree_cache_signature(repo_root: Path) -> dict[str, Any] | None:
+    """Compute a fast filesystem signature over ``.git/worktrees``, ``refs/heads``, and ``packed-refs``."""
+    dirs = _resolve_git_dirs(repo_root)
+    if dirs is None:
+        return None
+    git_dir, common_dir = dirs
+
+    wt_dir = common_dir / "worktrees"
+    wt_entries: list[list[Any]] = []
+    wt_dir_sig = _dir_stat_sig(wt_dir)
+    if wt_dir_sig is not None:
+        try:
+            with os.scandir(wt_dir) as entries:
+                for entry in entries:
+                    try:
+                        head_sig = _dir_stat_sig(Path(entry.path) / "HEAD")
+                        wt_entries.append([entry.name, head_sig])
+                    except OSError:
+                        wt_entries.append([entry.name, None])
+        except OSError:
+            return None
+        wt_entries.sort(key=lambda item: item[0])
+
+    refs_heads_dir = common_dir / "refs" / "heads"
+    refs_dir_sig = _dir_stat_sig(refs_heads_dir)
+    refs_entries: list[list[Any]] = []
+    if refs_dir_sig is not None:
+        try:
+            for dirpath, dirnames, filenames in os.walk(refs_heads_dir):
+                dirnames.sort()
+                filenames.sort()
+                cur = Path(dirpath)
+                rel_dir = str(cur.relative_to(refs_heads_dir))
+                refs_entries.append([f"d:{rel_dir}", _dir_stat_sig(cur)])
+                for fn in filenames:
+                    fp = cur / fn
+                    rel_file = str(fp.relative_to(refs_heads_dir))
+                    refs_entries.append([f"f:{rel_file}", _dir_stat_sig(fp)])
+        except OSError:
+            return None
+
+    return {
+        "common_dir": os.path.normcase(str(common_dir)),
+        "head": _dir_stat_sig(git_dir / "HEAD"),
+        "packed_refs": _dir_stat_sig(common_dir / "packed-refs"),
+        "wt_dir": wt_dir_sig,
+        "wt_entries": wt_entries,
+        "refs_dir": refs_dir_sig,
+        "refs_entries": refs_entries,
+    }
+
+
 def _check_worktree_stale_merged(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "worktree.stale_merged"
     if ctx["apply_fix"]:
@@ -391,11 +480,55 @@ def _check_worktree_stale_merged(repo_root: Path, ctx: dict[str, Any]) -> dict[s
             evidence=report,
         )
 
-    # Lazy import to avoid circular/parallel build dependency on worktree_ops.py.
-    try:
-        from fractalpus import worktree_ops  # type: ignore[import-not-found]
-    except ImportError:
-        worktree_ops = None
+    is_single = bool(ctx.get("single_check"))
+    is_fast = bool(ctx.get("fast_default_run")) and not is_single
+    cache_name = (
+        "worktree_stale_merged_"
+        + hashlib.sha256(os.fsencode(_norm_path(repo_root))).hexdigest()
+    )
+    sig = _worktree_cache_signature(repo_root) if is_fast else None
+    if is_fast and sig is not None:
+        cached = _load_disk_cache(cache_name)
+        if (
+            cached.get("sig") == sig
+            and isinstance(cached.get("linked_count"), int)
+            and not isinstance(cached.get("linked_count"), bool)
+            and isinstance(cached.get("worktree_ops_available"), bool)
+        ):
+            linked_count = cached["linked_count"]
+            wt_ops_avail = cached["worktree_ops_available"]
+            ev_hit: dict[str, Any] = {
+                "linked_worktrees": linked_count,
+                "worktree_ops_available": wt_ops_avail,
+                "cache_hit": True,
+            }
+            if not wt_ops_avail:
+                ev_hit["fallback"] = True
+            if linked_count > DEFAULT_WORKTREE_ALERT_THRESHOLD:
+                return _make_check(
+                    cid,
+                    severity="WARN",
+                    status="warn",
+                    fixable=wt_ops_avail,
+                    symptom=f"High linked worktree count ({linked_count} > {DEFAULT_WORKTREE_ALERT_THRESHOLD}).",
+                    root_cause="Accumulated linked worktrees.",
+                    evidence=ev_hit,
+                    remediation=(
+                        "fractalpus doctor --fix --check worktree.stale_merged"
+                        if wt_ops_avail
+                        else "git worktree prune"
+                    ),
+                )
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="ok",
+                symptom=f"Linked worktree count healthy ({linked_count}).",
+                evidence=ev_hit,
+            )
+
+    # Check availability without executing worktree_ops on cold miss unless needed.
+    wt_ops_avail = importlib.util.find_spec("fractalpus.worktree_ops") is not None
 
     # Fast read-only count via `git worktree list --porcelain` (never runs full GC scan).
     linked_count = 0
@@ -412,20 +545,32 @@ def _check_worktree_stale_merged(repo_root: Path, ctx: dict[str, Any]) -> dict[s
         if proc.returncode == 0:
             entries = [line for line in proc.stdout.splitlines() if line.startswith("worktree ")]
             linked_count = max(0, len(entries) - 1)
-    except Exception:
+            if is_fast and sig is not None:
+                save_sig = _worktree_cache_signature(repo_root)
+                if save_sig is not None:
+                    _save_disk_cache(
+                        cache_name,
+                        {
+                            "sig": save_sig,
+                            "linked_count": linked_count,
+                            "worktree_ops_available": wt_ops_avail,
+                        },
+                    )
+    except (OSError, subprocess.SubprocessError):
         return _make_check(
             cid,
             severity="WARN",
             status="ok",
             symptom="worktree_ops unavailable and git worktree query skipped.",
-            evidence={"worktree_ops_available": worktree_ops is not None},
+            evidence={"worktree_ops_available": wt_ops_avail, "cache_hit": False},
         )
 
     ev: dict[str, Any] = {
         "linked_worktrees": linked_count,
-        "worktree_ops_available": worktree_ops is not None,
+        "worktree_ops_available": wt_ops_avail,
+        "cache_hit": False,
     }
-    if worktree_ops is None:
+    if not wt_ops_avail:
         ev["fallback"] = True
 
     if linked_count > DEFAULT_WORKTREE_ALERT_THRESHOLD:
@@ -433,11 +578,11 @@ def _check_worktree_stale_merged(repo_root: Path, ctx: dict[str, Any]) -> dict[s
             cid,
             severity="WARN",
             status="warn",
-            fixable=worktree_ops is not None,
+            fixable=wt_ops_avail,
             symptom=f"High linked worktree count ({linked_count} > {DEFAULT_WORKTREE_ALERT_THRESHOLD}).",
             root_cause="Accumulated linked worktrees.",
             evidence=ev,
-            remediation="fractalpus doctor --fix --check worktree.stale_merged" if worktree_ops is not None else "git worktree prune",
+            remediation="fractalpus doctor --fix --check worktree.stale_merged" if wt_ops_avail else "git worktree prune",
         )
 
     return _make_check(

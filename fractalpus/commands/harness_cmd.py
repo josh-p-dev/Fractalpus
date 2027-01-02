@@ -22,7 +22,7 @@ def register_parser(
     """Register the ``harness`` CLI command and its ``sync`` subcommand."""
     p = subparsers.add_parser(
         "harness",
-        help="Compile and synchronize canonical hooks across all 5 supported harnesses.",
+        help="Compile and synchronize canonical hooks across all 6 supported harnesses.",
     )
     p.set_defaults(func=cmd_harness)
 
@@ -35,13 +35,13 @@ def register_parser(
         "--targets",
         nargs="+",
         default=None,
-        help="Target harness names (antigravity, claude-code, codex, cursor, gemini-cli).",
+        help="Target harness names (antigravity, claude-code, codex, cursor, windsurf, gemini-cli).",
     )
     sync_parser.add_argument(
         "--all",
         action="store_true",
         dest="all_targets",
-        help="Synchronize all 5 supported target harnesses.",
+        help="Synchronize all 6 supported target harnesses.",
     )
     sync_parser.add_argument(
         "--check",
@@ -107,7 +107,7 @@ def cmd_harness(args: argparse.Namespace) -> int:
 
 COMMAND_SPEC = CommandSpec(
     name="harness",
-    help="Compile and synchronize canonical hooks across all 5 supported harnesses.",
+    help="Compile and synchronize canonical hooks across all 6 supported harnesses.",
     register_parser=register_parser,
     handler=cmd_harness,
     group="native_cutover",

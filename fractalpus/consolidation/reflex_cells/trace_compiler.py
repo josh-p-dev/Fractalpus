@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import pprint
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,132 @@ from fractalpus.strangler_cells.replay_and_harvester_helpers import (
     utc_now as _utc_now,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+_NOISY_REFLEX_ID_PREFIXES: tuple[str, ...] = (
+    "reflex-gh-run-view-",
+    "reflex-gh-run-watch-",
+    "reflex-gh-issue-view-",
+    "reflex-gh-pr-view-",
+    "reflex-python-b-",
+    "reflex-python-c-",
+    "reflex-git-status-",
+    "reflex-select-string-",
+    "reflex-set-location-",
+    "reflex-write-host-",
+    "reflex-rg-",
+)
+
+_NOISY_REFLEX_STEP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "shell_redirect_fragment",
+        re.compile(r"<\s*n\s*>\s*>&\s*<\s*n\s*>|\b[0-9]>&[0-9]\b|>&\s*<\s*n\s*>", re.IGNORECASE),
+    ),
+    (
+        "bare_python_oneshot",
+        re.compile(
+            r"\bpython(?:[0-9.]*)?(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*(?:-c\b|-\s*$)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "readonly_gh_view",
+        re.compile(
+            r"\bgh\s+(?:run\s+(?:view|watch|list)|issue\s+(?:view|list)|pr\s+(?:view|list|checks|diff))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "noisy_reflex_id",
+        re.compile(
+            r"\breflex-(?:gh-run-view|gh-run-watch|gh-issue-view|gh-pr-view|"
+            r"python-b|python-c|git-status|select-string|set-location|write-host|rg)-",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_STANDALONE_GIT_STATUS_RE = re.compile(r"^git\s+status(?:\s+--?[a-zA-Z0-9-]+)*$", re.IGNORECASE)
+
+
+def is_noisy_reflex_step(text: str) -> str:
+    """Return rejection reason if a step/identifier is a noisy 1-liner fragment, else empty."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return "empty_step"
+    low = cleaned.lower()
+    for prefix in _NOISY_REFLEX_ID_PREFIXES:
+        if low.startswith(prefix):
+            return f"noisy_reflex_id:{prefix.rstrip('-')}"
+    for reason, pat in _NOISY_REFLEX_STEP_PATTERNS:
+        if pat.search(cleaned):
+            return reason
+    return ""
+
+
+def check_reflex_draft_candidate(
+    draft: Mapping[str, Any],
+    *,
+    min_steps: int = 2,
+    min_recurrence: int = 2,
+    facade: Any = None,
+) -> str:
+    """Return rejection reason if a reflex draft is noisy/non-recurring, else empty string.
+
+    Requires genuine multi-step recurring workflows with distinct, safe, non-noisy
+    steps before permitting graduation to active SmartScripts.
+    """
+    if not isinstance(draft, Mapping):
+        return "invalid_draft_payload"
+    portal_id = str(draft.get("portal_id") or draft.get("skill_id") or "").strip()
+    if not portal_id:
+        return "missing_draft_id"
+    id_noise = is_noisy_reflex_step(portal_id)
+    if id_noise:
+        return id_noise
+
+    raw_steps = draft.get("steps")
+    if not isinstance(raw_steps, list) or len(raw_steps) < max(2, int(min_steps)):
+        return "insufficient_steps:requires_multi_step"
+
+    raw_recurrence = draft.get("recurrence_count")
+    if raw_recurrence is not None and not isinstance(raw_recurrence, bool):
+        try:
+            if int(raw_recurrence) < max(1, int(min_recurrence)):
+                return "insufficient_recurrence"
+        except (TypeError, ValueError):
+            return "invalid_recurrence_count"
+
+    distinct_actions: set[str] = set()
+    non_git_status_count = 0
+    for raw_step in raw_steps:
+        if isinstance(raw_step, str):
+            action = raw_step.strip()
+        elif isinstance(raw_step, Mapping):
+            action = str(
+                raw_step.get("action")
+                or raw_step.get("command")
+                or raw_step.get("cmd")
+                or ""
+            ).strip()
+        else:
+            return "invalid_step_entry"
+        if not action:
+            return "empty_step"
+        safety_reason = _check_step_safety_text(action, facade=facade)
+        if safety_reason:
+            return safety_reason
+        noise_reason = is_noisy_reflex_step(action)
+        if noise_reason:
+            return noise_reason
+        if not _STANDALONE_GIT_STATUS_RE.match(action):
+            non_git_status_count += 1
+        distinct_actions.add(action.lower())
+
+    if non_git_status_count == 0:
+        return "noisy_readonly_git_status"
+    if len(distinct_actions) < 2:
+        return "insufficient_distinct_steps"
+    return ""
 
 
 def _sym(facade: Any, name: str, fallback: Any) -> Any:
@@ -707,7 +834,7 @@ def compile_traces_to_smartscripts(
     def _get_step_safety_reason(tok: str, skel: str) -> str:
         t_reason = tok_safety_cache.get(tok)
         if t_reason is None:
-            t_reason = check_safety(tok)
+            t_reason = check_safety(tok) or is_noisy_reflex_step(tok)
             tok_safety_cache[tok] = t_reason
         if t_reason:
             return t_reason
@@ -715,7 +842,7 @@ def compile_traces_to_smartscripts(
             return ""
         s_reason = skel_safety_cache.get(skel)
         if s_reason is None:
-            s_reason = check_safety(skel)
+            s_reason = check_safety(skel) or is_noisy_reflex_step(skel)
             skel_safety_cache[skel] = s_reason
         return s_reason
 
@@ -739,6 +866,14 @@ def compile_traces_to_smartscripts(
             for start in range(n - length + 1):
                 motif = tuple(session[start : start + length])
                 if len(set(motif)) < 2:
+                    continue
+                if all(
+                    _STANDALONE_GIT_STATUS_RE.match(tok)
+                    or (skels[idx] and _STANDALONE_GIT_STATUS_RE.match(skels[idx]))
+                    for idx, tok in enumerate(motif, start=start)
+                ):
+                    total_rejected_motifs += 1
+                    rejected_by_reason_counter["noisy_readonly_git_status"] += 1
                     continue
                 unsafe_reason = ""
                 for idx in range(start, start + length):

@@ -6,9 +6,14 @@ no sleeps, and spawns no background threads.
 """
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.supervisor.common import (
@@ -19,6 +24,8 @@ from fractalpus.supervisor.common import (
 )
 
 WATCHDOG_SCHEMA_VERSION = "WatchdogTelemetryV1"
+RAM_PRESSURE_SCHEMA_VERSION = "RamPressureTelemetryV1"
+RAM_PRESSURE_FILENAME = "ram_pressure_telemetry.json"
 
 TASK_STATUS_ACTIVE = "active"
 TASK_STATUS_ZOMBIE = "zombie"
@@ -564,6 +571,144 @@ def emit_watchdog_telemetry(
     }
 
 
+def build_ram_pressure_telemetry(
+    pressure: Mapping[str, Any] | Any,
+    *,
+    orphan_reap_report: Mapping[str, Any] | None = None,
+    now_s: float | None = None,
+) -> dict[str, Any]:
+    """Build a schema-validated host RAM-pressure telemetry snapshot."""
+    if hasattr(pressure, "to_dict") and callable(pressure.to_dict):
+        raw: Mapping[str, Any] = pressure.to_dict()
+    elif isinstance(pressure, Mapping):
+        raw = pressure
+    else:
+        raise TypeError("pressure must be a mapping or expose to_dict()")
+
+    ref_now = _resolve_now_s(now_s)
+    if ref_now is None:
+        raise ValueError(f"invalid now_s: {now_s!r}")
+    observed_utc = str(
+        raw.get("observed_utc")
+        or datetime.fromtimestamp(ref_now, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    )
+    available_ram_gb = float(raw["available_ram_gb"])
+    total_ram_gb = float(raw["total_ram_gb"])
+    used_ratio = float(raw["used_ratio"])
+    pressure_level = str(raw["pressure_level"])
+    if pressure_level not in {"low", "moderate", "high", "critical"}:
+        raise ValueError(f"invalid pressure_level: {pressure_level!r}")
+    budget_raw = raw["recommended_parallel_budget"]
+    if isinstance(budget_raw, bool) or not isinstance(budget_raw, int) or budget_raw < 0:
+        raise ValueError(f"invalid recommended_parallel_budget: {budget_raw!r}")
+    cpu_raw = raw["cpu_count"]
+    if isinstance(cpu_raw, bool) or not isinstance(cpu_raw, int) or cpu_raw < 1:
+        raise ValueError(f"invalid cpu_count: {cpu_raw!r}")
+    rss_ratio = float(raw.get("rss_pressure_ratio", 0.0))
+
+    payload: dict[str, Any] = {
+        "schema_version": RAM_PRESSURE_SCHEMA_VERSION,
+        "observed_utc": observed_utc,
+        "evaluated_at_s": ref_now,
+        "available_ram_gb": available_ram_gb,
+        "total_ram_gb": total_ram_gb,
+        "used_ratio": used_ratio,
+        "pressure_level": pressure_level,
+        "recommended_parallel_budget": budget_raw,
+        "cpu_count": cpu_raw,
+        "rss_pressure_ratio": rss_ratio,
+    }
+    if isinstance(orphan_reap_report, Mapping):
+        payload["orphan_reap_summary"] = {
+            "dry_run": bool(orphan_reap_report.get("dry_run", True)),
+            "kill_method": str(orphan_reap_report.get("kill_method", "exact_numeric_pid")),
+            "terminated_count": len(orphan_reap_report.get("terminated_pids") or ()),
+            "would_terminate_count": len(orphan_reap_report.get("would_terminate_pids") or ()),
+            "skipped_protected_count": len(orphan_reap_report.get("skipped_protected_pids") or ()),
+            "failed_count": len(orphan_reap_report.get("failed_pids") or ()),
+        }
+    return payload
+
+
+def write_ram_pressure_telemetry(
+    ops_dir: Path | str,
+    payload: Mapping[str, Any],
+    *,
+    filename: str = RAM_PRESSURE_FILENAME,
+) -> Path:
+    """Atomically persist RAM-pressure telemetry JSON under ``<ops_dir>/``."""
+    target = Path(ops_dir) / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(dict(payload), indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def emit_ram_pressure_telemetry(
+    payload: Mapping[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+    emitter: Callable[..., Any] | None = None,
+    action: str = "ram_pressure_snapshot",
+    receipt_id: str = "",
+) -> dict[str, Any]:
+    """Persist optional ``.ops`` snapshot and emit fail-open RAM-pressure effect."""
+    persisted_path: str | None = None
+    if ops_dir is not None:
+        persisted_path = str(write_ram_pressure_telemetry(ops_dir, payload))
+
+    target_emitter = emitter if emitter is not None else _emit_supervisor_decision_effect
+    pressure_level = str(payload.get("pressure_level") or "low")
+    avail_gb = payload.get("available_ram_gb")
+    budget = payload.get("recommended_parallel_budget")
+    schema_version = str(payload.get("schema_version") or RAM_PRESSURE_SCHEMA_VERSION)
+    effective = pressure_level in {"high", "critical"}
+
+    try:
+        target_emitter(
+            module_name="zombie_watchdog_telemetry",
+            action=action,
+            consumer_id="supervisor.ram_pressure_consumer",
+            activation_mechanism="fractalpus.supervisor.zombie_watchdog_telemetry:emit_ram_pressure_telemetry",
+            effective=effective,
+            before=f"avail_gb:{avail_gb}",
+            after=f"pressure:{pressure_level},budget:{budget}",
+            receipt_id=receipt_id or f"ram_pressure:{pressure_level}",
+        )
+    except Exception as exc:  # noqa: BLE001 - telemetry must fail open
+        return {
+            "emitted": False,
+            "error": f"{type(exc).__name__}:{exc}",
+            "persisted_path": persisted_path,
+            "schema_version": schema_version,
+            "pressure_level": pressure_level,
+        }
+
+    return {
+        "emitted": True,
+        "error": None,
+        "persisted_path": persisted_path,
+        "schema_version": schema_version,
+        "pressure_level": pressure_level,
+    }
+
+
 __all__ = [
     "DEFAULT_HEARTBEAT_CRASH_RESCUE_AFTER_S",
     "DEFAULT_HEARTBEAT_STALE_AFTER_S",
@@ -579,6 +724,8 @@ __all__ = [
     "LEASE_STATUS_EXPIRED",
     "LEASE_STATUS_INVALID",
     "LEASE_STATUS_MISSING",
+    "RAM_PRESSURE_FILENAME",
+    "RAM_PRESSURE_SCHEMA_VERSION",
     "TASK_STATUS_ACTIVE",
     "TASK_STATUS_FINISHED",
     "TASK_STATUS_INVALID",
@@ -586,10 +733,13 @@ __all__ = [
     "WATCHDOG_SCHEMA_VERSION",
     "WatchdogClassification",
     "build_liveness_watchdog_snapshot",
+    "build_ram_pressure_telemetry",
     "classify_heartbeat",
     "classify_lease_expiry",
     "classify_zombie_task",
+    "emit_ram_pressure_telemetry",
     "emit_watchdog_telemetry",
     "extract_heartbeat_value",
     "extract_lease_expiry_value",
+    "write_ram_pressure_telemetry",
 ]

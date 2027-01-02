@@ -86,6 +86,7 @@ import re
 import time
 
 _ISSUE_CACHE_TTL_S = 300.0
+_CLOSED_ISSUE_CACHE_TTL_S = 5.0
 _HOLLOW_BODY_RE = re.compile(
     r"^\s*(?:fix\s+bug|todo|tbd|wip|pytest\s+passes|run\s+tests|update\s+code)\.?\s*$",
     re.IGNORECASE,
@@ -111,23 +112,60 @@ def _living_cache_dir(cwd: pathlib.Path | None = None) -> pathlib.Path:
     return base / ".ops" / "github_living_cache"
 
 
+def _candidate_issue_cache_paths(
+    cache_dir: pathlib.Path,
+    repo: str,
+    issue_num: str,
+) -> list[pathlib.Path]:
+    """Return unified flat and nested ``github_living_cache`` candidate paths."""
+    slug = repo.replace("/", "__")
+    return [
+        cache_dir / f"{slug}_issue_{issue_num}.json",
+        cache_dir / "issues" / f"{issue_num}.json",
+        cache_dir / f"issue_{issue_num}.json",
+    ]
+
+
+def _extract_cache_timestamp(data: dict[str, Any], path: pathlib.Path) -> float | None:
+    """Extract epoch timestamp from flat or nested living-issue cache records."""
+    from datetime import datetime, timezone
+
+    for key in ("cached_at", "fetched_at", "updated_at"):
+        raw = data.get(key)
+        if isinstance(raw, (int, float)):
+            return float(raw)
+        if isinstance(raw, str) and raw.strip():
+            iso = raw.strip()
+            if iso.endswith("Z"):
+                iso = iso[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                continue
+    try:
+        return float(path.stat().st_mtime)
+    except OSError:
+        return None
+
+
 def _load_cached_issue(
     repo: str,
     issue_num: str,
     *,
     cwd: pathlib.Path | None = None,
     ttl_s: float = _ISSUE_CACHE_TTL_S,
+    closed_ttl_s: float = _CLOSED_ISSUE_CACHE_TTL_S,
 ) -> dict[str, Any] | None:
     cache_dir = _living_cache_dir(cwd)
     if not cache_dir.is_dir():
         return None
-    slug = repo.replace("/", "__")
-    candidates = [
-        cache_dir / f"{slug}_issue_{issue_num}.json",
-        cache_dir / f"issue_{issue_num}.json",
-    ]
+    norm_repo = str(repo or "").strip().lower()
     now = time.time()
-    for path in candidates:
+    best: tuple[float, dict[str, Any]] | None = None
+    for path in _candidate_issue_cache_paths(cache_dir, repo, issue_num):
         if not path.is_file():
             continue
         try:
@@ -136,19 +174,21 @@ def _load_cached_issue(
             continue
         if not isinstance(data, dict):
             continue
-        cached_at = data.get("cached_at")
-        if isinstance(cached_at, (int, float)):
-            age = now - float(cached_at)
-        else:
-            try:
-                age = now - path.stat().st_mtime
-            except OSError:
-                age = ttl_s + 1.0
-        if age <= ttl_s:
-            payload = data.get("issue") if isinstance(data.get("issue"), dict) else data
-            if isinstance(payload, dict) and str(payload.get("state") or "").strip():
-                return payload
-    return None
+        cached_repo = str(data.get("repo") or "").strip().lower()
+        if norm_repo and cached_repo and cached_repo != norm_repo:
+            continue
+        payload = data.get("issue") if isinstance(data.get("issue"), dict) else data
+        if not isinstance(payload, dict):
+            continue
+        state = str(payload.get("state") or "").strip().upper()
+        if not state:
+            continue
+        ts = _extract_cache_timestamp(data, path)
+        age = (now - ts) if ts is not None else (max(float(ttl_s), float(closed_ttl_s)) + 1.0)
+        eff_ttl = min(float(ttl_s), float(closed_ttl_s)) if state != "OPEN" else float(ttl_s)
+        if age <= eff_ttl and (best is None or age < best[0]):
+            best = (age, payload)
+    return best[1] if best is not None else None
 
 
 def _store_cached_issue(
@@ -162,11 +202,23 @@ def _store_cached_issue(
         cache_dir = _living_cache_dir(cwd)
         cache_dir.mkdir(parents=True, exist_ok=True)
         slug = repo.replace("/", "__")
+        now = time.time()
+        record = {"cached_at": now, "repo": repo, "issue": issue_data}
+        encoded = json.dumps(record, indent=2)
         target = cache_dir / f"{slug}_issue_{issue_num}.json"
-        target.write_text(
-            json.dumps({"cached_at": time.time(), "repo": repo, "issue": issue_data}, indent=2),
-            encoding="utf-8",
-        )
+        target.write_text(encoded, encoding="utf-8")
+        # Keep existing nested living-cache entries synchronized to avoid stale hits.
+        nested_target = cache_dir / "issues" / f"{issue_num}.json"
+        if nested_target.is_file():
+            try:
+                existing = json.loads(nested_target.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                existing = {}
+            if isinstance(existing, dict):
+                existing["cached_at"] = now
+                existing["repo"] = repo
+                existing["issue"] = issue_data
+                nested_target.write_text(json.dumps(existing, indent=2), encoding="utf-8")
     except OSError:
         return
 
@@ -200,14 +252,28 @@ def _fetch_issue_metadata(
     *,
     cwd: pathlib.Path | None = None,
     ttl_s: float = _ISSUE_CACHE_TTL_S,
+    closed_ttl_s: float = _CLOSED_ISSUE_CACHE_TTL_S,
+    force_refresh: bool = False,
     max_attempts: int = 3,
     base_delay_s: float = 0.25,
     max_delay_s: float = 2.0,
     sleep_fn: Any = None,
 ) -> dict[str, Any] | None:
-    cached = _load_cached_issue(repo, issue_num, cwd=cwd, ttl_s=ttl_s)
-    if cached is not None:
-        return cached
+    cached_closed: dict[str, Any] | None = None
+    if not force_refresh:
+        cached = _load_cached_issue(
+            repo,
+            issue_num,
+            cwd=cwd,
+            ttl_s=ttl_s,
+            closed_ttl_s=closed_ttl_s,
+        )
+        if cached is not None:
+            cached_state = str(cached.get("state") or "").strip().upper()
+            if cached_state == "OPEN":
+                return cached
+            # Auto-revalidate cached CLOSED/non-OPEN states once against live GH.
+            cached_closed = cached
     attempts = max(1, int(max_attempts))
     sleeper = time.sleep if sleep_fn is None else sleep_fn
     last_exc: BaseException | None = None
@@ -246,9 +312,9 @@ def _fetch_issue_metadata(
             context=ctx,
             emit_stderr=False,
         )
-        return None
+        return cached_closed
     if not isinstance(data, dict):
-        return None
+        return cached_closed
     _store_cached_issue(repo, issue_num, data, cwd=cwd)
     return data
 

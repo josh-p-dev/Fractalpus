@@ -260,17 +260,21 @@ def enforce_disk_floor_gate(
     temp_dir: str | Path | None = None,
     auto_reclaim_stale_temp: bool = True,
     stale_temp_min_age_hours: float = 2.0,
+    no_worktree_pool: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
-    """Verify repo drive and system/temp drive meet the live OS free-disk floor."""
+    """Verify repo drive (and temp drive unless ``no_worktree_pool`` is set) meets the free-disk floor."""
     eff_repo = Path(repo_root).expanduser() if repo_root is not None and str(repo_root).strip() else Path.cwd()
     eff_temp = Path(temp_dir).expanduser() if temp_dir is not None and str(temp_dir).strip() else Path(tempfile.gettempdir())
     eff_floor = resolve_disk_floor_gb(eff_repo, floor_gb=floor_gb)
     usage_fn = disk_usage_fn or shutil.disk_usage
+    eff_no_pool = bool(
+        no_worktree_pool
+        or os.environ.get("FRACTALPUS_NO_WORKTREE_POOL", "").strip().lower() in _TRUTHY_ENV
+    )
 
-    targets: list[tuple[str, Path, bool]] = [
-        ("repo", eff_repo, True),
-        ("temp", eff_temp, True),
-    ]
+    targets: list[tuple[str, Path, bool]] = [("repo", eff_repo, True)]
+    if not eff_no_pool:
+        targets.append(("temp", eff_temp, True))
     for raw in extra_paths:
         if raw is None:
             continue
@@ -396,6 +400,8 @@ def enforce_disk_floor_gate(
                 "reclaimed_count": reclaimed_count,
                 "gc_retried": gc_retried,
                 "spill_target": spill_target,
+                "no_worktree_pool": eff_no_pool,
+                "temp_check_skipped": eff_no_pool,
             },
         )
 
@@ -424,6 +430,8 @@ def enforce_disk_floor_gate(
         "reclaimed_count": reclaimed_count,
         "gc_retried": gc_retried,
         "spill_target": spill_target,
+        "no_worktree_pool": eff_no_pool,
+        "temp_check_skipped": eff_no_pool,
     }
     if bypass:
         suffix = (

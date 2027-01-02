@@ -34,17 +34,17 @@ from fractalpus.federated_tablets_cells.capsule_export_ops import (
 from fractalpus.federated_tablets_cells.capsule_export_ops import (
     _load_tablet_export_cfg as _load_tablet_export_cfg,
 )
-from fractalpus.federated_tablets_cells.downstream_activation_gate import (
+from fractalpus.federated_tablets_cells.downstream_activation import (
     DownstreamActivationReceipt,
     verify_downstream_activation_gate,
 )
-from fractalpus.federated_tablets_cells.downstream_activation_gate import (
+from fractalpus.federated_tablets_cells.downstream_activation import (
     _detect_artifact_kind as _detect_artifact_kind,
 )
-from fractalpus.federated_tablets_cells.downstream_activation_gate import (
+from fractalpus.federated_tablets_cells.downstream_activation import (
     _replay_ast_witnesses_bounded as _replay_ast_witnesses_bounded,
 )
-from fractalpus.federated_tablets_cells.downstream_activation_gate import (
+from fractalpus.federated_tablets_cells.downstream_activation import (
     _verify_detached_signature_any_keyring as _verify_detached_signature_any_keyring,
 )
 from fractalpus.federated_tablets_cells.hygiene_and_integrity import (

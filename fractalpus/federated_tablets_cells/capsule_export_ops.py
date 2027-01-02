@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hmac
+import importlib
 import json
 import os
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -44,13 +46,25 @@ def _load_tablet_export_cfg(repo_root: Path | str | None = None) -> dict[str, An
     return merged
 
 
+def _get_facade() -> Any:
+    mod = sys.modules.get("fractalpus.federated_tablets")
+    if mod is not None:
+        return mod
+    try:
+        return importlib.import_module("fractalpus.federated_tablets")
+    except ImportError:
+        return None
+
+
 def assert_tablet_export_allowed(
     cfg: dict[str, Any] | None = None,
     *,
     repo_root: Path | str | None = None,
 ) -> None:
     """Fail closed unless federated_tablets.export_enabled is True and privacy.airgap_mode is not True."""
-    effective = cfg if cfg is not None else _load_tablet_export_cfg(repo_root)
+    facade = _get_facade()
+    loader = getattr(facade, "_load_tablet_export_cfg", _load_tablet_export_cfg) if facade is not None else _load_tablet_export_cfg
+    effective = cfg if cfg is not None else loader(repo_root)
     privacy = effective.get("privacy") if isinstance(effective.get("privacy"), dict) else {}
     if privacy.get("airgap_mode") is True:
         raise AirgapExportBlockedError(
@@ -75,7 +89,9 @@ def export_bundle(
     repo_root: Path | str | None = None,
 ) -> Path:
     """Validate, hygiene-scan, optionally sign, and write a bundle safely to disk."""
-    assert_tablet_export_allowed(cfg, repo_root=repo_root)
+    facade = _get_facade()
+    guard = getattr(facade, "assert_tablet_export_allowed", assert_tablet_export_allowed) if facade is not None else assert_tablet_export_allowed
+    guard(cfg, repo_root=repo_root)
     dest = Path(dest_path)
     if dest.is_symlink():
         raise IntegrityError("Refusing to export bundle to a symlink destination")
@@ -136,7 +152,9 @@ def export_proof_capsule(
         sign_proof_capsule,
     )
 
-    assert_tablet_export_allowed(cfg, repo_root=repo_root)
+    facade = _get_facade()
+    guard = getattr(facade, "assert_tablet_export_allowed", assert_tablet_export_allowed) if facade is not None else assert_tablet_export_allowed
+    guard(cfg, repo_root=repo_root)
     dest = Path(dest_path)
     if dest.is_symlink():
         raise IntegrityError("Refusing to export proof capsule to a symlink destination")

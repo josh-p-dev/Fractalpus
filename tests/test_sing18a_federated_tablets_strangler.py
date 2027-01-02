@@ -11,7 +11,7 @@ import fractalpus.federated_tablets as ft
 from fractalpus.federated_tablets_cells import (
     bundle_and_registry,
     capsule_export_ops,
-    downstream_activation_gate,
+    downstream_activation,
     hygiene_and_integrity,
 )
 
@@ -72,11 +72,11 @@ def test_facade_reexports_match_owning_cells() -> None:
     assert ft.run_web_asset_contract_capsule is capsule_export_ops.run_web_asset_contract_capsule
     assert ft.verify_bundle_merkle_inclusion is capsule_export_ops.verify_bundle_merkle_inclusion
 
-    assert ft.DownstreamActivationReceipt is downstream_activation_gate.DownstreamActivationReceipt
-    assert ft._detect_artifact_kind is downstream_activation_gate._detect_artifact_kind
-    assert ft._verify_detached_signature_any_keyring is downstream_activation_gate._verify_detached_signature_any_keyring
-    assert ft._replay_ast_witnesses_bounded is downstream_activation_gate._replay_ast_witnesses_bounded
-    assert ft.verify_downstream_activation_gate is downstream_activation_gate.verify_downstream_activation_gate
+    assert ft.DownstreamActivationReceipt is downstream_activation.DownstreamActivationReceipt
+    assert ft._detect_artifact_kind is downstream_activation._detect_artifact_kind
+    assert ft._verify_detached_signature_any_keyring is downstream_activation._verify_detached_signature_any_keyring
+    assert ft._replay_ast_witnesses_bounded is downstream_activation._replay_ast_witnesses_bounded
+    assert ft.verify_downstream_activation_gate is downstream_activation.verify_downstream_activation_gate
 
 
 def test_facade_line_count_under_ceiling() -> None:
@@ -93,7 +93,7 @@ def test_facade_line_count_under_ceiling() -> None:
         "fractalpus.federated_tablets_cells.hygiene_and_integrity",
         "fractalpus.federated_tablets_cells.bundle_and_registry",
         "fractalpus.federated_tablets_cells.capsule_export_ops",
-        "fractalpus.federated_tablets_cells.downstream_activation_gate",
+        "fractalpus.federated_tablets_cells.downstream_activation",
     ],
 )
 def test_isolated_import_no_cycles(module_name: str) -> None:
@@ -228,7 +228,7 @@ def test_export_airgap_gate_and_sync_roundtrip(tmp_path: Path) -> None:
     assert report.rejected_integrity == []
 
 
-def test_downstream_activation_gate_allows_valid_and_rejects_bad() -> None:
+def test_downstream_activation_allows_valid_and_rejects_bad() -> None:
     keyring = ft.PublisherKeyring({"pub-k1": b"activation-gate-key"})
     bundle = ft.FederatedBundle.create(
         artifact_type="eval_receipt",
@@ -261,3 +261,40 @@ def test_cli_self_test_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
     assert rc == 0
     out = capsys.readouterr().out
     assert "fractalpus.federated_tablets" in out
+
+
+def test_facade_override_intercepts_export_guard_and_config_loader(tmp_path: Path) -> None:
+    bundle = ft.FederatedBundle.create(
+        artifact_type="eval_receipt",
+        publisher_id="publisher-override",
+        reason="Facade override test",
+        created_utc="2027-01-01T00:00:00Z",
+        expiry_utc="2027-03-01T00:00:00Z",
+        payload=_sample_eval_payload(),
+    )
+    out_file = tmp_path / "override.json"
+
+    calls: list[str] = []
+    orig_guard = ft.assert_tablet_export_allowed
+    orig_loader = ft._load_tablet_export_cfg
+
+    def _custom_guard(cfg: dict[str, object] | None = None, *, repo_root: Path | str | None = None) -> None:
+        calls.append("guard")
+        orig_guard(cfg, repo_root=repo_root)
+
+    def _custom_loader(_repo_root: Path | str | None = None) -> dict[str, object]:
+        calls.append("loader")
+        return {"federated_tablets": {"export_enabled": True}}
+
+    ft.assert_tablet_export_allowed = _custom_guard  # type: ignore[assignment]
+    ft._load_tablet_export_cfg = _custom_loader  # type: ignore[assignment]
+    try:
+        dest = ft.export_bundle(bundle, out_file)
+        assert dest.is_file()
+    finally:
+        ft.assert_tablet_export_allowed = orig_guard
+        ft._load_tablet_export_cfg = orig_loader
+
+    assert "guard" in calls
+    assert "loader" in calls
+

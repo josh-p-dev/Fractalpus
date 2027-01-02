@@ -4,8 +4,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import hmac
+import importlib
 import json
 import os
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -309,6 +311,16 @@ def _load_source_data(
     raise IntegrityError(f"Unsupported bundle source type: {type(source).__name__}")
 
 
+def _get_facade() -> Any:
+    mod = sys.modules.get("fractalpus.federated_tablets")
+    if mod is not None:
+        return mod
+    try:
+        return importlib.import_module("fractalpus.federated_tablets")
+    except ImportError:
+        return None
+
+
 def _run_verifier(
     verifier: Callable[[FederatedBundle], VerificationResult],
     bundle: FederatedBundle,
@@ -417,14 +429,18 @@ class FederatedRegistry:
                 tier = "rejected_local_check"
                 witness: dict[str, Any] = {"error": "local_verifier_required", "passed": False}
             else:
-                tier, witness = _run_verifier(verifier, bundle)
+                facade = _get_facade()
+                runner = getattr(facade, "_run_verifier", _run_verifier) if facade is not None else _run_verifier
+                tier, witness = runner(verifier, bundle)
         elif bundle.artifact_type == "graveyard_scar":
             verifier = scar_verifier if scar_verifier is not None else self.scar_verifier
             if verifier is None:
                 tier = "locally_verified"
                 witness = {"passed": True, "failing_witness_present": True}
             else:
-                tier, witness = _run_verifier(verifier, bundle)
+                facade = _get_facade()
+                runner = getattr(facade, "_run_verifier", _run_verifier) if facade is not None else _run_verifier
+                tier, witness = runner(verifier, bundle)
         else:  # eval_receipt
             tier = "locally_verified"
             witness = {

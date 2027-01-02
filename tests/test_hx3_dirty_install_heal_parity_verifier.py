@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from fractalpus.upgrade_cells import dirty_install_healer
 from fractalpus.upgrade_cells.dirty_install_heal_parity_verifier import (
     _FORBIDDEN_ETA_KEYS,
     build_heal_receipt,
@@ -268,3 +269,73 @@ def test_receipt_determinism_tamper_detection_and_atomic_write(tmp_path: Path) -
 
     with pytest.raises(ValueError, match="invalid heal receipt"):
         write_heal_receipt_atomic(out_path, tampered)
+
+
+def test_dirty_install_healer_delegator_runs_live_parity_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    repo_root = tmp_path / "repo"
+    sp_dir = tmp_path / "site-packages"
+    plugins_dir = tmp_path / "plugins"
+    lock_tmp = tmp_path / "tmp"
+    receipt_path = tmp_path / "receipts" / "delegated_parity.json"
+    repo_root.mkdir()
+    sp_dir.mkdir()
+    plugins_dir.mkdir()
+    lock_tmp.mkdir()
+
+    auth_ver = "2.5.0"
+    (repo_root / "pyproject.toml").write_text(
+        f'[project]\nname = "fractalpus"\nversion = "{auth_ver}"\n',
+        encoding="utf-8",
+    )
+    _create_active_package(sp_dir, auth_ver)
+    active_dist = _create_dist_info(sp_dir, "fractalpus", auth_ver)
+    tp_dist, tp_mod = _create_third_party(sp_dir, "examplelib", "1.2.3")
+    stale_egg = sp_dir / "fractalpus-2.3.0-py3.11.egg-info"
+    stale_egg.mkdir()
+    debris = sp_dir / "~-ractalpus-2.4.0.dist-info"
+    debris.mkdir()
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("TEMP", str(lock_tmp))
+    monkeypatch.setenv("TMP", str(lock_tmp))
+    monkeypatch.setenv("TMPDIR", str(lock_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(lock_tmp))
+    monkeypatch.setattr(
+        dirty_install_healer,
+        "_default_list_mcp_processes",
+        list,
+    )
+    monkeypatch.setattr(
+        dirty_install_healer,
+        "scan_path_shadow_binaries",
+        lambda **_kw: {"ok": True, "shadows": [], "binaries": []},
+    )
+
+    result = dirty_install_healer.verify_dirty_install_heal_parity(
+        repo_root=repo_root,
+        site_packages_dirs=[sp_dir],
+        plugins_dir=plugins_dir,
+        authoritative_version=auth_ver,
+        run_doctor_check=False,
+        receipt_path=receipt_path,
+        timestamp_utc="2027-01-01T00:00:00Z",
+    )
+
+    assert "pre_scan" in result
+    assert "heal_result" in result
+    assert isinstance(result["receipt"], dict)
+    assert verify_heal_receipt(result["receipt"])["ok"] is True
+    assert str(active_dist).replace("\\", "/") in result["preserved_active_paths"]
+    assert str(tp_dist).replace("\\", "/") in result["preserved_third_party_paths"]
+    assert str(tp_mod).replace("\\", "/") in result["preserved_third_party_paths"]
+    assert receipt_path.is_file()
+    assert not stale_egg.exists()
+    assert not debris.exists()
+    assert result["ok"] is True
+    assert result["converged"] is True
+    _assert_no_eta_keys(result)

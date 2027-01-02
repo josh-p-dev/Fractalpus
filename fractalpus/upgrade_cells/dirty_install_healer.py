@@ -2461,6 +2461,36 @@ def heal_hollow_namespaces(
     )
 
 
+def verify_dirty_install_heal_parity(
+    *,
+    repo_root: Path | str,
+    site_packages_dirs: list[Path | str],
+    plugins_dir: Path | str | None = None,
+    authoritative_version: str = "",
+    run_doctor_check: bool = False,
+    receipt_path: Path | str | None = None,
+    timestamp_utc: str | None = None,
+    remove_fn: Callable[[Path], Any] | None = None,
+    move_fn: Callable[[Path, Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Run ``heal_dirty_install`` and verify parity with a SHA-384 receipt."""
+    from fractalpus.upgrade_cells.dirty_install_heal_parity_verifier import (
+        run_and_verify_dirty_install_heal,
+    )
+
+    return run_and_verify_dirty_install_heal(
+        repo_root=repo_root,
+        site_packages_dirs=site_packages_dirs,
+        plugins_dir=plugins_dir,
+        authoritative_version=authoritative_version,
+        run_doctor_check=run_doctor_check,
+        receipt_path=receipt_path,
+        timestamp_utc=timestamp_utc,
+        remove_fn=remove_fn,
+        move_fn=move_fn,
+    )
+
+
 __all__ = [
     "_HOLLOW_PROBE_SCRIPT",
     "_discover_path_executables",
@@ -2482,4 +2512,5 @@ __all__ = [
     "scan_path_shadow_binaries",
     "scan_site_packages_conflicts",
     "sweep_stale_tilde_temp_dirs",
+    "verify_dirty_install_heal_parity",
 ]

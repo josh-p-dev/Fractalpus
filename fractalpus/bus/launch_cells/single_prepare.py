@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.bus.launch_cells import route_cache_cell as _route_cache
 from fractalpus.bus.launch_cells.context_binding import compact_capability_hints_header
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -25,10 +26,19 @@ _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 
 _GH_BINDING_CACHE_TTL_S = 60.0
 _GH_BINDING_CACHE_LOCK = threading.Lock()
-_ROUTE_BUDGET_DEFAULT_S = 1.5
+_ROUTE_BUDGET_WINDOWS_DEFAULT_S = 5.0
+_ROUTE_BUDGET_POSIX_DEFAULT_S = 3.0
+_ROUTE_BUDGET_DEFAULT_S = (
+    _ROUTE_BUDGET_WINDOWS_DEFAULT_S
+    if sys.platform == "win32"
+    else _ROUTE_BUDGET_POSIX_DEFAULT_S
+)
 _ROUTE_MEMO_TTL_S = 60.0
 _ROUTE_MEMO_LOCK = threading.Lock()
-_ROUTE_MEMO_CACHE: dict[tuple[str, str, str, str], tuple[float, str, dict[str, Any] | None]] = {}
+_ROUTE_MEMO_CACHE: dict[
+    tuple[str, str, str, str, str, str],
+    tuple[float, str, dict[str, Any] | None],
+] = {}
 
 
 def _is_env_truthy(name: str) -> bool:
@@ -51,14 +61,19 @@ def _get_gh_binding_cache_ttl_s() -> float:
 
 
 def _get_route_budget_s() -> float:
+    default_s = (
+        _ROUTE_BUDGET_WINDOWS_DEFAULT_S
+        if sys.platform == "win32"
+        else _ROUTE_BUDGET_POSIX_DEFAULT_S
+    )
     raw = str(os.environ.get("FRACTALPUS_LAUNCH_ROUTE_BUDGET_S", "") or "").strip()
     if not raw:
-        return _ROUTE_BUDGET_DEFAULT_S
+        return default_s
     try:
         val = float(raw)
     except ValueError:
-        return _ROUTE_BUDGET_DEFAULT_S
-    return val if val > 0.0 else _ROUTE_BUDGET_DEFAULT_S
+        return default_s
+    return val if val > 0.0 else default_s
 
 
 def _resolve_gh_binding_cache_path(repo_root: pathlib.Path) -> pathlib.Path:
@@ -237,13 +252,18 @@ def _run_route_model_bounded(
     epic: str,
     disable_cache: bool,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Run ``lf._route_launch_model`` under a hard wall-clock budget with TTL memoization."""
+    """Run ``lf._route_launch_model`` under an OS-aware wall-clock budget with warm native cache."""
     use_memo = (not disable_cache) and (not explicit or explicit.lower() == "auto")
     cwd_norm = os.path.normcase(os.path.abspath(str(cwd))) if cwd is not None else ""
-    memo_key: tuple[str, str, str, str] | None = None
+    gear_key = "default"
+    binary_sha256 = ""
+    config_fp = "none"
+    memo_key: tuple[str, str, str, str, str, str] | None = None
     if use_memo:
         gear_key = _resolve_route_gear_key(cwd)
-        memo_key = (cwd_norm, norm_bus_lvl, pcp_role, gear_key)
+        binary_sha256 = _route_cache.resolve_active_binary_sha256(cwd)
+        config_fp = _route_cache.resolve_config_fingerprint(cwd)
+        memo_key = (cwd_norm, norm_bus_lvl, pcp_role, gear_key, binary_sha256, config_fp)
         now = time.time()
         with _ROUTE_MEMO_LOCK:
             hit = _ROUTE_MEMO_CACHE.get(memo_key)
@@ -251,6 +271,37 @@ def _run_route_model_bounded(
             ts, cached_model, cached_policy = hit
             if 0.0 <= (now - ts) < _ROUTE_MEMO_TTL_S and cached_model:
                 return cached_model, (copy.deepcopy(cached_policy) if isinstance(cached_policy, dict) else cached_policy)
+        disk_hit = _route_cache.load_cached_route_decision(
+            repo_root=cwd,
+            level=norm_bus_lvl,
+            role=pcp_role,
+            gear=gear_key,
+            binary_sha256=binary_sha256,
+            config_fingerprint=config_fp,
+        )
+        if disk_hit is not None:
+            cached_model, cached_policy = disk_hit
+            with _ROUTE_MEMO_LOCK:
+                _ROUTE_MEMO_CACHE[memo_key] = (
+                    time.time(),
+                    cached_model,
+                    copy.deepcopy(cached_policy),
+                )
+            sr = cached_policy.get("selection_receipt") if isinstance(cached_policy, dict) else None
+            _route_cache.append_routing_receipt(
+                cwd,
+                routing_engine="native",
+                level=norm_bus_lvl,
+                role=pcp_role,
+                model=cached_model,
+                gear=gear_key,
+                topology=str(sr.get("topology") or "") if isinstance(sr, dict) else "",
+                fallback_reason=None,
+                binary_sha256=binary_sha256,
+                cache_hit=True,
+                source="persistent_route_cache",
+            )
+            return cached_model, cached_policy
 
     budget_s = _get_route_budget_s()
     done_evt = threading.Event()
@@ -283,12 +334,25 @@ def _run_route_model_bounded(
     )
     worker.start()
     if not done_evt.wait(timeout=budget_s):
-        return _resolve_local_fallback_model(
+        fb_model, fb_policy = _resolve_local_fallback_model(
             norm_bus_lvl,
             cwd,
             reason="route_budget_exceeded",
             budget_s=budget_s,
         )
+        _route_cache.append_routing_receipt(
+            cwd,
+            routing_engine="python_fallback",
+            level=norm_bus_lvl,
+            role=pcp_role,
+            model=fb_model,
+            gear=gear_key,
+            fallback_reason="route_budget_exceeded",
+            binary_sha256=binary_sha256,
+            cache_hit=False,
+            source="single_prepare_timeout",
+        )
+        return fb_model, fb_policy
     if "exc" in outcome:
         raise outcome["exc"]
     model, policy = outcome["result"]
@@ -298,6 +362,18 @@ def _run_route_model_bounded(
                 time.time(),
                 model,
                 copy.deepcopy(policy) if isinstance(policy, dict) else policy,
+            )
+        # Strict honesty: persistent warm cache ONLY stores verified native decisions.
+        if _route_cache.is_verified_native_policy(policy):
+            _route_cache.store_cached_route_decision(
+                repo_root=cwd,
+                level=norm_bus_lvl,
+                role=pcp_role,
+                gear=gear_key,
+                binary_sha256=binary_sha256,
+                config_fingerprint=config_fp,
+                model=model,
+                policy=policy,
             )
     return model, policy
 

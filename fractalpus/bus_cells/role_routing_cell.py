@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import pathlib
 import re
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -148,6 +150,54 @@ def _normalize_wire_mesh_gear(gear: str | None) -> str:
     raw = gear.strip().lower() if isinstance(gear, str) else "cruise"
     raw = _WIRE_MESH_GEAR_ALIASES.get(raw, raw)
     return raw if raw in _VALID_WIRE_MESH_GEARS else "cruise"
+
+
+_ROUTING_RECEIPT_LOCK = threading.Lock()
+
+
+def emit_bus_routing_receipt(
+    repo_root: pathlib.Path | str | None,
+    *,
+    selection_receipt: Mapping[str, Any],
+    cache_hit: bool = False,
+    source: str = "role_routing_cell",
+) -> bool:
+    """Append honest routing telemetry to ``<repo_root>/.ops/bus_routing_receipts.jsonl``.
+
+    Matches the exact schema and path read by ``compounding_vitality_probe`` Loop 4
+    (``routing_engine`` in ``{"native", "python_fallback"}``).
+    """
+    if repo_root is None:
+        return False
+    raw_engine = str(selection_receipt.get("engine") or "").strip().lower()
+    norm_engine = "native" if raw_engine == "native" else "python_fallback"
+    now_iso = str(selection_receipt.get("created_utc") or datetime.now(timezone.utc).isoformat())
+    row = {
+        "schema_version": "1.0",
+        "ts_utc": now_iso,
+        "created_utc": now_iso,
+        "routing_engine": norm_engine,
+        "engine": norm_engine,
+        "level": str(selection_receipt.get("level") or "").strip().lower(),
+        "role": str(selection_receipt.get("role") or "").strip().lower(),
+        "model": str(selection_receipt.get("model") or "").strip(),
+        "gear": str(selection_receipt.get("gear") or "").strip().lower(),
+        "topology": str(selection_receipt.get("topology") or ""),
+        "fallback_reason": selection_receipt.get("fallback_reason"),
+        "binary_sha256": str(selection_receipt.get("binary_sha256") or "").strip().lower(),
+        "cache_hit": bool(cache_hit),
+        "source": str(source or "role_routing_cell"),
+    }
+    receipts_path = pathlib.Path(repo_root) / ".ops" / "bus_routing_receipts.jsonl"
+    line = json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
+    try:
+        with _ROUTING_RECEIPT_LOCK:
+            receipts_path.parent.mkdir(parents=True, exist_ok=True)
+            with receipts_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        return True
+    except OSError:
+        return False
 
 
 def _clamp_propensity(raw: Any, *, default: float = 1.0) -> float:
@@ -1144,6 +1194,14 @@ def route_model_for_role(
     }
     if eff_overlay_id:
         _LAST_DISPATCH_POLICY["overlay_id"] = eff_overlay_id
+
+    if emit_ledger and not is_explicit_pin and cwd is not None:
+        emit_bus_routing_receipt(
+            cwd,
+            selection_receipt=selection_receipt,
+            cache_hit=False,
+            source="role_routing_cell",
+        )
 
     return model
 

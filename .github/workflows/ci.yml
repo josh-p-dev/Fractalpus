@@ -308,6 +308,13 @@ jobs:
           python -B -m fractalpus.rsi.immutable_rails --self-check --json
           python -B -m fractalpus.rsi.immutable_rails --repo-root . --git-diff "${BASE_SHA}...${HEAD_SHA}" --mode all-pr --pr-labels "${PR_LABELS:-[]}" --json
 
+      - name: Run core selftests (PR and non-PR)
+        if: github.event_name != 'pull_request' || steps.scope.outputs.ci_path != 'docs_only'
+        run: |
+          set -euo pipefail
+          python -B scripts/gh_board.py --self-test
+          python -B hooks/guard_universal_safety.py --self-test
+
       - name: Install Fractalpus and dev dependencies (main/schedule/dispatch)
         if: github.event_name != 'pull_request'
         run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build ruff
@@ -326,8 +333,6 @@ jobs:
           PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json
           python -B scripts/check_release_parity.py --dry-run
           python -B scripts/org_bus.py --self-test
-          python -B scripts/gh_board.py --self-test
-          python -B hooks/guard_universal_safety.py --self-test
 
       - name: Run main/schedule/dispatch pytest suite
         if: github.event_name != 'pull_request'

@@ -487,7 +487,7 @@ def _emit_capability_telemetry(
             stage="invoked",
             capability_id=f"smartscript.{skill_id}",
             execution_id=exec_id,
-            provenance="live_execution" if tier_receipt.get("online") else "local_s0",
+            provenance="live_execution",
             metadata=meta,
             kind="smartscript",
         )
@@ -497,7 +497,7 @@ def _emit_capability_telemetry(
                 stage="effective",
                 capability_id=f"smartscript.{skill_id}",
                 execution_id=exec_id,
-                provenance="live_execution" if tier_receipt.get("online") else "local_s0",
+                provenance="live_execution",
                 metadata=meta,
                 kind="smartscript",
             )

@@ -98,7 +98,8 @@ def test_peer_review_explain_and_status_no_api_calls(tmp_path: Path, capsys) -> 
         )
         out_st = json.loads(capsys.readouterr().out)
         assert rc_st == 0
-        cc = out_st["providers"]["claude-code"]
+        assert "claude-code" not in out_st["providers"]
+        cc = out_st["providers"]["claude_code"]
         assert cc["enabled"] is False
         assert cc["available"] is True
         assert cc["binary_path"] == "/fake/claude"

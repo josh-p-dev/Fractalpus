@@ -327,3 +327,42 @@ def test_verify_receipt_rejects_tampering_and_malformed_fields() -> None:
     with pytest.raises(HookSandboxAttestationError) as exc_host_path:
         verify_hook_sandbox_receipt(injected, require_isolated=False)
     assert exc_host_path.value.error_code == "unsanitized_host_path"
+
+
+def test_live_enforcer_entrypoint_verify_sandbox_isolation_pqc(tmp_path: Path) -> None:
+    sandbox, outside, script = _make_sandbox(tmp_path)
+    (outside / "escape.txt").write_text("nope", encoding="utf-8")
+    policy = HookSandboxPolicy(allowed_roots=(str(sandbox),), timeout_seconds=10.0)
+    probe_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SAFE_HOOK_VAR": "present",
+        "OPENAI_API_KEY": "placeholder-openai-value",
+        "GITHUB_TOKEN": "placeholder-gh-value",
+    }
+
+    attestation = enforcer.verify_sandbox_isolation_pqc(
+        policy,
+        valid_command=(sys.executable, str(script)),
+        escape_probes=[
+            EscapeProbeCase(
+                name="traversal_via_live_helper",
+                command=(sys.executable, "../outside/escape.txt"),
+                expected_error_code=ERR_HOOK_PATH_OUTSIDE_ROOT,
+            ),
+            EscapeProbeCase(
+                name="shell_wrapper_via_live_helper",
+                command=("sh", "-c", "echo hi"),
+                expected_error_code=ERR_HOOK_SHELL_INJECTION,
+            ),
+        ],
+        cwd=sandbox,
+        probe_env=probe_env,
+        execute_valid_hook=True,
+        now=FIXED_NOW,
+    )
+
+    assert attestation.isolated is True
+    assert attestation.valid_hook_executed_ok is True
+    assert attestation.all_escapes_rejected is True
+    assert attestation.scrubbed_env_keys == ("GITHUB_TOKEN", "OPENAI_API_KEY")
+    assert verify_hook_sandbox_receipt(attestation.to_dict()) == attestation.to_dict()

@@ -58,6 +58,11 @@ DISALLOWED_STANDALONE_HOOKS: frozenset[str] = frozenset(
         "wire_lexicon_guard.py",
     }
 )
+CLI_HELPER_SCRIPTS: frozenset[str] = frozenset(
+    {
+        "channel_lint.py",
+    }
+)
 
 
 def _discover_non_private_hooks() -> list[str]:
@@ -339,7 +344,9 @@ def test_codex_hooks_json_static_schema_parity() -> None:
                     )
                     symbol_events["post"] = cmd
 
-    expected_codex_hooks = set(_discover_non_private_hooks()) - DISPATCHER_HOOKS - DELEGATED_HOOKS
+    expected_codex_hooks = (
+        set(_discover_non_private_hooks()) - DISPATCHER_HOOKS - DELEGATED_HOOKS - CLI_HELPER_SCRIPTS
+    )
     assert registered == expected_codex_hooks, (
         f"codex_hooks.json registered set mismatch.\n"
         f"  missing={sorted(expected_codex_hooks - registered)}\n"
@@ -417,7 +424,7 @@ def test_codex_run_hook_fails_closed_on_missing_guard_hook(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-_ALL_HOOKS_SORTED = _discover_non_private_hooks()
+_ALL_HOOKS_SORTED = [h for h in _discover_non_private_hooks() if h not in CLI_HELPER_SCRIPTS]
 
 
 @pytest.mark.parametrize("hook_name", _ALL_HOOKS_SORTED)

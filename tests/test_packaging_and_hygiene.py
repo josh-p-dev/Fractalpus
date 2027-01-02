@@ -664,12 +664,22 @@ def test_packaging_metadata_zero_deps_and_version_parity() -> None:
 def test_wheel_data_files_include_hooks_and_scripts() -> None:
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if _tomllib is not None:
-        data_files = _tomllib.loads(pyproject_text)["tool"]["setuptools"]["data-files"]
-        assert data_files.get("share/fractalpus/hooks") == ["hooks/*.py"]
-        assert data_files.get("share/fractalpus/scripts") == ["scripts/*.py"]
+        build_system = _tomllib.loads(pyproject_text)["build-system"]
+        assert build_system.get("build-backend") == "_build_backend"
+        assert build_system.get("backend-path") == ["fractalpus"]
     else:
-        assert '"share/fractalpus/hooks" = ["hooks/*.py"]' in pyproject_text
-        assert '"share/fractalpus/scripts" = ["scripts/*.py"]' in pyproject_text
+        assert 'build-backend = "_build_backend"' in pyproject_text
+        assert 'backend-path = ["fractalpus"]' in pyproject_text
+
+    from fractalpus import _build_backend
+
+    assert "hooks" in _build_backend.ROOT_DIRS
+    assert "scripts" in _build_backend.ROOT_DIRS
+    collected = {rel for rel, _ in _build_backend._iter_plugin_files(REPO_ROOT)}
+    for hook_path in (REPO_ROOT / "hooks").glob("*.py"):
+        assert f"hooks/{hook_path.name}" in collected, f"Missing hooks/{hook_path.name} in plugin bundle"
+    for script_path in (REPO_ROOT / "scripts").glob("*.py"):
+        assert f"scripts/{script_path.name}" in collected, f"Missing scripts/{script_path.name} in plugin bundle"
 
 
 def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
@@ -707,24 +717,14 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
         assert "fractalpus/_plugin_root/scripts/fractalpus_cli.py" in names
         license_bytes = (REPO_ROOT / "LICENSE").read_bytes()
         assert zf.read("fractalpus/_plugin_root/LICENSE") == license_bytes
-        legacy_licenses = [n for n in names if n.endswith(".data/data/share/fractalpus/LICENSE")]
-        assert len(legacy_licenses) == 1, legacy_licenses
-        assert zf.read(legacy_licenses[0]) == license_bytes
         mcp_config = (REPO_ROOT / "mcp_config.json").read_bytes()
         assert zf.read("fractalpus/_plugin_root/mcp_config.json") == mcp_config
-        assert zf.read(legacy_licenses[0].removesuffix("LICENSE") + "mcp_config.json") == mcp_config
+        legacy_data_files = [n for n in names if ".data/data/share/fractalpus/" in n]
+        assert legacy_data_files == [], f"Wheel leaks legacy data-files entries: {legacy_data_files}"
         for hook_name in expected_hooks:
             assert f"fractalpus/_plugin_root/hooks/{hook_name}" in names
-            assert any(
-                ".data/data/share/fractalpus/hooks/" in n and n.endswith(f"/{hook_name}")
-                for n in names
-            ), f"Missing share/fractalpus/hooks/{hook_name} in wheel"
         for script_name in expected_scripts:
             assert f"fractalpus/_plugin_root/scripts/{script_name}" in names
-            assert any(
-                ".data/data/share/fractalpus/scripts/" in n and n.endswith(f"/{script_name}")
-                for n in names
-            ), f"Missing share/fractalpus/scripts/{script_name} in wheel"
         colliding = [n for n in names if n.startswith(("scripts/", "hooks/"))]
         assert colliding == [], f"Wheel leaks top-level colliding packages: {colliding}"
 
@@ -992,134 +992,112 @@ def _fake_cli_emitting(payload: dict[str, object], rc: int = 0) -> object:
     )
 
 
-def test_upgrade_from_github_refreshes_ghost_hands_binaries_with_target_tag(
+def test_upgrade_from_github_reports_retired_legacy_installer_when_unbuilt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
-    from fractalpus.ghost_hands import binary_installer
 
-    _isolate_upgrade_env(tmp_path, monkeypatch)
-    calls: list[dict[str, object]] = []
-
-    def _fake_install(*, version: str | None = None, force: bool = False, **_kw: object) -> dict[str, object]:
-        calls.append({"version": version, "force": force})
-        return {"ok": True, "supported": True, "status": "installed", "tag": version}
-
+    repo, _plugins, _home = _isolate_upgrade_env(tmp_path, monkeypatch)
     monkeypatch.setattr(
         upgrade_cmd,
         "get_cli_module",
         lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
     )
-    monkeypatch.setattr(binary_installer, "resolve_platform_support", lambda: {"supported": True, "status": "supported"})
-    monkeypatch.setattr(binary_installer, "install_ghost_hands_binaries", _fake_install)
 
-    rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0"))
-    assert rc == 0
-    assert calls == [{"version": "v3.5.0", "force": True}]
-    out = json.loads(capsys.readouterr().out)
-    assert out["gh_binaries_refresh"] == "refreshed"
-    assert out["gh_binaries_tag"] == "v3.5.0"
-
-
-def test_upgrade_from_github_branch_ref_uses_installed_version_tag(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    from fractalpus.commands import upgrade_cmd
-    from fractalpus.ghost_hands import binary_installer
-
-    _isolate_upgrade_env(tmp_path, monkeypatch)
-    calls: list[dict[str, object]] = []
-
-    def _fake_install(*, version: str | None = None, force: bool = False, **_kw: object) -> dict[str, object]:
-        calls.append({"version": version, "force": force})
-        return {"ok": True, "supported": True, "status": "installed", "tag": version}
-
-    monkeypatch.setattr(
-        upgrade_cmd,
-        "get_cli_module",
-        lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
-    )
-    monkeypatch.setattr(binary_installer, "resolve_platform_support", lambda: {"supported": True, "status": "supported"})
-    monkeypatch.setattr(binary_installer, "install_ghost_hands_binaries", _fake_install)
-
-    rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="main"))
-    assert rc == 0
-    assert calls == [{"version": "v3.5.0", "force": True}]
-    out = json.loads(capsys.readouterr().out)
-    assert out["gh_binaries_refresh"] == "refreshed"
-    assert out["gh_binaries_tag"] == "v3.5.0"
-
-
-def test_upgrade_from_github_warns_offline_without_aborting(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    from fractalpus.commands import upgrade_cmd
-    from fractalpus.ghost_hands import binary_installer
-
-    _isolate_upgrade_env(tmp_path, monkeypatch)
-
-    def _boom(*, version: str | None = None, force: bool = False, **_kw: object) -> dict[str, object]:
-        raise binary_installer.BinaryInstallerError("network unreachable")
-
-    monkeypatch.setattr(
-        upgrade_cmd,
-        "get_cli_module",
-        lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
-    )
-    monkeypatch.setattr(binary_installer, "resolve_platform_support", lambda: {"supported": True, "status": "supported"})
-    monkeypatch.setattr(binary_installer, "install_ghost_hands_binaries", _boom)
-
-    rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0"))
+    rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", repo=str(repo)))
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["gh_binaries_refresh"] == "warn_offline_fallback"
-    assert "network unreachable" in out["gh_binaries_warning"]
+    assert out["gh_binaries_refresh"] == "skipped_legacy_installer_retired"
+    assert out["gh_cli_staged"] is False
+    assert out["gh_cli_status"] == "skipped_not_built"
 
 
-def test_upgrade_cul_refresh_skips_non_windows_and_flags(
+def test_upgrade_from_github_stages_built_local_ghost_hands_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
-    from fractalpus.ghost_hands import binary_installer
 
-    _isolate_upgrade_env(tmp_path, monkeypatch)
-    called = False
-
-    def _should_not_run(**_kw: object) -> dict[str, object]:
-        nonlocal called
-        called = True
-        return {"ok": True}
+    repo, _plugins, home = _isolate_upgrade_env(tmp_path, monkeypatch)
+    bin_name = "ghost-hands-cli.exe" if (sys.platform == "win32" or os.name == "nt") else "ghost-hands-cli"
+    built = repo / "crates" / "fractalpus-ghost-hands" / "target" / "release" / bin_name
+    built.parent.mkdir(parents=True, exist_ok=True)
+    built.write_bytes(b"synthetic-gh-cli")
 
     monkeypatch.setattr(
         upgrade_cmd,
         "get_cli_module",
         lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
     )
-    monkeypatch.setattr(
-        binary_installer,
-        "resolve_platform_support",
-        lambda: {"supported": False, "status": "unsupported_platform", "reason": "linux not supported"},
-    )
-    monkeypatch.setattr(binary_installer, "install_ghost_hands_binaries", _should_not_run)
 
-    # Non-Windows skips cleanly
-    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0")) == 0
-    assert json.loads(capsys.readouterr().out)["gh_binaries_refresh"] == "skipped_non_windows"
+    rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="main", repo=str(repo)))
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["gh_binaries_refresh"] == "staged_local"
+    assert out["gh_cli_staged"] is True
+    staged_target = home / ".local" / "bin" / bin_name
+    assert staged_target.is_file()
+    assert staged_target.read_bytes() == b"synthetic-gh-cli"
+    assert Path(out["gh_cli_target"]) == staged_target.resolve()
+
+
+def test_upgrade_from_github_warns_stage_failure_without_aborting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import upgrade_cmd
+
+    repo, _plugins, _home = _isolate_upgrade_env(tmp_path, monkeypatch)
+    bin_name = "ghost-hands-cli.exe" if (sys.platform == "win32" or os.name == "nt") else "ghost-hands-cli"
+    built = repo / "crates" / "fractalpus-ghost-hands" / "target" / "release" / bin_name
+    built.parent.mkdir(parents=True, exist_ok=True)
+    built.write_bytes(b"synthetic-gh-cli")
+
+    def _boom(_src: object, _dst: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(
+        upgrade_cmd,
+        "get_cli_module",
+        lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
+    )
+    monkeypatch.setattr(upgrade_cmd.shutil, "copy2", _boom)
+
+    rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", repo=str(repo)))
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["gh_binaries_refresh"] == "skipped_legacy_installer_retired"
+    assert out["gh_cli_staged"] is False
+    assert out["gh_cli_status"] == "warn_stage_failed"
+
+
+def test_upgrade_cul_refresh_skips_flags_and_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import upgrade_cmd
+
+    repo, _plugins, _home = _isolate_upgrade_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        upgrade_cmd,
+        "get_cli_module",
+        lambda: _fake_cli_emitting({"status": "upgraded", "installed_version": "3.5.0"}),
+    )
 
     # --skip-gh-binaries skips cleanly
-    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", skip_gh_binaries=True)) == 0
+    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", repo=str(repo), skip_gh_binaries=True)) == 0
+    assert json.loads(capsys.readouterr().out)["gh_binaries_refresh"] == "skipped_flag"
+
+    # --skip-native skips cleanly
+    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", repo=str(repo), skip_native=True)) == 0
     assert json.loads(capsys.readouterr().out)["gh_binaries_refresh"] == "skipped_flag"
 
     # --dry-run does not attempt refresh
-    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", dry_run=True)) == 0
+    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", repo=str(repo), dry_run=True)) == 0
     dry_out = json.loads(capsys.readouterr().out)
     assert "gh_binaries_refresh" not in dry_out
-    assert called is False

@@ -83,8 +83,15 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--repo-root",
+        "--repo",
+        dest="repo_root",
         default=".",
         help="Repository directory to onboard (default: current directory)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview onboarding receipt read-only without writing .ops/fractalpus.json",
     )
     parser.add_argument(
         "--non-interactive",
@@ -111,16 +118,116 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     return parser
 
 
+def _run_start_dry_run_receipt(
+    repo_root: str,
+    *,
+    non_interactive: bool,
+    skip_demo: bool,
+    as_json: bool,
+) -> dict[str, Any]:
+    """Build a read-only ``start`` receipt without creating or modifying files."""
+    import time
+    from pathlib import Path
+
+    from fractalpus.onboarding import wizard as _wiz
+
+    start_time = time.monotonic()
+    resolved_root = Path(repo_root).resolve()
+    plugin_root = _wiz._plugin_root()
+    warnings: list[str] = []
+
+    mode = "non_interactive" if (non_interactive or as_json) else "dry_run"
+    environment = _wiz.detect_environment(resolved_root)
+    capability_cards = _wiz.build_capability_cards(environment.get("tools", {}))
+    config_path = resolved_root / ".ops" / "fractalpus.json"
+    config_receipt: dict[str, Any] = {
+        "status": "dry_run",
+        "path": str(config_path),
+        "created": False,
+        "skipped": True,
+        "keys": [],
+    }
+    hooks_dir = plugin_root / "hooks"
+    hooks_receipt: dict[str, Any] = {
+        "ok": hooks_dir.is_dir(),
+        "plugin_root": str(plugin_root),
+        "passed": 0,
+        "total": 0,
+        "status": "dry_run" if hooks_dir.is_dir() else "missing_hooks_dir",
+        "skipped": True,
+    }
+    health_receipt = _wiz._lightweight_health_check(resolved_root, plugin_root)
+    if skip_demo:
+        demo_receipt: dict[str, Any] = {"skipped": True, "ok": True, "summary": None}
+    else:
+        try:
+            from fractalpus.demo_tour import format_demo_tour, run_demo_tour
+
+            report = run_demo_tour(resolved_root)
+            demo_receipt = {
+                "skipped": False,
+                "ok": True,
+                "schema": report.get("schema"),
+                "languages": report.get("stack_profile", {}).get("languages", []),
+                "test_runners": report.get("stack_profile", {}).get("test_runners", []),
+                "summary": format_demo_tour(report),
+            }
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            warnings.append(f"demo tour failed open: {type(exc).__name__}: {exc}")
+            demo_receipt = {
+                "skipped": False,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "summary": None,
+            }
+
+    elapsed_ms = int((time.monotonic() - start_time) * 1000)
+    return {
+        "schema_version": _wiz.SCHEMA_VERSION,
+        "ok": True,
+        "dry_run": True,
+        "offline": True,
+        "cost_usd": 0,
+        "mode": mode,
+        "repo_root": str(resolved_root),
+        "environment": environment,
+        "capability_cards": capability_cards,
+        "config": config_receipt,
+        "hooks": hooks_receipt,
+        "health": health_receipt,
+        "demo": demo_receipt,
+        "next_command": _wiz.DEFAULT_NEXT_COMMAND,
+        "cli_pointers": ["fractalpus status", "fractalpus doctor"],
+        "elapsed_ms": elapsed_ms,
+        "warnings": warnings,
+    }
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     from fractalpus.onboarding.wizard import format_wizard_receipt, run_start_wizard
 
-    receipt = run_start_wizard(
-        repo_root=getattr(args, "repo_root", "."),
-        non_interactive=bool(getattr(args, "non_interactive", False)),
-        skip_demo=bool(getattr(args, "skip_demo", False)),
-        force=bool(getattr(args, "force", False)),
-        as_json=bool(getattr(args, "as_json", False)),
-    )
+    repo_root = str(getattr(args, "repo_root", "."))
+    non_interactive = bool(getattr(args, "non_interactive", False))
+    skip_demo = bool(getattr(args, "skip_demo", False))
+    force = bool(getattr(args, "force", False))
+    as_json = bool(getattr(args, "as_json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    if dry_run:
+        receipt = _run_start_dry_run_receipt(
+            repo_root,
+            non_interactive=non_interactive,
+            skip_demo=skip_demo,
+            as_json=as_json,
+        )
+    else:
+        receipt = run_start_wizard(
+            repo_root=repo_root,
+            non_interactive=non_interactive,
+            skip_demo=skip_demo,
+            force=force,
+            as_json=as_json,
+        )
     dry_run_preview = _build_start_dry_run_preview(receipt)
     next_steps = _build_start_next_steps(receipt)
 

@@ -18,7 +18,9 @@ def _run_tool_version(*args: Any, **kwargs: Any) -> Any:
     cli = _get_loaded_cli_module()
     if cli is not None and callable(getattr(cli, "_run_tool_version", None)):
         return cli._run_tool_version(*args, **kwargs)
-    from fractalpus.commands.cli_cells.doctor_checks_cell import _run_tool_version as _cell_run_tool_version
+    from fractalpus.commands.cli_cells.doctor_checks_cell import (
+        _run_tool_version as _cell_run_tool_version,
+    )
 
     return _cell_run_tool_version(*args, **kwargs)
 
@@ -27,7 +29,9 @@ def _run_doctor_checks(*args: Any, **kwargs: Any) -> Any:
     cli = _get_loaded_cli_module()
     if cli is not None and callable(getattr(cli, "_run_doctor_checks", None)):
         return cli._run_doctor_checks(*args, **kwargs)
-    from fractalpus.commands.cli_cells.doctor_checks_cell import _run_doctor_checks as _cell_run_doctor_checks
+    from fractalpus.commands.cli_cells.doctor_checks_cell import (
+        _run_doctor_checks as _cell_run_doctor_checks,
+    )
 
     return _cell_run_doctor_checks(*args, **kwargs)
 
@@ -36,7 +40,9 @@ def _default_plugins_dir() -> Any:
     cli = _get_loaded_cli_module()
     if cli is not None and callable(getattr(cli, "_default_plugins_parent_dir", None)):
         return cli._default_plugins_parent_dir()
-    from fractalpus.commands.cli_cells._install_helpers import _default_plugins_parent_dir
+    from fractalpus.commands.cli_cells._install_helpers import (
+        _default_plugins_parent_dir,
+    )
 
     return _default_plugins_parent_dir()
 
@@ -49,6 +55,70 @@ _LEGACY_TO_V2_OVERLAP: dict[str, tuple[str, ...]] = {
     ".ops/MISSION.json": ("ops.state_files",),
     ".ops/CURRENT.md": ("ops.state_files",),
 }
+
+
+def _run_doctor_probes_concurrent(
+    probes: list[tuple[str, Any]],
+    *,
+    sequential: bool = False,
+    timeout_s: float | None = None,
+) -> tuple[dict[str, Any], dict[str, BaseException], dict[str, float]]:
+    """Run independent read-only doctor probes concurrently with deterministic key order.
+
+    Concurrency is governed strictly by the number of independent probes
+    (``len(probes)``) with zero invented caps. When ``sequential`` is True,
+    probes run in order on the calling thread.
+    """
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    results: dict[str, Any] = {}
+    errors: dict[str, BaseException] = {}
+    timings: dict[str, float] = {}
+
+    if not probes:
+        return results, errors, timings
+
+    if sequential or len(probes) == 1:
+        for name, fn in probes:
+            t0 = time.perf_counter()
+            try:
+                results[name] = fn()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+            finally:
+                timings[name] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return results, errors, timings
+
+    def _run_timed(fn: Any) -> tuple[Any, float]:
+        t0 = time.perf_counter()
+        try:
+            return fn(), round((time.perf_counter() - t0) * 1000.0, 3)
+        except BaseException as exc:
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
+            exc._probe_elapsed_ms = elapsed  # type: ignore[attr-defined]
+            raise
+
+    pool = ThreadPoolExecutor(max_workers=len(probes))
+    timed_out_any = False
+    deadline = (time.monotonic() + float(timeout_s)) if timeout_s is not None else None
+    try:
+        submitted = [(name, pool.submit(_run_timed, fn)) for name, fn in probes]
+        for name, fut in submitted:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                value, elapsed_ms = fut.result(timeout=remaining)
+                results[name] = value
+                timings[name] = elapsed_ms
+            except TimeoutError:
+                timed_out_any = True
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+                timings[name] = float(getattr(exc, "_probe_elapsed_ms", 0.0))
+    finally:
+        pool.shutdown(wait=not timed_out_any, cancel_futures=timed_out_any)
+
+    return results, errors, timings
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -168,13 +238,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if cli is not None and callable(getattr(cli, "_run_doctor_checks", None)):
         run_legacy_checks = cli._run_doctor_checks
     else:
-        from fractalpus.commands.cli_cells.doctor_checks_cell import _run_doctor_checks as _cell_run_doctor_checks
+        from fractalpus.commands.cli_cells.doctor_checks_cell import (
+            _run_doctor_checks as _cell_run_doctor_checks,
+        )
 
         run_legacy_checks = _cell_run_doctor_checks
     all_mode = bool(getattr(args, "all", False))
     if not fix_mode:
         import os
-        import threading
 
         env_total_timeout = os.environ.get("FRACTALPUS_DOCTOR_TOTAL_TIMEOUT_S")
         if all_mode:
@@ -201,47 +272,34 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             # keeping a bounded fail-closed ceiling.
             os.environ["FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S"] = "30.0" if all_mode else "15.0"
 
-        box: dict[str, Any] = {}
-        errs: dict[str, BaseException] = {}
-        timings: dict[str, float] = {}
+        def _run_v3() -> Any:
+            return doctor_mod.run_doctor(
+                repo_dir,
+                fix=False,
+                dry_run=False,
+                yes=yes_mode,
+                strict=strict_mode,
+                verify_live=verify_live,
+                plugins_dir=resolved_plugins_dir,
+                verbose=verbose_mode,
+            )
 
-        def _run_v3() -> None:
-            t0 = time.perf_counter()
-            try:
-                box["v3"] = doctor_mod.run_doctor(
-                    repo_dir,
-                    fix=False,
-                    dry_run=False,
-                    yes=yes_mode,
-                    strict=strict_mode,
-                    verify_live=verify_live,
-                    plugins_dir=resolved_plugins_dir,
-                    verbose=verbose_mode,
-                )
-            except BaseException as exc:  # noqa: BLE001
-                errs["v3"] = exc
-            finally:
-                timings["v3"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        def _run_leg() -> Any:
+            from contextlib import nullcontext
 
-        def _run_leg() -> None:
-            t0 = time.perf_counter()
-            try:
-                from contextlib import nullcontext
-                from fractalpus.commands.cli_cells._doctor_checks_extra import _prefetch_checks
+            from fractalpus.commands.cli_cells._doctor_checks_extra import (
+                _prefetch_checks,
+            )
 
-                # The two independent probes can overlap Git and capability
-                # discovery. --all retains its serial execution contract.
-                prefetch = nullcontext({}) if all_mode else _prefetch_checks(repo_dir)
-                with prefetch as durations:
-                    legacy = run_legacy_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
-                    for row in legacy.get("checks", []):
-                        if row.get("name") in durations:
-                            row["duration_ms"] = durations[row["name"]]
-                    box["leg"] = legacy
-            except BaseException as exc:  # noqa: BLE001
-                errs["leg"] = exc
-            finally:
-                timings["leg"] = round((time.perf_counter() - t0) * 1000.0, 3)
+            # The two independent probes can overlap Git and capability
+            # discovery. --all retains its serial execution contract.
+            prefetch = nullcontext({}) if all_mode else _prefetch_checks(repo_dir)
+            with prefetch as durations:
+                legacy = run_legacy_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
+                for row in legacy.get("checks", []):
+                    if row.get("name") in durations:
+                        row["duration_ms"] = durations[row["name"]]
+                return legacy
 
         try:
             # Pre-import config_loader on the main thread before fanning out
@@ -250,20 +308,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 import fractalpus.config_loader  # noqa: F401
             except ImportError:
                 pass
-            if all_mode or (os.cpu_count() or 2) <= 2:
-                # Run v3 and legacy sequentially in --all mode and on low-core
-                # hosts (e.g., 2-vCPU CI runners) to eliminate concurrent cold
-                # importlib/GIL starvation and Windows teardown races.
-                _run_v3()
-                _run_leg()
-            else:
-                t_v3 = threading.Thread(target=_run_v3, daemon=True)
-                t_leg = threading.Thread(target=_run_leg, daemon=True)
-                t_v3.start()
-                t_leg.start()
-                deadline = time.monotonic() + float(total_timeout_s or 30.0)
-                t_v3.join(timeout=max(0.0, deadline - time.monotonic()))
-                t_leg.join(timeout=max(0.0, deadline - time.monotonic()))
+            # Run v3 and legacy sequentially in --all mode and on low-core
+            # hosts (e.g., 2-vCPU CI runners) to eliminate concurrent cold
+            # importlib/GIL starvation and Windows teardown races.
+            run_sequential = all_mode or (os.cpu_count() or 2) <= 2
+            box, errs, timings = _run_doctor_probes_concurrent(
+                [("v3", _run_v3), ("leg", _run_leg)],
+                sequential=run_sequential,
+                timeout_s=None if all_mode else float(total_timeout_s or 30.0),
+            )
         finally:
             if not had_check_timeout:
                 os.environ.pop("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S", None)
@@ -447,7 +500,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         text = json.dumps(result, indent=2)
     else:
         lines = [
-            f"[{str(c.get('status', 'INFO')).upper():4s}] {str(c.get('name', '')):22s} - {str(c.get('detail', ''))}"
+            f"[{str(c.get('status', 'INFO')).upper():4s}] {c.get('name', '')!s:22s} - {c.get('detail', '')!s}"
             for c in checks
             if isinstance(c, dict)
         ]

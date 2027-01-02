@@ -33,6 +33,14 @@ def _add_json_flag(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_explain_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--explain",
+        action="store_true",
+        help="Show a human-readable step preview without mutating disk.",
+    )
+
+
 def register_parser(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> argparse.ArgumentParser:
@@ -72,6 +80,7 @@ def register_parser(
         action="store_true",
         help="Include ungraduated SmartScripts in the exported bundle.",
     )
+    _add_explain_flag(export_parser)
     _add_json_flag(export_parser)
     export_parser.set_defaults(func=cmd_smartscript_compound)
 
@@ -89,6 +98,7 @@ def register_parser(
         action="store_true",
         help="Skip sanitization leak scanning during bundle verification.",
     )
+    _add_explain_flag(verify_parser)
     _add_json_flag(verify_parser)
     verify_parser.set_defaults(func=cmd_smartscript_compound)
 
@@ -111,6 +121,7 @@ def register_parser(
         default=None,
         help="Optional override path for the target SmartScript store directory.",
     )
+    _add_explain_flag(import_parser)
     _add_json_flag(import_parser)
     import_parser.set_defaults(func=cmd_smartscript_compound)
 
@@ -143,6 +154,7 @@ def register_parser(
         action="store_true",
         help="Include ungraduated SmartScripts in the compounding run.",
     )
+    _add_explain_flag(run_parser)
     _add_json_flag(run_parser)
     run_parser.set_defaults(func=cmd_smartscript_compound)
 
@@ -184,6 +196,39 @@ def _emit_error(as_json: bool, exc: BaseException, action: str | None = None) ->
     return 1
 
 
+def _format_explain(action: str, args: argparse.Namespace) -> str:
+    if action == "export":
+        steps = [
+            f"Resolve source repo {args.source_repo!r} (store_dir={args.store_dir or 'default'})",
+            f"Select SmartScripts (include_ungraduated={bool(args.include_ungraduated)})",
+            "Sanitize secrets and host-specific paths from exported entries",
+            f"Write compounding bundle JSON to {args.output or 'default output path'}",
+        ]
+    elif action == "verify":
+        steps = [
+            f"Load compounding bundle JSON from {args.bundle!r}",
+            "Verify bundle SHA-256 integrity seal",
+            f"Sanitization leak scan: {'skipped' if args.no_sanitization_check else 'enabled'}",
+        ]
+    elif action == "import":
+        steps = [
+            f"Load and verify compounding bundle JSON from {args.bundle!r}",
+            f"Resolve target repo {args.target_repo!r} (store_dir={args.store_dir or 'default'})",
+            "Import verified SmartScripts into target store without overwriting existing seals",
+        ]
+    else:
+        steps = [
+            f"Export sanitized compounding bundle from {args.source_repo!r} (include_ungraduated={bool(args.include_ungraduated)})",
+            f"Verify bundle integrity and sanitization ({args.bundle or 'temporary bundle path'})",
+            f"Import verified SmartScripts into target repo {args.target_repo!r}",
+            f"Write compounding run report to {args.report or 'default report path'}",
+        ]
+    lines = [f"Explain: smartscript-compound {action} (preview only, no disk mutation)"]
+    for idx, step in enumerate(steps, start=1):
+        lines.append(f"  {idx}. {step}")
+    return "\n".join(lines)
+
+
 def cmd_smartscript_compound(args: argparse.Namespace) -> int:
     """Dispatch ``smartscript-compound`` subcommands."""
     action = getattr(args, "compound_action", None)
@@ -208,6 +253,10 @@ def cmd_smartscript_compound(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
         return 1
+
+    if bool(getattr(args, "explain", False)) and not as_json and action in {"export", "verify", "import", "run"}:
+        print(_format_explain(action, args))
+        return 0
 
     try:
         if action == "export":

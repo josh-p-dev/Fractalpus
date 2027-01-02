@@ -13,6 +13,7 @@ Gen-3 subcommands (``hunt``, ``consent``, ``compose``, ``promote``).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -501,6 +502,7 @@ def _cmd_exec_composition(argv: list[str]) -> int:
     parser.add_argument("--input", action="append", default=[], metavar="K=V", help="Initial input key=value pair.")
     parser.add_argument("--repo-root", default=None, help="Target repository root.")
     parser.add_argument("--dry-run", action="store_true", help="Preview composition without executing side effects.")
+    parser.add_argument("--explain", action="store_true", help="Show a human-readable step preview without executing.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
@@ -510,6 +512,23 @@ def _cmd_exec_composition(argv: list[str]) -> int:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         _emit({"ok": False, "error": str(exc)}, as_json=bool(args.json), summary=f"error: {exc}")
         return 1
+
+    if bool(args.explain) and not bool(args.json):
+        nodes = spec.get("nodes", []) if isinstance(spec, dict) else []
+        node_count = len(nodes) if isinstance(nodes, list) else 0
+        plan_id = str(spec.get("plan_id") or spec.get("id") or "inline") if isinstance(spec, dict) else "inline"
+        print(
+            "\n".join(
+                [
+                    f"Explain: smartscripts exec-composition (plan={plan_id})",
+                    f"  1. Load composition spec with {node_count} node(s)",
+                    f"  2. Initial inputs: {json.dumps(init_inputs, sort_keys=True, default=str)}",
+                    f"  3. Execution mode: {'dry-run (no side effects)' if args.dry_run else 'live'}",
+                    f"  4. Execute DAG under repo root {_resolve_repo_root(args.repo_root)!s}",
+                ]
+            )
+        )
+        return 0
 
     from fractalpus.smartscripts.composer_runtime import execute_composition
 
@@ -871,16 +890,52 @@ def _pack_stem(pack_path: Path) -> str:
     return pack_path.stem
 
 
+_BUNDLED_CACHE_SCHEMA_VERSION = "1.0"
+
+
+def _bundled_packs_digest(roots: list[Path]) -> str:
+    entries: list[list[Any]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pack_path in sorted(root.rglob("*.smartscript.json")):
+            if not pack_path.is_file():
+                continue
+            try:
+                st = pack_path.stat()
+            except OSError:
+                continue
+            entries.append([str(pack_path), st.st_size, st.st_mtime_ns])
+    canonical = json.dumps(entries, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha384(canonical.encode("utf-8")).hexdigest()
+
+
 def discover_bundled_smartscript_packs(
     *,
     sandbox: str | Path | None = None,
     search_roots: list[Path] | None = None,
+    cache_path: Path | str | None = None,
 ) -> dict[str, Path]:
     roots = (
         search_roots
         if search_roots is not None
         else _bundled_pack_search_roots(sandbox=sandbox)
     )
+    digest = _bundled_packs_digest(roots)
+    if cache_path is not None:
+        cpath = Path(cache_path)
+        try:
+            cached_data = json.loads(cpath.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            cached_data = None
+        if (
+            isinstance(cached_data, dict)
+            and cached_data.get("schema_version") == _BUNDLED_CACHE_SCHEMA_VERSION
+            and cached_data.get("digest") == digest
+            and isinstance(cached_data.get("packs"), dict)
+        ):
+            return {str(k): Path(v) for k, v in cached_data["packs"].items()}
+
     packs: dict[str, Path] = {}
     for root in roots:
         if not root.is_dir():
@@ -900,6 +955,25 @@ def discover_bundled_smartscript_packs(
                 packs[canonical_id] = pack_path
             if stem and stem != canonical_id and stem not in packs:
                 packs[stem] = pack_path
+
+    if cache_path is not None:
+        cpath = Path(cache_path)
+        try:
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            cpath.write_text(
+                json.dumps(
+                    {
+                        "schema_version": _BUNDLED_CACHE_SCHEMA_VERSION,
+                        "digest": digest,
+                        "packs": {k: str(v) for k, v in packs.items()},
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
     return packs
 
 
@@ -937,6 +1011,7 @@ def _cmd_inspect_with_bundled_fallback(argv: list[str]) -> int:
     parser.add_argument("--store-dir", default=None)
     parser.add_argument("--sandbox", default=None)
     parser.add_argument("--version", type=int, default=None)
+    parser.add_argument("--explain", action="store_true")
     parser.add_argument("--json", action="store_true")
     try:
         args, unknown = parser.parse_known_args(argv)
@@ -953,6 +1028,19 @@ def _cmd_inspect_with_bundled_fallback(argv: list[str]) -> int:
         resolved_store_dir = str(Path(args.sandbox) / ".ops" / "smartscripts")
     else:
         resolved_store_dir = _DEFAULT_STORE_DIR
+
+    if bool(args.explain) and not bool(args.json):
+        print(
+            "\n".join(
+                [
+                    f"Explain: smartscripts inspect {skill_id}",
+                    f"  1. Check SmartScript store at {resolved_store_dir}",
+                    "  2. If missing, fall back to bundled *.smartscript.json packs (sha384-keyed discovery)",
+                    "  3. Emit manifest metadata and integrity verification status",
+                ]
+            )
+        )
+        return 0
 
     from fractalpus.smartscripts.runtime import SmartScriptStore
 
@@ -1032,6 +1120,7 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--auto-heal", action="store_true")
     parser.add_argument("--allow-synthetic", action="store_true")
+    parser.add_argument("--explain", action="store_true")
     parser.add_argument("--json", action="store_true")
     try:
         args, unknown = parser.parse_known_args(argv)
@@ -1048,6 +1137,20 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
         resolved_store_dir = str(Path(args.sandbox) / ".ops" / "smartscripts")
     else:
         resolved_store_dir = _DEFAULT_STORE_DIR
+
+    if bool(args.explain) and not bool(args.json):
+        print(
+            "\n".join(
+                [
+                    f"Explain: smartscripts run {skill_id}",
+                    f"  1. Check SmartScript store at {resolved_store_dir}",
+                    "  2. If missing, resolve via ops pack or bundled *.smartscript.json pack",
+                    f"  3. Execution mode: {'dry-run (no side effects)' if args.dry_run else 'live'} (auto_heal={bool(args.auto_heal)})",
+                    "  4. Execute skill and emit receipt",
+                ]
+            )
+        )
+        return 0
 
     from fractalpus.smartscripts.runtime import SmartScriptRuntime, SmartScriptStore
 

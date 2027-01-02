@@ -6,12 +6,107 @@ Sterile Import Gate: all internal library imports are kept lazy inside handlers.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+
+_CATALOG_CACHE_SCHEMA_VERSION = "1.0"
+_DEFAULT_CATALOG_CACHE_REL = Path(".ops") / "cache" / "smartscript_catalog_cache.json"
+
+
+def _default_catalog_cache_path() -> Path:
+    override = os.environ.get("FRACTALPUS_CATALOG_CACHE_PATH", "").strip()
+    if override:
+        return Path(override)
+    return _DEFAULT_CATALOG_CACHE_REL
+
+
+def _sha384_digest(payload: Any) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha384(canonical.encode("utf-8")).hexdigest()
+
+
+def load_catalog_cache(
+    expected_digest: str,
+    *,
+    cache_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Load a SHA-384-keyed catalog summary from disk, failing open to ``None``."""
+    path = Path(cache_path) if cache_path is not None else _default_catalog_cache_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema_version") != _CATALOG_CACHE_SCHEMA_VERSION:
+        return None
+    if data.get("digest") != expected_digest:
+        return None
+    summary = data.get("summary")
+    if not isinstance(summary, dict):
+        return None
+    return summary
+
+
+def save_catalog_cache(
+    digest: str,
+    summary: dict[str, Any],
+    *,
+    cache_path: Path | str | None = None,
+) -> bool:
+    """Persist a SHA-384-keyed catalog summary to disk, failing open on I/O errors."""
+    path = Path(cache_path) if cache_path is not None else _default_catalog_cache_path()
+    payload = {
+        "schema_version": _CATALOG_CACHE_SCHEMA_VERSION,
+        "digest": digest,
+        "summary": summary,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def _default_catalog_summary(packs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "count": len(packs),
+        "pack_ids": sorted(str(p.get("id", "")) for p in packs if p.get("id")),
+        "categories": sorted({str(p.get("category", "")) for p in packs if p.get("category")}),
+    }
+
+
+def summarize_catalog_cached(
+    packs: Sequence[dict[str, Any]],
+    *,
+    compute_fn: Callable[[Sequence[dict[str, Any]]], dict[str, Any]] | None = None,
+    cache_path: Path | str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Return ``(summary, cache_hit)`` using SHA-384 content-addressed caching."""
+    digest = _sha384_digest(packs)
+    cached = load_catalog_cache(digest, cache_path=cache_path)
+    if cached is not None:
+        return cached, True
+    builder = compute_fn if compute_fn is not None else _default_catalog_summary
+    summary = builder(packs)
+    save_catalog_cache(digest, summary, cache_path=cache_path)
+    return summary, False
+
+
+def _format_explain_steps(title: str, steps: Sequence[str]) -> str:
+    lines = [f"Explain: {title}"]
+    for idx, step in enumerate(steps, start=1):
+        lines.append(f"  {idx}. {step}")
+    return "\n".join(lines)
 
 
 def _parse_typed_value(raw: str) -> Any:
@@ -59,6 +154,19 @@ def _cmd_list(args: argparse.Namespace) -> int:
     from fractalpus.smartscripts.library import discover_library_packs
 
     packs = discover_library_packs(category=args.category, tag=args.tag)
+    if bool(getattr(args, "explain", False)) and not bool(args.json):
+        summary, cache_hit = summarize_catalog_cached(packs)
+        text = _format_explain_steps(
+            "fractalpus catalog list",
+            [
+                f"Filters: category={args.category or 'any'}, tag={args.tag or 'any'}",
+                f"Lookup source: catalog summary cache ({'hit' if cache_hit else 'miss'}, sha384)",
+                f"Matched {summary.get('count', len(packs))} pack(s) across {len(summary.get('categories', []))} category/ies",
+                "Emit pack ID, category, cost tier, and description",
+            ],
+        )
+        print(text)
+        return 0
     lines = [
         f"{p['id']} [{p['category']}] ({p['cost_tier']}) - {p['description']}"
         for p in packs
@@ -72,6 +180,19 @@ def _cmd_search(args: argparse.Namespace) -> int:
     from fractalpus.smartscripts.library import discover_library_packs
 
     packs = discover_library_packs(query=args.query)
+    if bool(getattr(args, "explain", False)) and not bool(args.json):
+        summary, cache_hit = summarize_catalog_cached(packs)
+        text = _format_explain_steps(
+            "fractalpus catalog search",
+            [
+                f"Query: {args.query!r} (case-insensitive substring match)",
+                f"Lookup source: catalog summary cache ({'hit' if cache_hit else 'miss'}, sha384)",
+                f"Matched {summary.get('count', len(packs))} pack(s)",
+                "Emit matching pack IDs, categories, and descriptions",
+            ],
+        )
+        print(text)
+        return 0
     lines = [
         f"{p['id']} [{p['category']}] - {p['description']}"
         for p in packs
@@ -88,6 +209,17 @@ def _cmd_search(args: argparse.Namespace) -> int:
 def _cmd_inspect(args: argparse.Namespace) -> int:
     from fractalpus.smartscripts.library import inspect_library_pack
 
+    if bool(getattr(args, "explain", False)) and not bool(args.json):
+        text = _format_explain_steps(
+            f"fractalpus catalog inspect {args.pack_id}",
+            [
+                f"Resolve pack ID {args.pack_id!r} in the SmartScript library registry",
+                "Verify entrypoint availability and construct example CLI invocation",
+                "Emit pack metadata (id, name, category, description, entrypoint)",
+            ],
+        )
+        print(text)
+        return 0
     try:
         spec = inspect_library_pack(args.pack_id)
     except KeyError as exc:
@@ -105,6 +237,23 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    if bool(getattr(args, "explain", False)) and not bool(args.json):
+        try:
+            inputs = _parse_inputs(args.input, args.input_json)
+        except (ValueError, json.JSONDecodeError) as exc:
+            _emit({"ok": False, "pack_id": args.pack_id, "error": str(exc)}, as_json=False, text=f"error: {exc}")
+            return 1
+        text = _format_explain_steps(
+            f"fractalpus catalog run {args.pack_id}",
+            [
+                f"Target repository root: {args.repo_root}",
+                f"Parsed inputs: {json.dumps(inputs, sort_keys=True, default=str)}",
+                f"Execution mode: {'dry-run (no side effects)' if args.dry_run else 'live'}",
+                "Dispatch library pack entrypoint and emit receipt",
+            ],
+        )
+        print(text)
+        return 0
     from fractalpus.smartscripts.library import run_library_pack
 
     try:
@@ -173,16 +322,19 @@ def register_parser(
     p_list = sub.add_parser("list", help="List discovered SmartScript packs.")
     p_list.add_argument("--category", default=None, help="Filter by category.")
     p_list.add_argument("--tag", default=None, help="Filter by tag.")
+    p_list.add_argument("--explain", action="store_true", help="Show a human-readable step preview in text mode.")
     p_list.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_list.set_defaults(catalog_handler=_cmd_list)
 
     p_search = sub.add_parser("search", help="Search SmartScript packs by substring query.")
     p_search.add_argument("query", help="Case-insensitive search query.")
+    p_search.add_argument("--explain", action="store_true", help="Show a human-readable step preview in text mode.")
     p_search.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_search.set_defaults(catalog_handler=_cmd_search)
 
     p_inspect = sub.add_parser("inspect", help="Inspect a SmartScript pack.")
     p_inspect.add_argument("pack_id", help="Pack ID to inspect.")
+    p_inspect.add_argument("--explain", action="store_true", help="Show a human-readable step preview in text mode.")
     p_inspect.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_inspect.set_defaults(catalog_handler=_cmd_inspect)
 
@@ -192,6 +344,7 @@ def register_parser(
     p_run.add_argument("--input", action="append", default=[], metavar="K=V", help="Input key=value pair.")
     p_run.add_argument("--input-json", default=None, help="JSON object of inputs.")
     p_run.add_argument("--dry-run", action="store_true", help="Preview execution without side effects.")
+    p_run.add_argument("--explain", action="store_true", help="Show a human-readable step preview without running.")
     p_run.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_run.set_defaults(catalog_handler=_cmd_run)
 

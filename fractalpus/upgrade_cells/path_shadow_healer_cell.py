@@ -722,6 +722,64 @@ def heal_hollow_namespaces(
     }
 
 
+def _sha384_receipt(payload: dict[str, Any]) -> str:
+    """Return a deterministic lowercase hex SHA-384 digest over canonical JSON."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha384(canonical.encode("utf-8")).hexdigest()
+
+
+def repair_shadowed_binaries(
+    *,
+    path_env: str | None = None,
+    active_binary: Path | str | None = None,
+    active_version: str | None = None,
+    active_sha384: str | None = None,
+    binary_names: tuple[str, ...] | None = None,
+    quarantine_dir: Path | str | None = None,
+    dry_run: bool = False,
+    include_identical: bool = False,
+    probe_versions: bool = True,
+    version_probe_fn: Callable[[Path], str | None] | None = None,
+    move_fn: Callable[[str | Path, str | Path], Any] | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Idempotently quarantine stale shadowed binaries while preserving active installs.
+
+    Wraps :func:`quarantine_shadow_binaries` and attaches a deterministic SHA-384
+    ``receipt_sha384`` over the canonical repair outcome.
+    """
+    res = quarantine_shadow_binaries(
+        path_env=path_env,
+        active_binary=active_binary,
+        active_version=active_version,
+        active_sha384=active_sha384,
+        binary_names=binary_names,
+        quarantine_dir=quarantine_dir,
+        dry_run=dry_run,
+        include_identical=include_identical,
+        probe_versions=probe_versions,
+        version_probe_fn=version_probe_fn,
+        move_fn=move_fn,
+        timeout_s=timeout_s,
+    )
+    repaired_count = len(res["quarantined"])
+    canonical_payload = {
+        "action": "repair_shadowed_binaries",
+        "ok": bool(res["ok"]),
+        "healed": bool(res["healed"]),
+        "dry_run": bool(res["dry_run"]),
+        "repaired_count": repaired_count,
+        "quarantined_sources": sorted(str(q["source"]) for q in res["quarantined"]),
+        "stale_count": len(res["stale_shadows"]),
+        "errors": list(res["errors"]),
+    }
+    return {
+        **res,
+        "repaired_count": repaired_count,
+        "receipt_sha384": _sha384_receipt(canonical_payload),
+    }
+
+
 __all__ = [
     "_HOLLOW_PROBE_SCRIPT",
     "_discover_path_executables",
@@ -732,5 +790,6 @@ __all__ = [
     "heal_hollow_namespaces",
     "probe_hollow_namespaces",
     "quarantine_shadow_binaries",
+    "repair_shadowed_binaries",
     "scan_path_shadow_binaries",
 ]

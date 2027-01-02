@@ -659,6 +659,204 @@ def reentrant_plugin_lock(live_plugin: Path, *, timeout_s: float = 30.0):
                 pass
 
 
+def _sha384_receipt(payload: dict[str, Any]) -> str:
+    """Return a deterministic lowercase hex SHA-384 digest over canonical JSON."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha384(canonical.encode("utf-8")).hexdigest()
+
+
+def repair_broken_python_shims(
+    shim_paths: list[Path | str] | None = None,
+    *,
+    target_python: str | Path | None = None,
+    hooks_json_paths: list[Path | str] | None = None,
+    dry_run: bool = False,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Detect and idempotently regenerate broken multi-Python shims and hook paths.
+
+    Supports Windows (``.cmd``/``.bat`` wrappers) and POSIX (``#!`` shebang scripts)
+    plus ``hooks.json`` Python executable stamping. Emits a deterministic SHA-384
+    ``receipt_sha384`` over the canonical repair outcome.
+    """
+    _ = platform_name
+    raw_exe = str(target_python if target_python is not None else sys.executable).strip()
+    if len(raw_exe) >= 2 and raw_exe[0] == raw_exe[-1] and raw_exe[0] in ('"', "'"):
+        raw_exe = raw_exe[1:-1].strip()
+    if not raw_exe:
+        raise ValueError("target_python must be non-empty")
+
+    results: list[dict[str, Any]] = []
+    repaired_count = 0
+    unchanged_count = 0
+    errors: list[str] = []
+
+    for raw_shim in shim_paths or []:
+        shim = Path(raw_shim)
+        rec: dict[str, Any] = {
+            "kind": "shim",
+            "path": str(shim),
+            "status": "unchanged",
+            "changed": False,
+        }
+        if not shim.is_file():
+            rec["status"] = "missing"
+            results.append(rec)
+            continue
+        try:
+            content = shim.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            rec["status"] = "error"
+            rec["error"] = f"{type(exc).__name__}: {exc}"
+            errors.append(f"shim_read_failed:{shim}:{exc}")
+            results.append(rec)
+            continue
+
+        suffix = shim.suffix.lower()
+        new_content: str | None = None
+
+        if suffix in (".cmd", ".bat"):
+            expected_cmd = f'@echo off\r\n"{raw_exe}" -m fractalpus %*\r\n'
+            # Check if the wrapper already points to target_python.
+            norm_expected = f'"{raw_exe}"'.lower()
+            norm_content = content.lower()
+            if norm_expected in norm_content and "-m fractalpus" in norm_content:
+                unchanged_count += 1
+                results.append(rec)
+                continue
+            new_content = expected_cmd
+        else:
+            lines = content.splitlines(keepends=True)
+            first_line = lines[0] if lines else ""
+            expected_shebang = f"#!{raw_exe}\n"
+            if first_line.startswith("#!"):
+                current_shebang = first_line[2:].strip()
+                if current_shebang == raw_exe:
+                    unchanged_count += 1
+                    results.append(rec)
+                    continue
+                body = "".join(lines[1:])
+                new_content = expected_shebang + body
+            else:
+                new_content = expected_shebang + content
+
+        if new_content is not None and new_content != content:
+            rec["changed"] = True
+            repaired_count += 1
+            if dry_run:
+                rec["status"] = "would_repair"
+            else:
+                try:
+                    atomic_write_bytes(
+                        shim,
+                        new_content.encode("utf-8"),
+                        make_executable=suffix not in (".cmd", ".bat"),
+                    )
+                    rec["status"] = "repaired"
+                except OSError as exc:
+                    rec["status"] = "error"
+                    rec["changed"] = False
+                    repaired_count -= 1
+                    errors.append(f"shim_write_failed:{shim}:{exc}")
+        else:
+            unchanged_count += 1
+        results.append(rec)
+
+    for raw_hooks in hooks_json_paths or []:
+        hooks_path = Path(raw_hooks)
+        rec = {
+            "kind": "hooks_json",
+            "path": str(hooks_path),
+            "status": "unchanged",
+            "changed": False,
+        }
+        if not hooks_path.is_file():
+            rec["status"] = "missing"
+            results.append(rec)
+            continue
+        if dry_run:
+            try:
+                data = json.loads(hooks_path.read_text(encoding="utf-8-sig"))
+                quoted_exe = quote_hook_python_exe(raw_exe)
+                would_stamp = False
+
+                def _check_item(item: Any, q_exe: str) -> bool:
+                    if not isinstance(item, dict):
+                        return False
+                    cmd = item.get("command")
+                    if isinstance(cmd, str):
+                        _, ch = rewrite_hook_command_python(cmd, q_exe)
+                        if ch:
+                            return True
+                    nested = item.get("hooks")
+                    if isinstance(nested, list):
+                        return any(_check_item(sub, q_exe) for sub in nested)
+                    return False
+
+                if isinstance(data, dict):
+                    for entry in data.values():
+                        if not isinstance(entry, dict):
+                            continue
+                        for val in entry.values():
+                            if isinstance(val, list) and any(
+                                _check_item(it, quoted_exe) for it in val
+                            ):
+                                would_stamp = True
+                if would_stamp:
+                    rec["status"] = "would_repair"
+                    rec["changed"] = True
+                    repaired_count += 1
+                else:
+                    unchanged_count += 1
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                rec["status"] = "error"
+                errors.append(f"hooks_read_failed:{hooks_path}:{exc}")
+            results.append(rec)
+            continue
+
+        stamped = stamp_installed_hooks_json_python(hooks_path, python_exe=raw_exe)
+        if not stamped.get("ok"):
+            rec["status"] = "error"
+            errors.append(f"hooks_stamp_failed:{hooks_path}:{stamped.get('error')}")
+        elif stamped.get("changed"):
+            rec["status"] = "repaired"
+            rec["changed"] = True
+            repaired_count += 1
+        else:
+            unchanged_count += 1
+        results.append(rec)
+
+    ok = len(errors) == 0
+    canonical_payload = {
+        "action": "repair_broken_python_shims",
+        "ok": ok,
+        "dry_run": bool(dry_run),
+        "target_python": raw_exe,
+        "repaired_count": repaired_count,
+        "unchanged_count": unchanged_count,
+        "results": [
+            {
+                "kind": r["kind"],
+                "path": r["path"],
+                "status": r["status"],
+                "changed": r["changed"],
+            }
+            for r in results
+        ],
+        "errors": errors,
+    }
+    return {
+        "ok": ok,
+        "dry_run": bool(dry_run),
+        "target_python": raw_exe,
+        "repaired_count": repaired_count,
+        "unchanged_count": unchanged_count,
+        "results": results,
+        "errors": errors,
+        "receipt_sha384": _sha384_receipt(canonical_payload),
+    }
+
+
 # Backwards-compatible private aliases
 _copy_file_durable = copy_file_durable
 _atomic_write_bytes = atomic_write_bytes
@@ -688,6 +886,7 @@ __all__ = [
     "read_lock_holder",
     "reentrant_plugin_lock",
     "release_single_flight_upgrade_mutex",
+    "repair_broken_python_shims",
     "rewrite_hook_command_python",
     "self_upgrade_single_flight_lock",
     "single_flight_upgrade_mutex",

@@ -136,89 +136,154 @@ def _bootstrap_org_bus_cells() -> tuple[Any, Any]:
 
 _BUS_MOD, _BUS_CELLS_MOD = _bootstrap_org_bus_cells()
 
-# Re-export core shared helpers, optional dependency handles, and constants.
+# Re-export core shared helpers and constants (without triggering _deps lazily).
 from fractalpus.bus_cells._shared import *  # noqa: E402,F401,F403
-from fractalpus.bus_cells._shared import (  # noqa: E402
-    BusUserError,
-    config_loader,
-    gh_board,
-    graveyard_graph,
-    org_bus_supervisor,
-    pcp_engine,
-)
 
-# Re-export sibling board & supervisor symbols preserved on the org_bus namespace.
-from graveyard_graph import (  # noqa: E402,F401
-    BLACKBOARD_TYPED_SCHEMAS,
-    LEGACY_BLACKBOARD_KINDS,
-    TYPED_BLACKBOARD_KINDS,
-    VALID_BLACKBOARD_KINDS,
-    VALID_BLACKBOARD_STATUSES,
-    VALID_GRAVEYARD_TRUST_TIERS,
-    _BLACKBOARD_SEQ_LOCK,
-    _assert_within_dir,
-    _atomic_write_text,
-    _blackboard_sort_key,
-    _canonical_path,
-    _find_blackboard_entry_file,
-    _has_graveyard_receipt,
-    _next_blackboard_stamp,
-    _parse_iso_utc,
-    _sanitize_scope_segment,
-    _strip_win_extended_prefix,
-    _utc_now_iso,
-    _validate_blackboard_payload,
-    _validate_blackboard_primitive,
-    blackboard_clear,
-    blackboard_read,
-    blackboard_supersede,
-    cmd_board_clear,
-    cmd_board_post,
-    cmd_board_read,
-    format_scars_for_launch,
-    query_active_scars,
-    record_graveyard_scar,
-    resolve_blackboard_dir,
-    resolve_graveyard_path,
-    supersede_graveyard_scar,
-)
-from org_bus_supervisor import (  # noqa: E402,F401
-    _DEAD_CONV_STATES,
-    _STEPS_REASON_RE,
-    _TELEMETRY_BOOL_KEYS,
-    _TELEMETRY_INT_KEYS,
-    _add_telemetry_cli_args,
-    _aggregate_child_telemetry,
-    _build_manifest_entry_from_card,
-    _collect_deduped_card_paths,
-    _extract_telemetry_overrides,
-    _extract_valid_telemetry,
-    _format_rebind_notice,
-    _has_recent_brain_or_swarm_activity,
-    _is_finite_num,
-    _is_live_conv_state,
-    _merge_telemetry,
-    _norm_dedup_path_key,
-    _parse_optional_bool,
-    _read_json_dict_quiet,
-    _safe_cid,
-    load_pcp_telemetry,
-    render_shift_handoff_md,
-    update_current_md,
-)
+# Optional dependency handles resolved lazily via PEP 562 __getattr__.
+_LAZY_SHARED_DEPS: frozenset[str] = frozenset({
+    "BusUserError",
+    "config_loader",
+    "gh_board",
+    "graveyard_graph",
+    "org_bus_supervisor",
+    "pcp_engine",
+})
 
-# Zero-edit compat mirrors for tests monkeypatching org_bus._BLACKBOARD_* / blackboard_supersede.
-_BLACKBOARD_LAST_NS = graveyard_graph._BLACKBOARD_LAST_NS
-_BLACKBOARD_SEQ = graveyard_graph._BLACKBOARD_SEQ
+# Sibling board & supervisor symbols preserved on the org_bus namespace lazily.
+_LAZY_GRAVEYARD_EXPORTS: frozenset[str] = frozenset({
+    "BLACKBOARD_TYPED_SCHEMAS",
+    "LEGACY_BLACKBOARD_KINDS",
+    "TYPED_BLACKBOARD_KINDS",
+    "VALID_BLACKBOARD_KINDS",
+    "VALID_BLACKBOARD_STATUSES",
+    "VALID_GRAVEYARD_TRUST_TIERS",
+    "_BLACKBOARD_LAST_NS",
+    "_BLACKBOARD_SEQ",
+    "_BLACKBOARD_SEQ_LOCK",
+    "_assert_within_dir",
+    "_atomic_write_text",
+    "_blackboard_sort_key",
+    "_canonical_path",
+    "_find_blackboard_entry_file",
+    "_has_graveyard_receipt",
+    "_next_blackboard_stamp",
+    "_parse_iso_utc",
+    "_sanitize_scope_segment",
+    "_strip_win_extended_prefix",
+    "_utc_now_iso",
+    "_validate_blackboard_payload",
+    "_validate_blackboard_primitive",
+    "blackboard_clear",
+    "blackboard_read",
+    "blackboard_supersede",
+    "cmd_board_clear",
+    "cmd_board_post",
+    "cmd_board_read",
+    "format_scars_for_launch",
+    "query_active_scars",
+    "record_graveyard_scar",
+    "resolve_blackboard_dir",
+    "resolve_graveyard_path",
+    "supersede_graveyard_scar",
+})
+
+_LAZY_SUPERVISOR_EXPORTS: frozenset[str] = frozenset({
+    "_DEAD_CONV_STATES",
+    "_STEPS_REASON_RE",
+    "_TELEMETRY_BOOL_KEYS",
+    "_TELEMETRY_INT_KEYS",
+    "_add_telemetry_cli_args",
+    "_aggregate_child_telemetry",
+    "_build_manifest_entry_from_card",
+    "_collect_deduped_card_paths",
+    "_extract_telemetry_overrides",
+    "_extract_valid_telemetry",
+    "_format_rebind_notice",
+    "_has_recent_brain_or_swarm_activity",
+    "_is_finite_num",
+    "_is_live_conv_state",
+    "_merge_telemetry",
+    "_norm_dedup_path_key",
+    "_parse_optional_bool",
+    "_read_json_dict_quiet",
+    "_safe_cid",
+    "load_pcp_telemetry",
+    "render_shift_handoff_md",
+    "update_current_md",
+})
+
+# Extracted cellular bus functions resolved lazily via PEP 562 __getattr__.
+_LAZY_BUS_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "_enforce_prelaunch_disk_guard": ("fractalpus.bus.launch", "_enforce_prelaunch_disk_guard"),
+    "cmd_launch": ("fractalpus.bus.launch", "cmd_launch"),
+    "cmd_launch_one": ("fractalpus.bus.launch", "cmd_launch_one"),
+    "_launch": ("fractalpus.bus.launch", None),
+    "_prepend_context": (
+        "fractalpus.bus_cells.conversation_create_cell",
+        "prepend_preserving_leading_slash_command",
+    ),
+    "_parse_leading_slash_command": (
+        "fractalpus.slash_command_format",
+        "parse_leading_slash_command",
+    ),
+    "cmd_inbox": ("fractalpus.bus.rebind", "cmd_inbox"),
+    "cmd_rebind": ("fractalpus.bus.rebind", "cmd_rebind"),
+    "cmd_send": ("fractalpus.bus.rebind", "cmd_send"),
+    "rebind_children": ("fractalpus.bus.rebind", "rebind_children"),
+    "_run_post_retire_hooks": ("fractalpus.bus.retire", "_run_post_retire_hooks"),
+    "cmd_close_wave": ("fractalpus.bus.retire", "cmd_close_wave"),
+    "cmd_retire": ("fractalpus.bus.retire", "cmd_retire"),
+    "cmd_rotate": ("fractalpus.bus.retire", "cmd_rotate"),
+    "cmd_rotate_shift": ("fractalpus.bus.retire", "cmd_rotate_shift"),
+    "_build_status_tree": ("fractalpus.bus.status", "_build_status_tree"),
+    "_load_and_merge_manifests": ("fractalpus.bus.status", "_load_and_merge_manifests"),
+    "_load_shift_cards_map": ("fractalpus.bus.status", "_load_shift_cards_map"),
+    "cmd_blind_excerpt": ("fractalpus.bus.status", "cmd_blind_excerpt"),
+    "cmd_metrics": ("fractalpus.bus.status", "cmd_metrics"),
+    "cmd_prune_cards": ("fractalpus.bus.status", "cmd_prune_cards"),
+    "cmd_status": ("fractalpus.bus.status", "cmd_status"),
+    "_watch_parent_cid": ("fractalpus.bus.watch", "_watch_parent_cid"),
+    "cmd_watch": ("fractalpus.bus.watch", "cmd_watch"),
+    "audit_worktrees": ("fractalpus.bus.worktrees", "audit_worktrees"),
+    "classify_worktrees": ("fractalpus.bus.worktrees", "classify_worktrees"),
+    "cmd_audit_worktrees": ("fractalpus.bus.worktrees", "cmd_audit_worktrees"),
+}
+
+
+def _ensure_launch_context_hook(launch_mod: Any) -> None:
+    """Attach ``_format_launch_context`` onto ``fractalpus.bus.launch`` once loaded."""
+    prepend_fn = importlib.import_module(
+        "fractalpus.bus_cells.conversation_create_cell"
+    ).prepend_preserving_leading_slash_command
+    if getattr(launch_mod, "prepend_preserving_leading_slash_command", None) is prepend_fn:
+        launch_mod.prepend_preserving_leading_slash_command = _format_launch_context
 
 
 def __getattr__(name: str) -> Any:
-    """PEP 562 lazy dispatch into ``fractalpus.bus_cells``."""
+    """PEP 562 lazy dispatch for optional deps, sibling helpers, bus commands, and ``bus_cells``."""
+    if name in _LAZY_SHARED_DEPS:
+        return importlib.import_module("fractalpus.bus_cells._shared").__getattr__(name)
+    if name in _LAZY_GRAVEYARD_EXPORTS:
+        import graveyard_graph as _gg
+        return getattr(_gg, name)
+    if name in _LAZY_SUPERVISOR_EXPORTS:
+        import org_bus_supervisor as _obs
+        return getattr(_obs, name)
+    if name in _LAZY_BUS_EXPORTS:
+        mod_name, attr_name = _LAZY_BUS_EXPORTS[name]
+        mod = importlib.import_module(mod_name)
+        if mod_name == "fractalpus.bus.launch":
+            _ensure_launch_context_hook(mod)
+        return mod if attr_name is None else getattr(mod, attr_name)
     return _BUS_CELLS_MOD.resolve_symbol(name)
 
 
 def __dir__() -> list[str]:
     names = set(globals().keys())
+    names.update(_LAZY_SHARED_DEPS)
+    names.update(_LAZY_GRAVEYARD_EXPORTS)
+    names.update(_LAZY_SUPERVISOR_EXPORTS)
+    names.update(_LAZY_BUS_EXPORTS.keys())
     names.update(_BUS_CELLS_MOD.list_exported_symbols())
     return sorted(names)
 
@@ -259,7 +324,9 @@ def main() -> int:
     _BUS_CELLS_MOD.register_all_bus_cell_commands(sub, org_bus_mod=self_mod)
 
     args = ap.parse_args()
-    if getattr(args, "cmd", None) == "watch" or getattr(args, "func", None) is cmd_watch:
+    if getattr(args, "cmd", None) == "watch" or (
+        "cmd_watch" in globals() and getattr(args, "func", None) is globals()["cmd_watch"]
+    ):
         has_m = bool(getattr(args, "manifest", None))
         has_r = bool(getattr(args, "registry_json", None))
         if has_m and has_r:
@@ -291,88 +358,44 @@ def main() -> int:
             flush=True,
         )
         return 1
-    except BusUserError as exc:
-        print(
-            json.dumps({
-                "ok": False,
-                "error": str(exc),
-                "error_type": type(exc).__name__,
-                "hint": getattr(exc, "hint", ""),
-            }),
-            file=sys.stderr,
-            flush=True,
-        )
-        return int(getattr(exc, "exit_code", 2) or 2)
+    except Exception as exc:
+        if type(exc).__name__ == "BusUserError":
+            print(
+                json.dumps({
+                    "ok": False,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "hint": getattr(exc, "hint", ""),
+                }),
+                file=sys.stderr,
+                flush=True,
+            )
+            return int(getattr(exc, "exit_code", 2) or 2)
+        raise
     finally:
         _BUS_MOD.set_org_bus_module(prev_bus_mod)
         _BUS_CELLS_MOD.set_org_bus_module(prev_cells_mod)
 
 
-# Re-export extracted cellular bus functions from fractalpus.bus.*
-from fractalpus.bus.launch import (  # noqa: E402,F401
-    _enforce_prelaunch_disk_guard,
-    cmd_launch,
-    cmd_launch_one,
-)
-from fractalpus.bus import launch as _launch  # noqa: E402
-from fractalpus.bus_cells.conversation_create_cell import (  # noqa: E402
-    prepend_preserving_leading_slash_command as _prepend_context,
-)
-from fractalpus.slash_command_format import (  # noqa: E402
-    parse_leading_slash_command as _parse_leading_slash_command,
-)
-from fractalpus.bus.rebind import (  # noqa: E402,F401
-    cmd_inbox,
-    cmd_rebind,
-    cmd_send,
-    rebind_children,
-)
-from fractalpus.bus.retire import (  # noqa: E402,F401
-    _run_post_retire_hooks,
-    cmd_close_wave,
-    cmd_retire,
-    cmd_rotate,
-    cmd_rotate_shift,
-)
-from fractalpus.bus.status import (  # noqa: E402,F401
-    _build_status_tree,
-    _load_and_merge_manifests,
-    _load_shift_cards_map,
-    cmd_blind_excerpt,
-    cmd_metrics,
-    cmd_prune_cards,
-    cmd_status,
-)
-from fractalpus.bus.watch import (  # noqa: E402,F401
-    _watch_parent_cid,
-    cmd_watch,
-)
-from fractalpus.bus.worktrees import (  # noqa: E402,F401
-    audit_worktrees,
-    classify_worktrees,
-    cmd_audit_worktrees,
-)
-
-
 def _format_launch_context(prefix: str, body: str) -> str:
     """Keep a [swarm](slashCommand;swarm) (or legacy /swarm) brief intact and put dispatch context before its closeout."""
+    parse_fn = importlib.import_module("fractalpus.slash_command_format").parse_leading_slash_command
+    launch_mod = importlib.import_module("fractalpus.bus.launch")
+    prepend_fn = importlib.import_module(
+        "fractalpus.bus_cells.conversation_create_cell"
+    ).prepend_preserving_leading_slash_command
     first_line, sep, _rest = body.partition("\n")
-    cmd_name, remainder = _parse_leading_slash_command(first_line)
+    cmd_name, remainder = parse_fn(first_line)
     if (
         sep
         and cmd_name == "swarm"
         and not remainder.strip()
         and prefix.startswith("## Pre-Dispatch Binding\n")
     ):
-        brief, marker, closeout = body.rpartition(_launch._PUSH_CLOSEOUT_MARKER)
+        brief, marker, closeout = body.rpartition(launch_mod._PUSH_CLOSEOUT_MARKER)
         if marker:
             return f"{brief.rstrip()}\n\n{prefix}\n\n{marker}{closeout}"
-    return _prepend_context(prefix, body)
-
-
-# Format before launch hashes the prompt, leaving the shared slash helper untouched.
-if _launch.prepend_preserving_leading_slash_command is _prepend_context:
-    _launch.prepend_preserving_leading_slash_command = _format_launch_context
+    return prepend_fn(prefix, body)
 
 if __name__ == "__main__":
     raise SystemExit(main())

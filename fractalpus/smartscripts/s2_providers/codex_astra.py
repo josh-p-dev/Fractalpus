@@ -75,6 +75,16 @@ def _portable_script_path(cwd: Path) -> Path:
     return cwd / "scripts" / "invoke_astra_portable.py"
 
 
+def _wrap_windows_cmd_shim(argv: list[str], *, platform: str | None = None) -> list[str]:
+    if not argv:
+        return argv
+    plat = sys.platform if platform is None else platform
+    if plat == "win32" and argv[0].lower().endswith((".cmd", ".bat")):
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        return [comspec, "/d", "/s", "/c", *argv]
+    return argv
+
+
 @register_s2_provider
 class CodexAstraProvider(MultimodalS2Provider):
     """Multimodal S2 provider backed by Codex CLI / Astra (text, image, video)."""
@@ -110,25 +120,26 @@ class CodexAstraProvider(MultimodalS2Provider):
         self,
         *,
         model: str,
-        prompt: str,
+        prompt: str = "",
         request: MultimodalS2Request,
         out_path: Path,
         cwd: Path,
     ) -> list[str]:
+        del prompt  # Prompts are always transported via UTF-8 stdin, never argv.
         codex_bin = shutil.which("codex")
         if codex_bin is not None:
             cmd: list[str] = [codex_bin, "exec", "-m", model, "-s", "read-only"]
             for att in request.attachments:
                 cmd.extend(["-i", str(att.path)])
-            cmd.extend(["-o", str(out_path), prompt])
-            return cmd
+            cmd.extend(["-o", str(out_path), "-"])
+            return _wrap_windows_cmd_shim(cmd)
 
         portable = _portable_script_path(cwd)
         if portable.is_file():
             cmd = [sys.executable, str(portable), "-m", model, "-s", "read-only"]
             for att in request.attachments:
                 cmd.extend(["-i", str(att.path)])
-            cmd.extend(["-o", str(out_path), prompt])
+            cmd.extend(["-o", str(out_path), "--prompt-stdin"])
             return cmd
 
         raise S2ProviderUnavailableError(
@@ -190,22 +201,32 @@ class CodexAstraProvider(MultimodalS2Provider):
                     cwd=cwd,
                 )
                 proc: subprocess.Popen[str] | None = None
+                has_stdin_payload = bool(prompt and prompt.strip())
                 try:
                     iso_kwargs = isolated_subprocess_popen_kwargs()
                     iso_flags = int(iso_kwargs.pop("creationflags", 0) or 0)
                     proc = subprocess.Popen(
                         cmd,
                         cwd=str(cwd),
+                        stdin=subprocess.PIPE if has_stdin_payload else subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         shell=False,
                         **iso_kwargs,
                         **windows_silent_subprocess_kwargs(iso_flags),
                     )
-                    stdout, stderr = proc.communicate(
-                        timeout=float(request.timeout_s)
-                    )
+                    if has_stdin_payload:
+                        stdout, stderr = proc.communicate(
+                            input=prompt,
+                            timeout=float(request.timeout_s),
+                        )
+                    else:
+                        stdout, stderr = proc.communicate(
+                            timeout=float(request.timeout_s),
+                        )
                 except subprocess.TimeoutExpired as exc:
                     if proc is not None:
                         kill_process_tree(proc)

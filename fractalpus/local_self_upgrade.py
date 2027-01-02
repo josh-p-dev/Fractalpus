@@ -811,14 +811,32 @@ def run_local_self_upgrade(
                             return bool(post_swap_verifier(candidate_path))
                         return True
 
+                    def _call_activate() -> str | None:
+                        import inspect
+
+                        try:
+                            params = inspect.signature(activate_staged_plugin).parameters
+                        except (TypeError, ValueError):
+                            params = {}
+                        if "verify_live_before_swap" in params:
+                            return activate_staged_plugin(
+                                staged,
+                                live_plugin,
+                                _verify_for_swap,
+                                verify_live_before_swap=False,
+                            )
+                        return activate_staged_plugin(staged, live_plugin, _verify_for_swap)
+
                     try:
-                        _run_stage_with_timeout(
+                        swap_strategy = _run_stage_with_timeout(
                             "swap",
-                            lambda: activate_staged_plugin(staged, live_plugin, _verify_for_swap),
+                            _call_activate,
                             timeout_s=eff_stage_timeouts["swap"],
                             progress_cb=progress_cb,
                         )
-                        receipt["swap_strategy"] = "atomic_rename"
+                        receipt["swap_strategy"] = swap_strategy or "atomic_rename"
+                        if swap_strategy in ("robocopy_mirror", "incremental_sync"):
+                            receipt["swap_in_place_fallback"] = True
                     except OSError as swap_exc:
                         if (
                             _is_dir_lock_error(swap_exc)

@@ -14,6 +14,7 @@ from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
 from fractalpus.bus.rotate import cmd_atomic_rotate
+from fractalpus.bus_cells.inbox_autodrain_cell import drain_bus_inbox
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -769,11 +770,18 @@ def rebind_children(
         and rec.get("queued") is True
         and rec.get("transport") == "durable_inbox"
     )
+    drain_result = (
+        {"drained_inbox_count": 0, "drained_messages": [], "quarantined_count": 0}
+        if dry_run
+        else drain_bus_inbox(ops_dir=ops_hint, recipient_cid=clean_new_parent)
+    )
     if isinstance(enriched, dict):
         enriched["skipped_manifests"] = skipped_manifests
         enriched["skipped_invalid_cards"] = skipped_invalid_cards
         enriched["quarantined_corrupt_cards"] = quarantined_corrupt_cards
         enriched["durable_inbox_queued_count"] = durable_inbox_queued_count
+        enriched["drained_inbox_count"] = drain_result["drained_inbox_count"]
+        enriched["drained_messages"] = drain_result["drained_messages"]
         if fenced_logical_role:
             enriched["logical_role"] = fenced_logical_role
         if fenced_rotation_seq is not None:

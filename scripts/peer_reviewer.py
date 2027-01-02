@@ -588,11 +588,20 @@ def set_peer_reviewer_enabled(
     data: dict[str, Any] = {}
     if config_path.is_file():
         try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                data = {}
-        except Exception:
-            data = {}
+            raw_text = config_path.read_text(encoding="utf-8-sig")
+            parsed = json.loads(raw_text)
+        except OSError:
+            raise
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"Refusing to overwrite unreadable or malformed config {config_path}: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                f"Refusing to overwrite non-object config {config_path}: "
+                f"expected JSON object, got {type(parsed).__name__}"
+            )
+        data = parsed
 
     peer_rev = data.setdefault("peer_reviewers", {})
     if not isinstance(peer_rev, dict):
@@ -615,7 +624,33 @@ def set_peer_reviewer_enabled(
         prov_cfg["effort"] = effort.strip()
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    try:
+        from fractalpus.bus_io import atomic_write_json
+
+        atomic_write_json(config_path, data, indent=2)
+    except ImportError:
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(config_path.parent),
+                prefix=f".{config_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = tmp.name
+                tmp.write(json.dumps(data, indent=2) + "\n")
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, config_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     det = detect_peer_reviewers(eff_cwd)
     det["ok"] = True
@@ -696,7 +731,7 @@ def _count_prior_passes(ledger_path: Path, *, pr: str | None, diff_hash: str | N
         return 0
     count = 0
     try:
-        with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
+        with open(ledger_path, "r", encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 stripped = line.strip()
                 if not stripped:
@@ -730,7 +765,7 @@ def _latest_prior_pass_record(
         return None
     latest: dict[str, Any] | None = None
     try:
-        with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
+        with open(ledger_path, "r", encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 stripped = line.strip()
                 if not stripped:
@@ -1118,11 +1153,11 @@ def run_peer_review(
             try:
                 exit_code = astra_mod.main(argv)
                 if out_file.is_file():
-                    output_text = out_file.read_text(encoding="utf-8")
+                    output_text = out_file.read_text(encoding="utf-8-sig")
                     summary_text = output_text
                 if meta_file.is_file():
                     try:
-                        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                        meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
                         if isinstance(meta, dict):
                             if meta.get("error"):
                                 error_msg = str(meta["error"])

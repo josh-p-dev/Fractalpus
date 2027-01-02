@@ -21,6 +21,7 @@ __all__ = [
     "is_not_found_error",
     "file_lock",
     "atomic_write_json",
+    "read_json_file",
     "append_jsonl_locked",
     "has_active_background_task",
 ]
@@ -141,7 +142,7 @@ def _is_lock_stale(lock_path: Path, stale_s: float) -> bool:
     if stale_s >= 0 and (time.time() - stat.st_mtime) > stale_s:
         return True
     try:
-        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+        payload = json.loads(lock_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, TypeError):
         return False
     if isinstance(payload, dict):
@@ -212,6 +213,22 @@ def file_lock(
         if acquired:
             _unlink_with_retry(lock_path)
         thread_lock.release()
+
+
+def read_json_file(path: str | Path, *, require_dict: bool = False) -> Any:
+    """Read and parse a JSON file using BOM-safe ``utf-8-sig``.
+
+    Raises ``OSError``, ``UnicodeDecodeError``, ``json.JSONDecodeError``, or
+    ``ValueError`` (when ``require_dict=True`` and the root value is not a
+    ``dict``) so mutation callers never silently wipe files on read errors.
+    """
+    target = Path(path)
+    data = json.loads(target.read_text(encoding="utf-8-sig"))
+    if require_dict and not isinstance(data, dict):
+        raise ValueError(
+            f"Expected JSON object in {target}, got {type(data).__name__}"
+        )
+    return data
 
 
 def atomic_write_json(path: str | Path, data: Any, *, indent: int = 2) -> Path:

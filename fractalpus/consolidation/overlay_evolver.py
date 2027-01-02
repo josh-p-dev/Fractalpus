@@ -58,6 +58,10 @@ from fractalpus.rsi.immutable_rails import (
     match_immutable_surface,
     run_self_check,
 )
+from fractalpus.rsi.pareto_evolver_verifier import (
+    PromotionCheckResult,
+    verify_candidate_promotion,
+)
 
 SCHEMA_VERSION = "1.0"
 OVERLAY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -437,4 +441,26 @@ def evolve_specialization_overlays(
     return OverlayEvolutionReport(
         SCHEMA_VERSION, bool(dry_run), str(ops_path), _utc_now(), [], len(evaluations),
         evaluations, promoted, rejected, deduplicated, dict(self_check), evidence, {},
+    )
+
+
+def verify_overlay_frontier_promotion(
+    candidate: Mapping[str, Any],
+    frontier: Sequence[Mapping[str, Any]],
+    *,
+    objective_keys: Sequence[str] = ("aggregate_pass_rate",),
+    maximize: bool | Mapping[str, bool] = True,
+    protected_keys: Sequence[str] = (),
+    id_key: str = "id",
+    tolerance: float = 0.0,
+) -> PromotionCheckResult:
+    """Verify a candidate overlay does not regress or get dominated on a Pareto frontier."""
+    return verify_candidate_promotion(
+        candidate,
+        frontier,
+        objective_keys=objective_keys,
+        maximize=maximize,
+        protected_keys=protected_keys,
+        id_key=id_key,
+        tolerance=tolerance,
     )

@@ -36,6 +36,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from fractalpus.ghost_hands.canon_law1_policy import (
+    CanonLaw1Receipt,
+    evaluate_canon_law1_action,
+    scan_banned_bypasses,
+)
 from fractalpus.ghost_hands.perception import decode_png, encode_png
 from fractalpus.ghost_hands.safety_cells_policy import (
     FIVE_IMMUTABLE_HARD_WALLS,
@@ -925,6 +930,7 @@ class PolicyDecision:
     denial_reason: str | None = None
     hard_wall_id: str = ""
     hard_wall_class: str = ""
+    canon_law1_receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -1538,6 +1544,23 @@ class TierPolicy:
                 )
             )
 
+        canon_receipt = evaluate_canon_law1_action(action_str, target_str, ctx)
+        if not canon_receipt.allowed:
+            return self._record(
+                PolicyDecision(
+                    tier=ActionTier.BLOCKED.value,
+                    allowed=False,
+                    requires_human_handoff=False,
+                    reason=canon_receipt.reason,
+                    rule_id=canon_receipt.rule_code,
+                    action=action_str,
+                    target=target_str,
+                    surface=surface_str,
+                    denial_reason=canon_receipt.category,
+                    canon_law1_receipt=canon_receipt.to_dict(),
+                )
+            )
+
         action_tokens = _tokenize(_strip_obfuscation(_unquote_bounded(action_str)))
         action_token_set = frozenset(action_tokens)
         action_key = "_".join(action_tokens)
@@ -1988,6 +2011,15 @@ class SafetyWallGate:
             raise_on_tier_b=raise_on_tier_b,
         )
 
+    def check_canon_law1(
+        self,
+        action: str,
+        target: str = "",
+        *,
+        context: Mapping[str, Any] | None = None,
+    ) -> CanonLaw1Receipt:
+        return evaluate_canon_law1_action(action, target, context)
+
     def check_input_purity(self, receipt: Mapping[str, Any] | str | Path) -> InputPurityVerdict:
         return verify_input_purity(receipt)
 
@@ -2129,6 +2161,10 @@ def _iter_strings(obj: Any) -> list[str]:
 def _scan_banned_shortcuts(receipt: Mapping[str, Any]) -> list[tuple[str, str]]:
     hits: list[tuple[str, str]] = []
     seen: set[str] = set()
+    for code, _category, label in scan_banned_bypasses(receipt):
+        if label not in seen:
+            seen.add(label)
+            hits.append((code, f"banned shortcut detected: '{label}'"))
     for text in _iter_strings(receipt):
         for code, pattern, label in _BANNED_SHORTCUT_PATTERNS:
             if label in seen:

@@ -400,12 +400,16 @@ def cmd_autopilot_status(args: argparse.Namespace) -> int:
 
 
 def cmd_autopilot_hub_run(args: argparse.Namespace) -> int:
-    from fractalpus.autopilot.multi_repo_hub import MultiRepoAutopilotHub
+    from fractalpus.autopilot.multi_repo_hub import (
+        MultiRepoAutopilotHub,
+        _append_hub_log,
+    )
 
     hub = MultiRepoAutopilotHub(
         state_path=getattr(args, "hub_state", None),
         poll_interval=float(getattr(args, "interval", 5.0)),
     )
+    _append_hub_log(hub.paths["log"], f"hub-run invoked (state={hub.paths['state']})")
     result = hub.run_forever(max_cycles=getattr(args, "max_cycles", None))
     if getattr(args, "json", False):
         print(json.dumps(result, indent=2))

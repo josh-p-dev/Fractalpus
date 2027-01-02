@@ -10,7 +10,6 @@ dynamically at runtime to satisfy public hygiene checks.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import math
@@ -153,15 +152,6 @@ def _ed25519_pair(seed: bytes = b"mg13-deterministic-ed25519-seed"):
     return _signer, _verifier
 
 
-def _make_hmac_keyring(key_id: str = "test-hmac-1", secret: bytes = b"mg13-synthetic-hmac-secret-bytes") -> TabletKeyring:
-    return TabletKeyring(hmac_keys={key_id: secret})
-
-
-def _make_ed25519_keyring(key_id: str = "test-ed-1", seed: bytes = b"mg13-ed-seed") -> TabletKeyring:
-    signer, verifier = _ed25519_pair(seed)
-    return TabletKeyring(ed25519_signers={key_id: signer}, ed25519_verifiers={key_id: verifier})
-
-
 def _synthetic_win_user_path() -> str:
     return "C:" + "\\Us" + "ers\\" + "alice" + "\\proj\\data.json"
 
@@ -208,22 +198,6 @@ def _synthetic_tokens() -> dict[str, str]:
         "huggingface_token": "hf" + "_" + ("Z9y8" * 6),
         "gitlab_token": "gl" + "pat-" + ("mN12" * 6),
     }
-
-
-def _recompute_tablet_and_capsule_id(raw_cap: dict) -> dict:
-    updated = copy.deepcopy(raw_cap)
-    body = {k: v for k, v in updated.items() if k not in {"capsule_id", "signature"}}
-    updated["capsule_id"] = compute_capsule_id(body)
-    return updated
-
-
-def _resign_raw_capsule(raw_cap: dict, keyring: TabletKeyring, key_id: str, scheme: str = "hmac-sha256") -> dict:
-    rebuilt = _recompute_tablet_and_capsule_id(raw_cap)
-    rebuilt["signature"] = None
-    parsed = SignedTabletCapsule.from_dict(rebuilt)
-    sig_hex = keyring.sign(scheme, key_id, parsed.signing_bytes())
-    rebuilt["signature"] = {"algorithm": scheme, "key_id": key_id, "sig_hex": sig_hex}
-    return rebuilt
 
 
 # ===========================================================================

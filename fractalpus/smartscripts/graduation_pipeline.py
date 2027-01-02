@@ -57,7 +57,6 @@ from fractalpus.smartscripts.native_wal_motif_miner import (
 )
 from fractalpus.smartscripts.recorder import (
     PROVENANCE_LIVE,
-    emit_capability_ledger_event,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -996,6 +995,7 @@ def mine_and_graduate(
             logger.debug("update_capability_index failed for %s: %s", store_root, exc)
 
         # Record ledger lifecycle receipts (fail-open).
+        # Do NOT emit premature live "verified"/"effective" credit before a live invocation.
         ledger_recorded = False
         try:
             seed_res = record_seed_lifecycle_events(
@@ -1009,25 +1009,13 @@ def mine_and_graduate(
                         "degraded": False,
                         "health_state": "healthy",
                         "motif_sha256": motif_sha,
+                        "script_sha256": script_sha,
+                        "occurrences": motif_occurrences,
+                        "shadow_verified": True,
                     }
                 ],
                 store_dir=store_root,
                 ledger_path=target_ledger,
-            )
-            emit_capability_ledger_event(
-                target_ledger,
-                capability_id=skill_id,
-                state="verified",
-                kind="smartscript",
-                gear="S0",
-                newly_crystallized=True,
-                detail={
-                    "version": 1,
-                    "motif_sha256": motif_sha,
-                    "script_sha256": script_sha,
-                    "occurrences": motif_occurrences,
-                },
-                provenance=PROVENANCE_LIVE,
             )
             ledger_recorded = int(seed_res.get("emitted", 0)) >= 0
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
@@ -1501,6 +1489,31 @@ class CrystallizationReport:
         }
 
 
+_TRIVIAL_PROBE_FLAGS = frozenset({"--help", "--version", "-V", "-help", "/?", "-?"})
+_TRIVIAL_PROBE_TAIL_ONLY = frozenset({"-h", "-v", "help", "version"})
+_TRIVIAL_PROBE_COMMANDS = frozenset({"true", ":", "noop"})
+
+
+def _is_trivial_probe_argv(argv: Sequence[str]) -> bool:
+    """Return True when a command argv is only a help/version/no-op probe."""
+    if not argv:
+        return True
+    head = Path(str(argv[0]).strip()).name.lower()
+    if head in _TRIVIAL_PROBE_COMMANDS:
+        return True
+    tail = [str(tok).strip() for tok in argv[1:]]
+    if not tail:
+        return False
+    lower_tail = [tok.lower() for tok in tail]
+    if any(tok in _TRIVIAL_PROBE_FLAGS for tok in tail):
+        return True
+    if lower_tail[-1] in {"-h", "--help", "--version"}:
+        return True
+    if len(lower_tail) == 1 and lower_tail[0] in _TRIVIAL_PROBE_TAIL_ONLY:
+        return True
+    return len(tail) >= 1 and tail[0] == "-c" and (len(tail) == 1 or tail[1] in {"", "pass"})
+
+
 def crystallize_live_trajectories(
     trajectories: Sequence[LiveTrajectory | Mapping[str, Any]],
     *,
@@ -1539,12 +1552,12 @@ def crystallize_live_trajectories(
     for item in trajectories:
         trajectories_analyzed += 1
         if isinstance(item, Mapping):
-            verified = bool(item.get("verified", True))
+            verified = item.get("verified") is True
             raw_steps = item.get("steps") or ()
-            raw_exit_codes = item.get("exit_codes") or ()
+            raw_exit_codes = item.get("exit_codes")
             session_id = str(item.get("session_id") or "")
         elif isinstance(item, LiveTrajectory):
-            verified = bool(item.verified)
+            verified = item.verified is True
             raw_steps = item.steps
             raw_exit_codes = item.exit_codes
             session_id = str(item.session_id)
@@ -1555,7 +1568,7 @@ def crystallize_live_trajectories(
             continue
         if not isinstance(raw_steps, (list, tuple)):
             continue
-        if not isinstance(raw_exit_codes, (list, tuple)):
+        if not raw_steps or not isinstance(raw_exit_codes, (list, tuple)):
             continue
         exit_codes_list: list[int] = []
         bad_exit_code = False
@@ -1567,7 +1580,7 @@ def crystallize_live_trajectories(
         if bad_exit_code:
             continue
         exit_codes = tuple(exit_codes_list)
-        if exit_codes and any(c != 0 for c in exit_codes):
+        if not exit_codes or len(exit_codes) != len(raw_steps) or any(c != 0 for c in exit_codes):
             continue
 
         norm_steps, scrub_rep = normalize_trajectory_steps(raw_steps, repo_root=repo_p)
@@ -1665,6 +1678,27 @@ def crystallize_live_trajectories(
                     distinct_sessions=distinct_sessions,
                     scrub_report=scrub_report,
                     reason="empty command argv in trajectory",
+                )
+            )
+            continue
+
+        if all(_is_trivial_probe_argv(argv) for argv in step_argvs):
+            rejected_count += 1
+            receipts.append(
+                CrystallizationReceipt(
+                    skill_id=skill_id,
+                    trajectory_sha256=traj_sha,
+                    pack_sha256="",
+                    script_sha256="",
+                    version=0,
+                    status="rejected_trivial_probe",
+                    occurrences=occurrences,
+                    distinct_sessions=distinct_sessions,
+                    shadow_passed=False,
+                    determinism_verified=False,
+                    scrub_report=scrub_report,
+                    ledger_recorded=False,
+                    reason="trivial help/version/probe-only trajectory cannot be crystallized",
                 )
             )
             continue
@@ -1928,6 +1962,7 @@ def crystallize_live_trajectories(
 
         ledger_recorded = False
         try:
+            # Do NOT emit premature live "verified"/"effective" credit before a live invocation.
             seed_res = record_seed_lifecycle_events(
                 repo_p,
                 [
@@ -1939,24 +1974,15 @@ def crystallize_live_trajectories(
                         "degraded": False,
                         "health_state": "healthy",
                         "motif_sha256": traj_sha,
+                        "trajectory_sha256": traj_sha,
+                        "pack_sha256": pack_sha,
+                        "script_sha256": script_sha,
+                        "occurrences": occurrences,
+                        "shadow_verified": True,
                     }
                 ],
                 store_dir=store_root,
                 ledger_path=target_ledger,
-            )
-            emit_capability_ledger_event(
-                target_ledger,
-                capability_id=skill_id,
-                state="verified",
-                kind="smartscript",
-                detail={
-                    "version": 1,
-                    "trajectory_sha256": traj_sha,
-                    "pack_sha256": pack_sha,
-                    "script_sha256": script_sha,
-                    "occurrences": occurrences,
-                },
-                provenance=PROVENANCE_LIVE,
             )
             ledger_recorded = int(seed_res.get("emitted", 0)) >= 0
         except (OSError, ValueError, TypeError, RuntimeError) as exc:

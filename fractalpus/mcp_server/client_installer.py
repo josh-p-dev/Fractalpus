@@ -12,9 +12,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -165,20 +166,56 @@ def native_binary_name(*, platform_name: str | None = None) -> str:
     return NATIVE_BINARY_BASENAME
 
 
+def resolve_mcp_server_invocation(
+    profile: str = "core8",
+    *,
+    prefer_native: bool = True,
+    native_binary: str | Path | None = None,
+    platform_name: str | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> tuple[str, list[str]]:
+    """Resolve ``(command, args)`` for MCP server launch.
+
+    Probes ``PATH`` via ``which_fn`` (default :func:`shutil.which`) in order:
+    1. Explicit ``native_binary`` override (when provided).
+    2. ``fractalpus-native`` (when ``prefer_native=True`` and present on ``PATH``).
+    3. ``fractalpus`` (when present on ``PATH``).
+    4. ``(sys.executable, ["-m", "fractalpus", "mcp", "serve", "--profile", profile])``.
+    """
+    _validate_profile(profile)
+    resolver = which_fn or shutil.which
+    base_args = ["mcp", "serve", "--profile", profile]
+    if native_binary is not None:
+        raw = str(native_binary).strip()
+        if raw:
+            return raw, base_args
+    if prefer_native:
+        native_found = resolver(native_binary_name(platform_name=platform_name))
+        if not native_found and (platform_name or sys.platform).lower() == "win32":
+            native_found = resolver(NATIVE_BINARY_BASENAME)
+        if native_found:
+            return native_found, base_args
+    cli_found = resolver(SERVER_NAME)
+    if cli_found:
+        return cli_found, base_args
+    return sys.executable, ["-m", "fractalpus", *base_args]
+
+
 def resolve_mcp_server_command(
     *,
     prefer_native: bool = True,
     native_binary: str | Path | None = None,
     platform_name: str | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
 ) -> str:
-    """Resolve the MCP server executable command (native-first with Python fallback)."""
-    if not prefer_native:
-        return SERVER_NAME
-    if native_binary is not None:
-        raw = str(native_binary).strip()
-        if raw:
-            return raw
-    return native_binary_name(platform_name=platform_name)
+    """Resolve the MCP server executable command (native -> CLI -> Python fallback)."""
+    command, _args = resolve_mcp_server_invocation(
+        prefer_native=prefer_native,
+        native_binary=native_binary,
+        platform_name=platform_name,
+        which_fn=which_fn,
+    )
+    return command
 
 
 def build_server_entry(
@@ -188,15 +225,16 @@ def build_server_entry(
     prefer_native: bool = True,
     native_binary: str | Path | None = None,
     platform_name: str | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Build the secret-free MCP server entry for ``fractalpus``."""
-    _validate_profile(profile)
-    command = resolve_mcp_server_command(
+    command, args = resolve_mcp_server_invocation(
+        profile=profile,
         prefer_native=prefer_native,
         native_binary=native_binary,
         platform_name=platform_name,
+        which_fn=which_fn,
     )
-    args = ["mcp", "serve", "--profile", profile]
     if client == "zed":
         return {"command": {"path": command, "args": args}}
     if client == "vscode":
@@ -377,6 +415,7 @@ def _apply_client_change(
     prefer_native: bool = True,
     native_binary: str | Path | None = None,
     platform_name: str | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     config_path = spec.config_path
     server_key = spec.server_key
@@ -389,6 +428,7 @@ def _apply_client_change(
             prefer_native=prefer_native,
             native_binary=native_binary,
             platform_name=platform_name,
+            which_fn=which_fn,
         )
     )
 
@@ -519,6 +559,7 @@ def install_mcp_client(
     env: Mapping[str, str] | None = None,
     prefer_native: bool = True,
     native_binary: str | Path | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Install or uninstall the Fractalpus MCP server in client config files.
 
@@ -566,6 +607,7 @@ def install_mcp_client(
             prefer_native=prefer_native,
             native_binary=native_binary,
             platform_name=platform_name,
+            which_fn=which_fn,
         )
         if str(item["status"]).startswith("error:"):
             ok = False
@@ -598,6 +640,7 @@ def repair_stale_mcp_configs(
     prefer_native: bool = True,
     native_binary: str | Path | None = None,
     stale_commands: tuple[str, ...] | list[str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Idempotently repair stale Fractalpus MCP server paths across client configs.
 
@@ -641,6 +684,7 @@ def repair_stale_mcp_configs(
             prefer_native=prefer_native,
             native_binary=native_binary,
             platform_name=platform_name,
+            which_fn=which_fn,
         )
         cfg_path = spec.config_path
         item: dict[str, Any] = {

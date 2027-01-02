@@ -32,6 +32,11 @@ HARNESS_SPECS: dict[str, dict[str, Any]] = {
         "repo_markers": (".cursor", ".cursorrules"),
         "home_markers": (".cursor",),
     },
+    "windsurf": {
+        "binaries": ("windsurf",),
+        "repo_markers": (".windsurf", ".windsurfrules"),
+        "home_markers": (".codeium/windsurf", ".windsurf"),
+    },
     "gemini-cli": {
         "binaries": ("gemini", "gemini-cli"),
         "repo_markers": (".gemini", "GEMINI.md"),

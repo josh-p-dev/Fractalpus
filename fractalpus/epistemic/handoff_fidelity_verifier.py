@@ -17,9 +17,15 @@ from __future__ import annotations
 import json
 import pathlib
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from fractalpus.epistemic.honesty_ladder_auditor import (
+    HONESTY_LADDER_ERROR_CODE,
+    audit_honesty_ladder,
+    compare_provenance_levels,
+)
 
 SCHEMA_VERSION = "HandoffFidelityV1"
 
@@ -79,6 +85,8 @@ class HandoffFidelityReceipt:
     incoming_source: str = "<dict>"
     dropped_leases: list[str] = field(default_factory=list)
     handoff_fidelity_score: float = 1.0
+    dropped_constraints: list[str] = field(default_factory=list)
+    honesty_violations: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def lost_prs(self) -> int:
@@ -96,6 +104,8 @@ class HandoffFidelityReceipt:
             "dropped_epics": list(self.dropped_epics),
             "dropped_prs": list(self.dropped_prs),
             "dropped_leases": list(self.dropped_leases),
+            "dropped_constraints": list(self.dropped_constraints),
+            "honesty_violations": [dict(item) for item in self.honesty_violations],
             "lost_prs": self.lost_prs,
             "lost_leases": self.lost_leases,
             "handoff_fidelity_score": self.handoff_fidelity_score,
@@ -309,6 +319,125 @@ def _extract_active_leases(state: Mapping[str, Any]) -> set[str]:
     return leases
 
 
+def _extract_constraints(state: Mapping[str, Any]) -> dict[str, str]:
+    """Return ``{normalized_key: canonical_label}`` for active constraints."""
+    constraints: dict[str, str] = {}
+    for key in (
+        "active_constraints",
+        "constraints",
+        "hard_constraints",
+        "operational_constraints",
+    ):
+        raw = state.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            label: str | None = None
+            if isinstance(item, str) and item.strip():
+                label = _WHITESPACE_RE.sub(" ", item.strip())
+            elif isinstance(item, Mapping):
+                if not _is_item_open(item):
+                    continue
+                for field_name in ("id", "name", "key", "constraint", "rule", "text", "description"):
+                    val = item.get(field_name)
+                    if isinstance(val, str) and val.strip():
+                        label = _WHITESPACE_RE.sub(" ", val.strip())
+                        break
+            if label is not None:
+                norm_key = _normalize_invariant_key(label)
+                constraints.setdefault(norm_key, label)
+    return constraints
+
+
+_UNVERIFIED_MARKERS: frozenset[str] = frozenset(
+    {"", "unverified", "hypothesis", "unknown", "unproven", "pending", "none"}
+)
+
+
+def _extract_receipt_level(receipt: Mapping[str, Any]) -> str:
+    for key in ("claimed_level", "level", "honesty_level", "verification_level", "provenance_level"):
+        val = receipt.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    if receipt.get("live_verified") is True:
+        return "live_verified"
+    if receipt.get("integration_verified") is True:
+        return "integration_verified"
+    if receipt.get("unit_verified") is True:
+        return "unit_verified"
+    if receipt.get("mock_only") is True or receipt.get("mocked") is True:
+        return "mock_only"
+    return "unverified"
+
+
+def _extract_receipt_evidence(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    raw_ev = receipt.get("evidence")
+    evidence: dict[str, Any] = dict(raw_ev) if isinstance(raw_ev, Mapping) else dict(receipt)
+    if "artifacts" not in evidence and isinstance(receipt.get("artifacts"), Sequence) and not isinstance(
+        receipt.get("artifacts"), (str, bytes)
+    ):
+        evidence["artifacts"] = list(receipt["artifacts"])
+    return evidence
+
+
+def _extract_sha384_digests(receipt: Mapping[str, Any], evidence: Mapping[str, Any]) -> set[str]:
+    digests: set[str] = set()
+    for src in (receipt, evidence):
+        for key in ("sha384", "artifact_sha384", "provenance_sha384"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                digests.add(val.strip().lower())
+        artifacts = src.get("artifacts")
+        if isinstance(artifacts, Sequence) and not isinstance(artifacts, (str, bytes)):
+            for entry in artifacts:
+                if isinstance(entry, Mapping):
+                    raw_d = entry.get("sha384")
+                    if isinstance(raw_d, str) and raw_d.strip():
+                        digests.add(raw_d.strip().lower())
+    return digests
+
+
+def _extract_verification_receipts(
+    state: Mapping[str, Any],
+) -> dict[str, tuple[str, dict[str, Any], set[str]]]:
+    """Extract ``{receipt_id: (claimed_level, evidence, sha384_digests)}``."""
+    extracted: dict[str, tuple[str, dict[str, Any], set[str]]] = {}
+    for key in (
+        "verification_receipts",
+        "verification_claims",
+        "honesty_receipts",
+        "evidence_receipts",
+        "receipts",
+    ):
+        raw = state.get(key)
+        if isinstance(raw, Mapping):
+            for rec_id_raw, entry in raw.items():
+                rec_id = str(rec_id_raw).strip()
+                if not rec_id or not isinstance(entry, Mapping):
+                    continue
+                level = _extract_receipt_level(entry)
+                evidence = _extract_receipt_evidence(entry)
+                digests = _extract_sha384_digests(entry, evidence)
+                extracted[rec_id] = (level, evidence, digests)
+        elif isinstance(raw, list):
+            for idx, entry in enumerate(raw):
+                if not isinstance(entry, Mapping):
+                    continue
+                rec_id = ""
+                for id_key in ("id", "receipt_id", "claim_id", "name", "target", "item"):
+                    val = entry.get(id_key)
+                    if isinstance(val, str) and val.strip():
+                        rec_id = val.strip()
+                        break
+                if not rec_id:
+                    rec_id = f"{key}[{idx}]"
+                level = _extract_receipt_level(entry)
+                evidence = _extract_receipt_evidence(entry)
+                digests = _extract_sha384_digests(entry, evidence)
+                extracted[rec_id] = (level, evidence, digests)
+    return extracted
+
+
 def _sort_key_issue(item: str) -> tuple[int, int, str]:
     match = _ISSUE_NUM_RE.match(item)
     if match:
@@ -509,12 +638,126 @@ def verify_handoff_fidelity(
             )
         )
 
+    # 6. Dropped active constraints
+    out_constraints = _extract_constraints(out_state)
+    in_constraints = _extract_constraints(in_state)
+    dropped_constraints = sorted(
+        label for norm_key, label in out_constraints.items() if norm_key not in in_constraints
+    )
+    for constraint in dropped_constraints:
+        findings.append(
+            FidelityFinding(
+                category="dropped_constraint",
+                severity="error",
+                item=constraint,
+                message=(
+                    f"Active constraint {constraint!r} declared in outgoing handoff "
+                    "is missing in incoming state."
+                ),
+                details={"constraint": constraint},
+            )
+        )
+
+    # 7. Honesty Ladder & SHA-384 provenance cross-check on verification receipts
+    out_receipts = _extract_verification_receipts(out_state)
+    in_receipts = _extract_verification_receipts(in_state)
+    honesty_violations: list[dict[str, Any]] = []
+    violated_receipt_ids: set[str] = set()
+
+    for rec_id in sorted(in_receipts):
+        in_level, in_evidence, in_digests = in_receipts[rec_id]
+        if rec_id in out_receipts:
+            out_level, _out_evidence, out_digests = out_receipts[rec_id]
+            is_inflation, inflation_reason = compare_provenance_levels(out_level, in_level)
+            if is_inflation:
+                record = {
+                    "receipt_id": rec_id,
+                    "error_code": HONESTY_LADDER_ERROR_CODE,
+                    "reason": "evidence_tier_inflation",
+                    "outgoing_level": out_level,
+                    "incoming_level": in_level,
+                    "message": inflation_reason,
+                }
+                honesty_violations.append(record)
+                violated_receipt_ids.add(rec_id)
+                findings.append(
+                    FidelityFinding(
+                        category="evidence_tier_inflation",
+                        severity="error",
+                        item=rec_id,
+                        message=(
+                            f"Verification receipt {rec_id!r} inflated across handoff: "
+                            f"{inflation_reason}."
+                        ),
+                        details=record,
+                    )
+                )
+
+            if out_digests:
+                missing_sha384 = sorted(out_digests - in_digests)
+                if missing_sha384:
+                    record = {
+                        "receipt_id": rec_id,
+                        "error_code": HONESTY_LADDER_ERROR_CODE,
+                        "reason": "stripped_sha384_provenance",
+                        "outgoing_sha384": sorted(out_digests),
+                        "incoming_sha384": sorted(in_digests),
+                        "missing_sha384": missing_sha384,
+                    }
+                    honesty_violations.append(record)
+                    violated_receipt_ids.add(rec_id)
+                    findings.append(
+                        FidelityFinding(
+                            category="stripped_sha384_provenance",
+                            severity="error",
+                            item=rec_id,
+                            message=(
+                                f"Verification receipt {rec_id!r} stripped SHA-384 provenance "
+                                f"during handoff ({len(missing_sha384)} digest(s) lost)."
+                            ),
+                            details=record,
+                        )
+                    )
+
+        if in_level not in _UNVERIFIED_MARKERS:
+            audit_result = audit_honesty_ladder(
+                in_level,
+                in_evidence,
+                raise_on_violation=False,
+            )
+            if not audit_result.honesty_ok:
+                record = {
+                    "receipt_id": rec_id,
+                    "error_code": audit_result.error_code or HONESTY_LADDER_ERROR_CODE,
+                    "reason": "honesty_ladder_violation",
+                    "claimed_level": audit_result.claimed_level,
+                    "classified_level": audit_result.classified_level,
+                    "violations": list(audit_result.violations),
+                }
+                honesty_violations.append(record)
+                violated_receipt_ids.add(rec_id)
+                findings.append(
+                    FidelityFinding(
+                        category="honesty_ladder_violation",
+                        severity="error",
+                        item=rec_id,
+                        message=(
+                            f"Verification receipt {rec_id!r} failed Honesty Ladder audit "
+                            f"({audit_result.claimed_level!r} vs {audit_result.classified_level!r}): "
+                            f"{'; '.join(audit_result.violations)}"
+                        ),
+                        details=record,
+                    )
+                )
+
     total_tracked = (
         len(out_epics)
         + len(out_prs)
         + len(out_children)
         + len(out_leases)
         + len(out_invariants)
+        + len(out_constraints)
+        + len(out_receipts)
     )
     total_lost = (
         len(dropped_epics)
@@ -522,6 +765,8 @@ def verify_handoff_fidelity(
         + len(stale_parent_cids)
         + len(dropped_leases)
         + len(missing_invariants)
+        + len(dropped_constraints)
+        + len(violated_receipt_ids)
     )
     if total_tracked == 0:
         handoff_fidelity_score = 1.0 if len(findings) == 0 else 0.0
@@ -540,7 +785,8 @@ def verify_handoff_fidelity(
             "Lossless shift handoff fidelity verified: "
             f"{len(out_epics)} epic(s), {len(out_prs)} PR(s), "
             f"{len(out_leases)} lease(s), "
-            f"{len(out_children)} child binding(s), and {len(out_invariants)} invariant(s) preserved."
+            f"{len(out_children)} child binding(s), {len(out_invariants)} invariant(s), "
+            f"{len(out_constraints)} constraint(s), and {len(in_receipts)} receipt(s) preserved."
         )
     else:
         parts: list[str] = []
@@ -554,6 +800,10 @@ def verify_handoff_fidelity(
             parts.append(f"{len(stale_parent_cids)} stale/mismatched parent CID binding(s)")
         if missing_invariants:
             parts.append(f"{len(missing_invariants)} missing Founder invariant(s)")
+        if dropped_constraints:
+            parts.append(f"{len(dropped_constraints)} dropped active constraint(s)")
+        if honesty_violations:
+            parts.append(f"{len(honesty_violations)} honesty/provenance violation(s)")
         summary = f"Shift handoff fidelity DRIFT detected: {', '.join(parts)}."
 
     return HandoffFidelityReceipt(
@@ -562,6 +812,8 @@ def verify_handoff_fidelity(
         dropped_epics=dropped_epics,
         dropped_prs=dropped_prs,
         dropped_leases=dropped_leases,
+        dropped_constraints=dropped_constraints,
+        honesty_violations=honesty_violations,
         handoff_fidelity_score=handoff_fidelity_score,
         stale_parent_cids=stale_parent_cids,
         missing_invariants=missing_invariants,

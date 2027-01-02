@@ -325,6 +325,30 @@ def audit_honesty_ladder(
     return result
 
 
+def compare_provenance_levels(
+    outgoing_level: str,
+    incoming_level: str,
+) -> tuple[bool, str | None]:
+    """Check whether a handoff inflates a claim's Honesty Ladder tier.
+
+    Unrecognized or unverified labels (e.g. ``""``, ``"unverified"``,
+    ``"hypothesis"``) are treated as rank ``-1`` so any promotion into a
+    verified tier is caught fail-closed.
+    """
+    out_norm = str(outgoing_level or "").strip().lower()
+    in_norm = str(incoming_level or "").strip().lower()
+    out_rank = PROVENANCE_RANK.get(out_norm, -1)
+    in_rank = PROVENANCE_RANK.get(in_norm, -1)
+    if in_rank > out_rank:
+        out_label = out_norm or "unverified"
+        in_label = in_norm or "unverified"
+        return (
+            True,
+            f"provenance inflation across handoff: {out_label!r} -> {in_label!r}",
+        )
+    return False, None
+
+
 __all__ = [
     "HONESTY_LADDER_ERROR_CODE",
     "PROVENANCE_LEVELS",
@@ -334,6 +358,7 @@ __all__ = [
     "HonestyLadderViolationError",
     "audit_honesty_ladder",
     "classify_evidence_provenance",
+    "compare_provenance_levels",
     "compute_file_sha384",
     "verify_sha384_provenance",
 ]

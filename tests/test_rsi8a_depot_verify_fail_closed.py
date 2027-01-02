@@ -16,7 +16,10 @@ from fractalpus.bridges.ssdepot_client import verify_depot_pack
 from fractalpus.commands import depot_cmd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_HAS_PQC_DEPOT = importlib.util.find_spec("smartscript_depot.verification.pqc_envelope") is not None
+_HAS_PQC_DEPOT = (
+    importlib.util.find_spec("smartscript_depot") is not None
+    and importlib.util.find_spec("smartscript_depot.verification.pqc_envelope") is not None
+)
 
 
 def _run_cli_verify(args: list[str]) -> tuple[int, dict[str, object]]:

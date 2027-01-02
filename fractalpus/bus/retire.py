@@ -711,6 +711,9 @@ def run_deferred_retire_sweeps(
         try:
             prior_costs = loader(target_ops)
             summary["prior_costs_count"] = len(prior_costs) if isinstance(prior_costs, Mapping) else 0
+        except ImportError as exc:
+            summary["ok"] = False
+            summary["errors"].append(f"prior_costs:ImportError: {exc}")
         except Exception as exc:  # noqa: BLE001 — fail-open background sweep
             summary["ok"] = False
             summary["errors"].append(f"prior_costs:{type(exc).__name__}: {exc}")
@@ -1244,6 +1247,62 @@ def _record_bus_state_event_safe(
         return None
 
 
+class _NoRecursiveFastPathBusProxy:
+    """Proxy wrapping org_bus so ``retire_conversation_tree(..., recursive=False)`` fast-paths."""
+
+    def __init__(self, ob: Any) -> None:
+        self._ob = ob
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ob, name)
+
+    def retire_conversation_tree(
+        self,
+        cid: str,
+        *,
+        archive: bool = True,
+        recursive: bool = True,
+        prefix: str = "[SHIFT-ENDED]",
+        shifts_dir: str | pathlib.Path | None = None,
+        repo_root: str | pathlib.Path | None = None,
+        manifest_path: str = "",
+        cascade_active: bool = False,
+        exclude_cids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        if not recursive:
+            return _fast_retire_conversation_impl(
+                cid,
+                archive=archive,
+                prefix=prefix,
+                shifts_dir=shifts_dir or None,
+                repo_root=repo_root or None,
+                call_cs_fn=getattr(self._ob, "call_cs", None),
+                resolve_org_bus_fn=lambda: self._ob,
+            )
+        try:
+            return self._ob.retire_conversation_tree(
+                cid,
+                archive=archive,
+                recursive=recursive,
+                prefix=prefix,
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+                cascade_active=cascade_active,
+                exclude_cids=exclude_cids,
+            )
+        except TypeError:
+            return self._ob.retire_conversation_tree(
+                cid,
+                archive=archive,
+                recursive=recursive,
+                prefix=prefix,
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+            )
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     """Forward to CLI retire modes with dynamic ``resolve_org_bus`` lookup."""
     t_total_start = time.perf_counter()
@@ -1264,13 +1323,18 @@ def cmd_retire(args: argparse.Namespace) -> int:
     phase_timings_ms["policy_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t0 = time.perf_counter()
-    target_level = _resolve_retire_target_level(args)
-    if target_level == "l0":
-        # L0 -> L0 shift rotations MUST stay strictly non-recursive so active L1/L2/L3 trees survive.
+    explicit_no_recursive = getattr(args, "recursive", None) is False
+    if explicit_no_recursive:
+        # Explicit --no-recursive MUST stay strictly non-recursive without scanning shift cards.
         args.recursive = False
-    elif target_level in {"l1", "l2"} and bool(getattr(args, "archive", True)):
-        # Retiring a completed L2 (or L1 Epic) sweeps IDLE/completed descendants cleanly.
-        args.recursive = True
+    else:
+        target_level = _resolve_retire_target_level(args)
+        if target_level == "l0":
+            # L0 -> L0 shift rotations MUST stay strictly non-recursive so active L1/L2/L3 trees survive.
+            args.recursive = False
+        elif target_level in {"l1", "l2"} and bool(getattr(args, "archive", True)):
+            # Retiring a completed L2 (or L1 Epic) sweeps IDLE/completed descendants cleanly.
+            args.recursive = True
     phase_timings_ms["resolve_level_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
     sync_sweeps_flag = bool(getattr(args, "sync_sweeps", False)) or bool(
@@ -1284,11 +1348,17 @@ def cmd_retire(args: argparse.Namespace) -> int:
             kwargs["context"] = merged_ctx
         return _run_post_retire_hooks(**kwargs)
 
+    def _resolve_bus_for_retire() -> Any:
+        ob = resolve_org_bus()
+        if getattr(args, "recursive", None) is False:
+            return _NoRecursiveFastPathBusProxy(ob)
+        return ob
+
     try:
         t0 = time.perf_counter()
         rc = run_cmd_retire(
             args,
-            resolve_org_bus_fn=resolve_org_bus,
+            resolve_org_bus_fn=_resolve_bus_for_retire,
             run_post_retire_hooks_fn=_bound_post_retire_hooks,
         )
         phase_timings_ms["run_cmd_retire_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)

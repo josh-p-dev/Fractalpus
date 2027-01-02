@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -58,16 +59,34 @@ def build_default_providers() -> dict[str, TTSProvider]:
     }
 
 
+def _call_probe(prov: TTSProvider, *, deep_import: bool) -> Mapping[str, Any]:
+    """Invoke ``prov.probe``, threading ``deep_import`` only if the signature accepts it."""
+    probe_fn = prov.probe
+    try:
+        sig = inspect.signature(probe_fn)
+    except (TypeError, ValueError):
+        return probe_fn()
+    params = sig.parameters
+    deep_param = params.get("deep_import")
+    accepts_kw = (
+        deep_param is not None and deep_param.kind is not inspect.Parameter.POSITIONAL_ONLY
+    ) or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_kw:
+        return probe_fn(deep_import=deep_import)
+    return probe_fn()
+
+
 def probe_all_providers(
     *,
     providers: Mapping[str, TTSProvider] | None = None,
+    deep_import: bool = True,
 ) -> dict[str, Any]:
     """Probe all registered TTS providers and return an honest availability report."""
     registry = dict(providers) if providers is not None else build_default_providers()
     probed: dict[str, dict[str, Any]] = {}
     for pid, prov in registry.items():
         try:
-            probed[pid] = dict(prov.probe())
+            probed[pid] = dict(_call_probe(prov, deep_import=deep_import))
         except Exception as exc:  # noqa: BLE001
             probed[pid] = {
                 "provider_id": pid,
@@ -76,7 +95,12 @@ def probe_all_providers(
                 "reason": f"probe_error:{type(exc).__name__}",
             }
 
-    selection = select_tts_provider("auto", probed=probed, providers=registry)
+    selection = select_tts_provider(
+        "auto",
+        probed=probed,
+        providers=registry,
+        deep_import=deep_import,
+    )
     return {
         "available": selection.get("selected_provider") is not None,
         "recommended_provider": selection.get("selected_provider"),
@@ -127,6 +151,7 @@ def select_tts_provider(
     *,
     probed: Mapping[str, Mapping[str, Any]] | None = None,
     providers: Mapping[str, TTSProvider] | None = None,
+    deep_import: bool = True,
 ) -> dict[str, Any]:
     """Select the best available TTS provider and emit an honest ``tts_routing_receipt``."""
     pref = normalize_tts_provider_preference(preference)
@@ -143,7 +168,8 @@ def select_tts_provider(
     registry = dict(providers) if providers is not None else build_default_providers()
     if probed is None:
         probed_map: dict[str, dict[str, Any]] = {
-            pid: dict(prov.probe()) for pid, prov in registry.items()
+            pid: dict(_call_probe(prov, deep_import=deep_import))
+            for pid, prov in registry.items()
         }
     else:
         probed_map = {pid: dict(info) for pid, info in probed.items()}

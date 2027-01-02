@@ -10,12 +10,15 @@ Verifies:
 
 from __future__ import annotations
 
+import argparse
 import ast
 import importlib
+import json
 import subprocess
 from pathlib import Path
 
 from fractalpus.autopilot import immortality
+from fractalpus.commands import verify_falsify_cmd
 from fractalpus.graveyard_cells import astra_antibody_compiler
 from fractalpus.strangler_cells import (
     astra_antibody_compiler_helpers,
@@ -126,9 +129,57 @@ def test_immortality_helper_behaviors(tmp_path: Path) -> None:
     assert autopilot_immortality_helpers.classify_daemon_failure(health) == "process_dead"
 
 
+def test_verify_falsify_live_entrypoint_reaches_antibody_helpers(
+    tmp_path: Path, capsys: object
+) -> None:
+    sample = tmp_path / "sample.py"
+    sample.write_text(
+        "def risky() -> int:\n    try:\n        return 1\n    except:\n        return 0\n",
+        encoding="utf-8",
+    )
+    graveyard = tmp_path / "graveyard.jsonl"
+    graveyard.write_text(
+        json.dumps(
+            {
+                "id": "scar-ia3-bare-except",
+                "title": "avoid bare except:",
+                "severity": "critical",
+                "file_globs": ["*.py"],
+                "reason": "IA-3 live entrypoint behavioral check",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    args = argparse.Namespace(
+        json_out=True,
+        repo_root=str(tmp_path),
+        diff_base="origin/main",
+        paths=[str(sample)],
+        compile_graveyard=True,
+        graveyard_path=str(graveyard),
+        findings_json=None,
+    )
+    exit_code = verify_falsify_cmd.cmd_verify_falsify(args)
+    captured = capsys.readouterr()  # type: ignore[attr-defined]
+    payload = json.loads(captured.out)
+
+    assert exit_code in (0, 1)
+    assert payload["files_scanned"] == ["sample.py"]
+    assert payload["active_antibodies"] >= 1
+    assert payload["status"] == ("pass" if payload["passed"] else "fail")
+    assert "decision_contract" in payload
+    assert "decision_effect" in payload
+    assert any(
+        item.get("file_path") == "sample.py"
+        for item in payload["findings"]
+    ), f"Expected antibody finding for sample.py, got: {payload}"
+
+
 def test_no_init_py_modified_in_diff() -> None:
     proc = subprocess.run(
-        ["git", "diff", "--name-only", "origin/main"],
+        ["git", "diff", "--name-only", "origin/main...HEAD"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,

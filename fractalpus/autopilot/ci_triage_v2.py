@@ -103,6 +103,35 @@ _HELD_IMMUTABLE_RAIL_TOKENS: tuple[str, ...] = (
     "immutable rail",
     "immutable rails guard",
 )
+_HELD_IMMUTABLE_RAIL_LOG_TOKENS: tuple[str, ...] = (
+    *_HELD_IMMUTABLE_RAIL_TOKENS,
+    _POLICY_REVIEW_LABEL,
+)
+_UNRELATED_CODE_FAILURE_RE = re.compile(
+    r"(?im)("
+    r"\b(?:failed|error)\s+[A-Za-z0-9_./\\-]+\.py::"
+    r"|={2,}\s*(?:failures|errors)\s*={2,}"
+    r"|\b\d+\s+failed\b"
+    r"|\bassertionerror\b"
+    r"|\bimporterror\b"
+    r"|\bmodulenotfounderror\b"
+    r"|\bcannot import name\b"
+    r"|\bsyntaxerror\b"
+    r"|\btraceback \(most recent call last\)"
+    r"|\bruff\b.*\b(?:found\s+[1-9]\d*\s+error|failed|would reformat)\b"
+    r"|\bfound\s+[1-9]\d*\s+error\b"
+    r"|\b(?:flake8|black|mypy|pyright)\b.*\berror\b"
+    r"|:\d+:\d+:\s*[efw]\d{3}\b"
+    r"|\berror ts\d+\b"
+    r"|\banti_theater_guard\b.*\b(?:fail|error|violation|blocked)\b"
+    r"|\bcheck_public_hygiene\b.*\b(?:fail|error|violation|hit)\b"
+    r"|\bmerge conflict\b"
+    r"|\bconflict \(content\)"
+    r"|<<<<<<< head"
+    r"|\bautomatic merge failed\b"
+    r"|\bpytest\b.*\b(?:failed|error)\b"
+    r")"
+)
 _COMMS_ALERT_TARGETS: tuple[str, ...] = ("@cos", "#ci-heal")
 _INFRA_BILLING_ALERT_TARGETS: tuple[str, ...] = ("@l0", "@cos")
 BILLING_QUOTA_ALERT_COOLDOWN_SEC: float = 3600.0
@@ -428,6 +457,43 @@ def _is_held_immutable_rail_check(check: Mapping[str, Any]) -> bool:
                         parts.append(val)
     haystack = "\n".join(parts).lower()
     return any(tok in haystack for tok in _HELD_IMMUTABLE_RAIL_TOKENS)
+
+
+def _pr_touches_immutable_rail(changed_files: Sequence[str] | None) -> bool:
+    """Return True if any changed PR file matches ``IMMUTABLE_EXACT_FILES`` or ``IMMUTABLE_PREFIXES``."""
+    if not changed_files:
+        return False
+    try:
+        from fractalpus.rsi.immutable_rails import (
+            IMMUTABLE_EXACT_FILES,
+            IMMUTABLE_PREFIXES,
+        )
+    except (ImportError, AttributeError, OSError):
+        return False
+    exact_lower = {p.lower().replace("\\", "/") for p in IMMUTABLE_EXACT_FILES}
+    prefixes_lower = tuple(p.lower().replace("\\", "/") for p in IMMUTABLE_PREFIXES)
+    for raw in changed_files:
+        norm = _normalize_suspect_path(str(raw)).lower()
+        if not norm:
+            continue
+        if norm in exact_lower or any(norm.startswith(prefix) for prefix in prefixes_lower):
+            return True
+    return False
+
+
+def _has_unrelated_code_failure(log_text: str) -> bool:
+    """Return True if a failed CI log contains an unrelated code/test/lint/guard failure."""
+    if not log_text or not log_text.strip():
+        return False
+    return bool(_UNRELATED_CODE_FAILURE_RE.search(log_text))
+
+
+def _is_held_immutable_rail_log(log_text: str) -> bool:
+    """Return True when a failed job log reports an immutable-rail policy block."""
+    if not log_text or not log_text.strip():
+        return False
+    lower = log_text.lower()
+    return any(tok in lower for tok in _HELD_IMMUTABLE_RAIL_LOG_TOKENS)
 
 
 def extract_run_and_job_ids(details_url: str) -> tuple[str | None, str | None]:
@@ -1475,6 +1541,53 @@ class CITriageSniperV2:
                 continue
 
             log_snippet = fetched_logs.get((run_id, job_id), "") if run_id else ""
+            if not _pr_has_policy_review_label(pr):
+                pr_checks = pr.get("statusCheckRollup") or []
+                pr_failing = [
+                    c
+                    for c in pr_checks
+                    if isinstance(c, dict) and _check_status_token(c) in _FAILING_CHECK_STATES
+                ]
+                non_held = [c for c in pr_failing if not _is_held_immutable_rail_check(c)]
+                changed_files_check = self._extract_pr_changed_files(pr)
+                touches_rail = _pr_touches_immutable_rail(changed_files_check)
+                log_shows_rail = _is_held_immutable_rail_log(log_snippet)
+                has_unrelated = _has_unrelated_code_failure(log_snippet)
+                is_billing = _is_zero_step_or_billing_failure(
+                    log_snippet, check_name=check_name, check=first_fail
+                )
+                if (
+                    len(non_held) == 1
+                    and not is_billing
+                    and not has_unrelated
+                    and (log_shows_rail or (touches_rail and bool(log_snippet.strip())))
+                ):
+                    held_names = [
+                        str(c.get("name") or c.get("context") or "immutable_rail_modified")
+                        for c in pr_failing
+                    ]
+                    skip_event = {
+                        "action": "skip_held_immutable_rail",
+                        "reason": "immutable_rail_modified_awaiting_policy_review",
+                        "required_label": _POLICY_REVIEW_LABEL,
+                        "detection_source": (
+                            "failed_log" if log_shows_rail else "immutable_rail_changed_files"
+                        ),
+                        "spawn_sniper": False,
+                        "sniper_skipped": True,
+                        "launch_accepted": False,
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "branch": branch,
+                        "check_name": check_name,
+                        "held_checks": held_names,
+                        "dry_run": self.dry_run,
+                    }
+                    self._emit(skip_event)
+                    actions.append(skip_event)
+                    processed_prs.append(pr_number)
+                    continue
+
             classification = classify_failure(
                 log_snippet,
                 check_name=check_name,

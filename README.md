@@ -250,7 +250,7 @@ L0 Project Lead (strategy & ground-truth)
 2. **Disjoint `#unlimited` Worktrees & Adaptive Topology:** Complex multi-subsystem epics run the strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> /swarm` org with `one writer per file` in isolated git worktrees. Focused fixes and isolated disjoint codemods take the **1-hop sniper fast lane** (`fractalpus bus launch-sniper`) with zero multi-tier overhead.
 3. **4-System Architecture:**
    - **System-0 (Pure-Blood `fractalpus-native`, `<5ms`, `$0`):** Deterministic policy, disjoint-glob locks, routing, and SHA-256-sealed **SmartScripts v2** workflows.
-   - **System-1 (Optional Hosted `jev-1.16.0`):** Fast calibrated visual grounding, triage, and semantic classification (`https://api.typesafe.ai`).
+   - **System-1 (Optional Hosted `jev-1.16.0`):** Fast calibrated visual grounding, triage, and semantic classification (see [`docs/guide/JEV-SETUP.md`](docs/guide/JEV-SETUP.md)).
    - **System-2 (Optional DeepSeek V4.1-1214 `:floor`):** Low-cost structured planning and synthesis.
    - **Multi-Tier Antigravity & Codex Swarms:** Frontier models plan, review, and verify while faster models execute disjoint slices in parallel.
 4. **Emergent Adaptive Human-Facing Skills:** Interactive skills (`/fractalpus`, `/setup`, `/podcast`, `/feedback`, `/exorcise`) inspect your real repository context first, then generate tailored multi-round questions instead of rigid boilerplate forms.

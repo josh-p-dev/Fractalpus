@@ -18,7 +18,6 @@ from fractalpus.routing.bandit_cells.economy_models import (
     build_config_driven_arms,
     filter_allowed_arms,
 )
-from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer, _BAIArmStats
 
 DEFAULT_MIN_CALIBRATION_SAMPLES: int = 3
 
@@ -190,6 +189,8 @@ class RoutingEconomy:
         else:
             self.arms = DEFAULT_ARMS
         self.dual = LagrangianBudgetDual(total_budget=total_budget)
+        from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer
+
         self._racer = NormalMixtureBAIRacer([a.arm_id for a in self.arms])
         self.negative_ledger_path: str | None = (
             str(negative_ledger_path).strip()
@@ -221,6 +222,11 @@ class RoutingEconomy:
             self.dual = LagrangianBudgetDual.from_dict(raw["dual"])
         if isinstance(raw.get("bai_racer"), Mapping):
             try:
+                from fractalpus.specialization.bai_racing import (
+                    NormalMixtureBAIRacer,
+                    _BAIArmStats,
+                )
+
                 loaded_racer = NormalMixtureBAIRacer.from_dict(raw["bai_racer"])
                 for arm in self.arms:
                     if arm.arm_id not in loaded_racer._arms:

@@ -91,6 +91,7 @@ Package {
         Dep { name: "backpressure_s0", source: .Path { path: "../backpressure_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "quorum_fence_s0", source: .Path { path: "../quorum_fence_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "slot_cutover_s0", source: .Path { path: "../slot_cutover_s0" }, caps: [.Env, .Stdio] }
+        Dep { name: "hygiene_scan_s0", source: .Path { path: "../hygiene_scan_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

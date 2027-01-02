@@ -10,7 +10,7 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -216,6 +216,200 @@ def _emit(payload: Any, *, as_json: bool, text: str) -> None:
         print(text)
 
 
+def _extract_input_params(
+    pack: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return ``(required_params, optional_params)`` normalized from ``input_schema``."""
+    schema = pack.get("input_schema")
+    required_params: list[dict[str, Any]] = []
+    optional_params: list[dict[str, Any]] = []
+
+    if isinstance(schema, list):
+        for item in schema:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            is_req = bool(item.get("required", False))
+            entry: dict[str, Any] = {
+                "name": name,
+                "type": str(item.get("type") or "any"),
+                "required": is_req,
+            }
+            if "default" in item:
+                entry["default"] = item["default"]
+            if item.get("description"):
+                entry["description"] = str(item["description"])
+            (required_params if is_req else optional_params).append(entry)
+    elif isinstance(schema, Mapping):
+        if isinstance(schema.get("properties"), Mapping):
+            req_names = {
+                str(r).strip()
+                for r in (schema.get("required") or [])
+                if str(r).strip()
+            }
+            for raw_name, meta in schema["properties"].items():
+                name = str(raw_name).strip()
+                if not name:
+                    continue
+                is_req = name in req_names
+                meta_map = meta if isinstance(meta, Mapping) else {}
+                entry = {
+                    "name": name,
+                    "type": str(meta_map.get("type") or "any"),
+                    "required": is_req,
+                }
+                if "default" in meta_map:
+                    entry["default"] = meta_map["default"]
+                if meta_map.get("description"):
+                    entry["description"] = str(meta_map["description"])
+                (required_params if is_req else optional_params).append(entry)
+        else:
+            for raw_name, meta in schema.items():
+                name = str(raw_name).strip()
+                if not name:
+                    continue
+                if isinstance(meta, Mapping):
+                    is_req = bool(meta.get("required", False))
+                    entry = {
+                        "name": name,
+                        "type": str(meta.get("type") or "any"),
+                        "required": is_req,
+                    }
+                    if "default" in meta:
+                        entry["default"] = meta["default"]
+                else:
+                    is_req = False
+                    entry = {"name": name, "type": str(meta or "any"), "required": False}
+                (required_params if is_req else optional_params).append(entry)
+
+    return required_params, optional_params
+
+
+def _build_usage_cli(
+    pack_id: str,
+    required_params: Sequence[Mapping[str, Any]],
+) -> str:
+    """Build a copy-pasteable ``fractalpus smartscripts run`` usage command."""
+    parts = ["fractalpus", "smartscripts", "run", str(pack_id)]
+    for param in required_params:
+        name = str(param.get("name") or "").strip()
+        if name:
+            parts.extend(["--input", f"{name}=<{name}>"])
+    return " ".join(parts)
+
+
+def _load_ledger_per_skill(repo_root: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read capability-ledger per-skill counts, failing open to ``{}``."""
+    try:
+        from fractalpus.smartscripts.ledger_bridge import summarize_capability_ledger
+
+        summary = summarize_capability_ledger(repo_root=repo_root or Path.cwd())
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError, json.JSONDecodeError):
+        return {}
+    per_skill = summary.get("per_skill") if isinstance(summary, Mapping) else None
+    if not isinstance(per_skill, Mapping):
+        return {}
+    return {
+        str(k): dict(v)
+        for k, v in per_skill.items()
+        if isinstance(v, Mapping)
+    }
+
+
+def _resolve_pack_adoption(
+    pack_id: str,
+    per_skill: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Return invocation counts and adoption badge for ``pack_id``."""
+    pid = str(pack_id)
+    alt = pid.replace("-", "_")
+    candidates = (
+        pid,
+        f"smartscript:{pid}",
+        f"smartscript.{pid}",
+        f"smartscripts:{pid}",
+        f"smartscripts.{pid}",
+        alt,
+        f"smartscript:{alt}",
+        f"smartscript.{alt}",
+        f"smartscripts:{alt}",
+        f"smartscripts.{alt}",
+    )
+    invoked = 0
+    effective = 0
+    matched_key: str | None = None
+    for key in candidates:
+        entry = per_skill.get(key)
+        if entry is None:
+            continue
+        invoked += int(entry.get("invoked", 0) or 0)
+        effective += int(entry.get("effective", 0) or 0)
+        if matched_key is None:
+            matched_key = key
+
+    if invoked == 0:
+        return {
+            "invoked": 0,
+            "effective": effective,
+            "status": "unrealized",
+            "badge": "UNREALIZED_POTENTIAL",
+            "ledger_key": matched_key,
+        }
+    return {
+        "invoked": invoked,
+        "effective": effective,
+        "status": "adopted",
+        "badge": f"ADOPTED({invoked})",
+        "ledger_key": matched_key,
+    }
+
+
+def _enrich_pack(
+    pack: Mapping[str, Any],
+    per_skill: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Attach input schema summary, runnable CLI usage, and adoption badge."""
+    enriched = dict(pack)
+    pack_id = str(enriched.get("id") or enriched.get("name") or "")
+    required_params, optional_params = _extract_input_params(enriched)
+    enriched["required_inputs"] = [p["name"] for p in required_params]
+    enriched["optional_inputs"] = [p["name"] for p in optional_params]
+    enriched["input_params"] = {
+        "required": required_params,
+        "optional": optional_params,
+    }
+    enriched["usage_cli"] = _build_usage_cli(pack_id, required_params)
+    enriched["adoption"] = _resolve_pack_adoption(pack_id, per_skill)
+    return enriched
+
+
+def _format_pack_input_summary(pack: Mapping[str, Any]) -> str:
+    req = pack.get("required_inputs") or []
+    opt = pack.get("optional_inputs") or []
+    req_text = ", ".join(req) if req else "none"
+    opt_text = ", ".join(opt) if opt else "none"
+    return f"inputs: required=[{req_text}] optional=[{opt_text}]"
+
+
+def _compute_adoption_summary(packs: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    adopted = 0
+    unrealized = 0
+    for pack in packs:
+        adoption = pack.get("adoption") or {}
+        if int(adoption.get("invoked", 0) or 0) > 0:
+            adopted += 1
+        else:
+            unrealized += 1
+    return {"adopted": adopted, "unrealized": unrealized}
+
+
+def _resolve_repo_root(args: argparse.Namespace) -> Path:
+    raw = getattr(args, "repo_root", None)
+    return Path(raw) if raw else Path.cwd()
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
     from fractalpus.smartscripts.library import discover_library_packs
 
@@ -231,22 +425,41 @@ def _cmd_list(args: argparse.Namespace) -> int:
                 f"Filters: category={category or 'any'}, tag={tag or 'any'}",
                 f"Lookup source: catalog summary cache ({'hit' if cache_hit else 'miss'}, sha384)",
                 f"Matched {summary.get('count', len(packs))} pack(s) across {len(summary.get('categories', []))} category/ies",
-                "Emit pack ID, category, cost tier, and description",
+                "Emit pack ID, category, cost tier, adoption badge, input parameters, and usage CLI",
             ],
         )
         print(text)
         return 0
-    gear_counts = summarize_pack_gears(packs)
-    lines = [
-        f"{p['id']} [{p['category']}] ({p['cost_tier']}) - {p['description']}"
-        for p in packs
-    ]
+    per_skill = _load_ledger_per_skill(_resolve_repo_root(args))
+    enriched = [_enrich_pack(p, per_skill) for p in packs]
+    gear_counts = summarize_pack_gears(enriched)
+    adoption_summary = _compute_adoption_summary(enriched)
+    lines: list[str] = []
+    for p in enriched:
+        badge = p["adoption"]["badge"]
+        lines.append(
+            f"{p['id']} [{p['category']}] ({p['cost_tier']}) [{badge}] - {p['description']}"
+        )
+        lines.append(f"  {_format_pack_input_summary(p)}")
+        lines.append(f"  usage: {p['usage_cli']}")
     if lines:
-        text = "\n".join([*lines, _format_gear_summary(gear_counts)])
+        lines.append(_format_gear_summary(gear_counts))
+        lines.append(
+            f"Adoption: adopted={adoption_summary['adopted']} | "
+            f"UNREALIZED_POTENTIAL={adoption_summary['unrealized']}"
+        )
+        text = "\n".join(lines)
     else:
         text = "No SmartScript packs found."
     _emit(
-        {"ok": True, "count": len(packs), "gear_summary": gear_counts, "packs": packs},
+        {
+            "ok": True,
+            "count": len(enriched),
+            "gear_summary": gear_counts,
+            "adoption_summary": adoption_summary,
+            "unrealized_count": adoption_summary["unrealized"],
+            "packs": enriched,
+        },
         as_json=as_json,
         text=text,
     )
@@ -265,18 +478,30 @@ def _cmd_search(args: argparse.Namespace) -> int:
                 f"Query: {args.query!r} (case-insensitive substring match)",
                 f"Lookup source: catalog summary cache ({'hit' if cache_hit else 'miss'}, sha384)",
                 f"Matched {summary.get('count', len(packs))} pack(s)",
-                "Emit matching pack IDs, categories, and descriptions",
+                "Emit matching pack IDs, categories, adoption badges, inputs, and usage CLI",
             ],
         )
         print(text)
         return 0
-    lines = [
-        f"{p['id']} [{p['category']}] - {p['description']}"
-        for p in packs
-    ]
+    per_skill = _load_ledger_per_skill(_resolve_repo_root(args))
+    enriched = [_enrich_pack(p, per_skill) for p in packs]
+    adoption_summary = _compute_adoption_summary(enriched)
+    lines: list[str] = []
+    for p in enriched:
+        badge = p["adoption"]["badge"]
+        lines.append(f"{p['id']} [{p['category']}] [{badge}] - {p['description']}")
+        lines.append(f"  {_format_pack_input_summary(p)}")
+        lines.append(f"  usage: {p['usage_cli']}")
     text = "\n".join(lines) if lines else f"No SmartScript packs matching {args.query!r}."
     _emit(
-        {"ok": True, "query": args.query, "count": len(packs), "packs": packs},
+        {
+            "ok": True,
+            "query": args.query,
+            "count": len(enriched),
+            "adoption_summary": adoption_summary,
+            "unrealized_count": adoption_summary["unrealized"],
+            "packs": enriched,
+        },
         as_json=bool(args.json),
         text=text,
     )
@@ -291,8 +516,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             f"fractalpus catalog inspect {args.pack_id}",
             [
                 f"Resolve pack ID {args.pack_id!r} in the SmartScript library registry",
-                "Verify entrypoint availability and construct example CLI invocation",
-                "Emit pack metadata (id, name, category, description, entrypoint)",
+                "Verify entrypoint availability, input schema, and ledger adoption status",
+                "Emit pack metadata (id, name, category, description, inputs, adoption, usage CLI)",
             ],
         )
         print(text)
@@ -303,16 +528,25 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         err = {"ok": False, "error": str(exc)}
         _emit(err, as_json=bool(args.json), text=f"error: {exc}")
         return 1
-    gears = _extract_pack_gears(spec)
+    per_skill = _load_ledger_per_skill(_resolve_repo_root(args))
+    enriched = _enrich_pack(spec, per_skill)
+    gears = _extract_pack_gears(enriched)
     gear_text = ", ".join(f"{g} ({_GEAR_LABELS[g]})" for g in gears)
+    adoption = enriched["adoption"]
+    req_text = ", ".join(enriched["required_inputs"]) or "none"
+    opt_text = ", ".join(enriched["optional_inputs"]) or "none"
     text = (
-        f"{spec['id']} ({spec['name']}) [{spec['category']}]\n"
-        f"Description: {spec['description']}\n"
+        f"{enriched['id']} ({enriched['name']}) [{enriched['category']}]\n"
+        f"Description: {enriched['description']}\n"
+        f"Adoption: {adoption['badge']} (invoked={adoption['invoked']}, effective={adoption['effective']})\n"
         f"Gears: {gear_text}\n"
-        f"Entrypoint: {spec.get('entrypoint') or 'none'} (callable={spec['callable_available']})\n"
-        f"Example: {spec['example_cli']}"
+        f"Required inputs: {req_text}\n"
+        f"Optional inputs: {opt_text}\n"
+        f"Entrypoint: {enriched.get('entrypoint') or 'none'} (callable={enriched['callable_available']})\n"
+        f"Usage: {enriched['usage_cli']}\n"
+        f"Example: {enriched.get('example_cli') or enriched['usage_cli']}"
     )
-    _emit({"ok": True, "gears": gears, "pack": spec}, as_json=bool(args.json), text=text)
+    _emit({"ok": True, "gears": gears, "pack": enriched}, as_json=bool(args.json), text=text)
     return 0
 
 
@@ -405,18 +639,21 @@ def register_parser(
     p_list = sub.add_parser("list", help="List discovered SmartScript packs.")
     p_list.add_argument("--category", default=None, help="Filter by category.")
     p_list.add_argument("--tag", default=None, help="Filter by tag.")
+    p_list.add_argument("--repo-root", default=None, help="Repository root for capability-ledger lookup.")
     p_list.add_argument("--explain", action="store_true", help="Show a human-readable step preview in text mode.")
     p_list.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_list.set_defaults(catalog_handler=_cmd_list)
 
     p_search = sub.add_parser("search", help="Search SmartScript packs by substring query.")
     p_search.add_argument("query", help="Case-insensitive search query.")
+    p_search.add_argument("--repo-root", default=None, help="Repository root for capability-ledger lookup.")
     p_search.add_argument("--explain", action="store_true", help="Show a human-readable step preview in text mode.")
     p_search.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_search.set_defaults(catalog_handler=_cmd_search)
 
     p_inspect = sub.add_parser("inspect", help="Inspect a SmartScript pack.")
     p_inspect.add_argument("pack_id", help="Pack ID to inspect.")
+    p_inspect.add_argument("--repo-root", default=None, help="Repository root for capability-ledger lookup.")
     p_inspect.add_argument("--explain", action="store_true", help="Show a human-readable step preview in text mode.")
     p_inspect.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_inspect.set_defaults(catalog_handler=_cmd_inspect)

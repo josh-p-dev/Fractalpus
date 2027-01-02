@@ -8,10 +8,12 @@ imports lazy inside handlers to preserve the sterile import gate.
 from __future__ import annotations
 
 import argparse
+import difflib
 import importlib
 import json
 import math
 import time
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -224,6 +226,249 @@ def check_imports(
     return results
 
 
+def _parse_input_pairs(pairs: Sequence[str]) -> tuple[dict[str, str], list[str]]:
+    """Parse repeatable ``K=V`` CLI input pairs, returning ``(values, errors)``."""
+    parsed: dict[str, str] = {}
+    errors: list[str] = []
+    for item in pairs:
+        if "=" not in item:
+            errors.append(f"invalid --input {item!r}: expected K=V format")
+            continue
+        key, val = item.split("=", 1)
+        clean_key = key.strip()
+        if not clean_key:
+            errors.append(f"invalid --input {item!r}: key cannot be empty")
+            continue
+        parsed[clean_key] = val
+    return parsed, errors
+
+
+def _normalize_input_schema(schema: Any) -> list[dict[str, Any]]:
+    """Normalize list-style, JSON-Schema, or mapping ``input_schema`` definitions."""
+    normalized: list[dict[str, Any]] = []
+    if isinstance(schema, list):
+        for item in schema:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            normalized.append(
+                {
+                    "name": name,
+                    "type": str(item.get("type") or "any"),
+                    "required": bool(item.get("required", False)),
+                }
+            )
+    elif isinstance(schema, Mapping):
+        if isinstance(schema.get("properties"), Mapping):
+            req_names = {
+                str(r).strip()
+                for r in (schema.get("required") or [])
+                if str(r).strip()
+            }
+            for raw_name, meta in schema["properties"].items():
+                name = str(raw_name).strip()
+                if not name:
+                    continue
+                meta_map = meta if isinstance(meta, Mapping) else {}
+                normalized.append(
+                    {
+                        "name": name,
+                        "type": str(meta_map.get("type") or "any"),
+                        "required": name in req_names,
+                    }
+                )
+        else:
+            for raw_name, meta in schema.items():
+                name = str(raw_name).strip()
+                if not name:
+                    continue
+                if isinstance(meta, Mapping):
+                    normalized.append(
+                        {
+                            "name": name,
+                            "type": str(meta.get("type") or "any"),
+                            "required": bool(meta.get("required", False)),
+                        }
+                    )
+                else:
+                    normalized.append(
+                        {
+                            "name": name,
+                            "type": str(meta or "any"),
+                            "required": False,
+                        }
+                    )
+    return normalized
+
+
+def _load_manifest_dict(path: Path) -> dict[str, Any] | None:
+    suffix = path.suffix.lower()
+    try:
+        text = path.read_text(encoding="utf-8")
+        if suffix == ".json":
+            data = json.loads(text)
+            return data if isinstance(data, dict) else None
+        if suffix == ".toml" and tomllib is not None:
+            data = tomllib.loads(text)
+            return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return None
+
+
+def _resolve_target_schema(
+    target_skill: str,
+    *,
+    repo_root: Path,
+    manifests_dir: str | None = None,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Resolve declared input schema for ``target_skill`` from manifests or library."""
+    needle = target_skill.strip()
+    dirs = _discover_manifest_dirs(repo_root, manifests_dir)
+    for path in _collect_manifest_files(dirs):
+        data = _load_manifest_dict(path)
+        if not data:
+            continue
+        identities = {
+            str(data.get("id") or "").strip(),
+            str(data.get("name") or "").strip(),
+        }
+        if needle in identities:
+            return _normalize_input_schema(data.get("input_schema")), str(path)
+
+    try:
+        from fractalpus.smartscripts.library import inspect_library_pack
+
+        spec = inspect_library_pack(needle)
+    except (KeyError, ImportError, OSError, ValueError):
+        return None, None
+    return _normalize_input_schema(spec.get("input_schema")), f"library:{needle}"
+
+
+def validate_inputs_for_skill(
+    target_skill: str,
+    raw_inputs: Sequence[str],
+    *,
+    repo_root: Path,
+    manifests_dir: str | None = None,
+) -> dict[str, Any]:
+    """Validate ``--input K=V`` pairs against a SmartScript's declared input schema."""
+    start = time.perf_counter()
+    provided, parse_errors = _parse_input_pairs(raw_inputs)
+    if parse_errors:
+        return {
+            "kind": "input",
+            "target": target_skill,
+            "status": "fail",
+            "duration_ms": _safe_duration_ms(start, time.perf_counter()),
+            "detail": "; ".join(parse_errors),
+            "remediation": "Pass each input using --input key=value (for example: --input repo_root=.).",
+            "missing_required": [],
+            "unknown_keys": [],
+            "suggestions": {},
+            "valid_keys": [],
+            "required_keys": [],
+            "optional_keys": [],
+            "provided_keys": sorted(provided),
+        }
+
+    schema, source = _resolve_target_schema(
+        target_skill,
+        repo_root=repo_root,
+        manifests_dir=manifests_dir,
+    )
+    if schema is None:
+        return {
+            "kind": "input",
+            "target": target_skill,
+            "status": "fail",
+            "duration_ms": _safe_duration_ms(start, time.perf_counter()),
+            "detail": f"unknown SmartScript {target_skill!r}: cannot validate inputs",
+            "remediation": "Run `fractalpus catalog list` to inspect valid SmartScript IDs or pass --manifests-dir.",
+            "missing_required": [],
+            "unknown_keys": [],
+            "suggestions": {},
+            "valid_keys": [],
+            "required_keys": [],
+            "optional_keys": [],
+            "provided_keys": sorted(provided),
+        }
+
+    required_keys = [p["name"] for p in schema if p["required"]]
+    optional_keys = [p["name"] for p in schema if not p["required"]]
+    valid_keys = [*required_keys, *optional_keys]
+    valid_key_set = set(valid_keys)
+
+    missing_required = [
+        key
+        for key in required_keys
+        if key not in provided or not str(provided[key]).strip()
+    ]
+    unknown_keys = sorted(key for key in provided if key not in valid_key_set)
+    suggestions: dict[str, str] = {}
+    for bad_key in unknown_keys:
+        matches = difflib.get_close_matches(bad_key, valid_keys, n=1, cutoff=0.5)
+        if matches:
+            suggestions[bad_key] = matches[0]
+
+    problems: list[str] = []
+    remediations: list[str] = []
+    if missing_required:
+        miss_list = ", ".join(missing_required)
+        problems.append(f"missing required input(s): {miss_list}")
+        add_flags = " ".join(f"--input {k}=<{k}>" for k in missing_required)
+        remediations.append(f"Provide missing required input(s): {add_flags}")
+    if unknown_keys:
+        unk_parts: list[str] = []
+        for bad_key in unknown_keys:
+            suggestion = suggestions.get(bad_key)
+            if suggestion:
+                unk_parts.append(f"{bad_key} (did you mean {suggestion!r}?)")
+                remediations.append(f"Replace unknown key --input {bad_key}=... with --input {suggestion}=...")
+            else:
+                unk_parts.append(bad_key)
+        problems.append(f"unknown input(s): {', '.join(unk_parts)}")
+        valid_text = ", ".join(valid_keys) if valid_keys else "none"
+        remediations.append(f"Valid input keys for {target_skill}: {valid_text}")
+
+    if problems:
+        return {
+            "kind": "input",
+            "target": target_skill,
+            "status": "fail",
+            "duration_ms": _safe_duration_ms(start, time.perf_counter()),
+            "detail": "; ".join(problems),
+            "remediation": "; ".join(remediations),
+            "schema_source": source,
+            "missing_required": missing_required,
+            "unknown_keys": unknown_keys,
+            "suggestions": suggestions,
+            "valid_keys": valid_keys,
+            "required_keys": required_keys,
+            "optional_keys": optional_keys,
+            "provided_keys": sorted(provided),
+        }
+
+    return {
+        "kind": "input",
+        "target": target_skill,
+        "status": "pass",
+        "duration_ms": _safe_duration_ms(start, time.perf_counter()),
+        "detail": f"inputs valid for {target_skill} (provided={len(provided)}, required={len(required_keys)})",
+        "remediation": "",
+        "schema_source": source,
+        "missing_required": [],
+        "unknown_keys": [],
+        "suggestions": {},
+        "valid_keys": valid_keys,
+        "required_keys": required_keys,
+        "optional_keys": optional_keys,
+        "provided_keys": sorted(provided),
+    }
+
+
 def _compute_overall_verdict(checks: list[dict[str, Any]]) -> str:
     statuses = {c.get("status") for c in checks}
     if "fail" in statuses:
@@ -239,6 +484,8 @@ def run_preflight(
     manifests_dir: str | None = None,
     skip_imports: bool = False,
     import_targets: tuple[str, ...] = _DEFAULT_IMPORT_TARGETS,
+    target_skill: str | None = None,
+    inputs: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Run SmartScripts preflight checks and return a structured report."""
     root = (repo_root or Path.cwd()).resolve()
@@ -246,12 +493,34 @@ def run_preflight(
 
     manifest_checks = check_manifests(root, manifests_dir=manifests_dir)
     import_checks = [] if skip_imports else check_imports(targets=import_targets)
-    checks = [*manifest_checks, *import_checks]
+    input_checks: list[dict[str, Any]] = []
+    raw_inputs = list(inputs or ())
+    if target_skill:
+        input_checks.append(
+            validate_inputs_for_skill(
+                target_skill,
+                raw_inputs,
+                repo_root=root,
+                manifests_dir=manifests_dir,
+            )
+        )
+    elif raw_inputs:
+        input_checks.append(
+            {
+                "kind": "input",
+                "target": "<unspecified>",
+                "status": "fail",
+                "duration_ms": 0.0,
+                "detail": "--input was provided without --skill <pack_id>",
+                "remediation": "Specify --skill <pack_id> alongside --input K=V to validate against its schema.",
+            }
+        )
+    checks = [*manifest_checks, *import_checks, *input_checks]
 
     verdict = _compute_overall_verdict(checks)
     total_duration_ms = _safe_duration_ms(total_start, time.perf_counter())
 
-    return {
+    report: dict[str, Any] = {
         "schema_version": "1.0",
         "command": "smartscripts-preflight",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -268,6 +537,9 @@ def run_preflight(
         },
         "checks": checks,
     }
+    if input_checks:
+        report["input_validation"] = input_checks[0]
+    return report
 
 
 def _format_human(report: dict[str, Any]) -> str:
@@ -333,6 +605,20 @@ def register_parser(
         action="store_true",
         help="Skip lazy import health probes.",
     )
+    parser.add_argument(
+        "--skill",
+        "--pack",
+        dest="target_skill",
+        default=None,
+        help="Target SmartScript ID/name to validate --input K=V arguments against.",
+    )
+    parser.add_argument(
+        "--input",
+        action="append",
+        default=[],
+        metavar="K=V",
+        help="Input key=value pair to validate pre-dispatch (repeatable).",
+    )
     parser.set_defaults(func=cmd_smartscripts_preflight)
     return parser
 
@@ -344,6 +630,8 @@ def cmd_smartscripts_preflight(args: argparse.Namespace) -> int:
         repo_root=repo_root,
         manifests_dir=args.manifests_dir,
         skip_imports=bool(args.skip_imports),
+        target_skill=getattr(args, "target_skill", None),
+        inputs=getattr(args, "input", None),
     )
     if args.as_json:
         print(json.dumps(report, indent=2, sort_keys=True))

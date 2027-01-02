@@ -9,6 +9,7 @@ plus an in-module native-enabled deny-parity canary.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -18,8 +19,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Callable, Sequence
+import uuid
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -183,6 +186,277 @@ _NATIVE_FALLBACK_STDERR_TOKENS: tuple[str, ...] = (
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+_GLOBAL_UPGRADE_LOCK_ENV = "FRACTALPUS_GLOBAL_UPGRADE_LOCK_PATH"
+_GLOBAL_UPGRADE_LOCK_FILENAME = ".upgrade_in_progress.lock"
+_GLOBAL_UPGRADE_LOCK_REENTRANT_GUARD = threading.RLock()
+_GLOBAL_UPGRADE_LOCK_STATE: dict[str, dict[str, Any]] = {}
+
+
+class UserGlobalUpgradeLockError(RuntimeError):
+    """Raised when the user-global upgrade lock cannot be acquired."""
+
+
+def resolve_user_global_upgrade_lock_path(lock_path: Path | str | None = None) -> Path:
+    """Resolve the user-global upgrade lock path (overridable via arg or env var)."""
+    if lock_path is not None:
+        return Path(lock_path).expanduser().resolve()
+    env_override = os.environ.get(_GLOBAL_UPGRADE_LOCK_ENV, "").strip()
+    if env_override:
+        return Path(env_override).expanduser().resolve()
+    return (Path.home() / ".fractalpus" / _GLOBAL_UPGRADE_LOCK_FILENAME).resolve()
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if ``pid`` refers to a live OS process."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            process_query_limited_info = 0x1000
+            still_active = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == still_active
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_payload(lock_file: Path) -> dict[str, Any]:
+    """Best-effort JSON read of a lock file payload."""
+    try:
+        raw = json.loads(lock_file.read_text(encoding="utf-8-sig"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+
+
+def _is_global_lock_stale(
+    payload: dict[str, Any],
+    lock_file: Path,
+    *,
+    stale_ttl_s: float,
+    now_epoch: float,
+) -> bool:
+    """Return True when the lock holder PID is dead or the lock TTL has expired."""
+    raw_pid = payload.get("pid")
+    holder_pid = 0
+    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+        holder_pid = raw_pid
+    elif isinstance(raw_pid, str) and raw_pid.strip().isdigit():
+        holder_pid = int(raw_pid.strip())
+
+    if holder_pid > 0 and not _is_pid_alive(holder_pid):
+        return True
+
+    started_epoch: float | None = None
+    raw_started = payload.get("started_epoch")
+    if isinstance(raw_started, (int, float)) and not isinstance(raw_started, bool):
+        started_epoch = float(raw_started)
+    if started_epoch is None:
+        try:
+            started_epoch = float(lock_file.stat().st_mtime)
+        except OSError:
+            return True
+
+    if stale_ttl_s > 0.0 and (now_epoch - started_epoch) >= stale_ttl_s:
+        return True
+
+    return holder_pid <= 0 and (now_epoch - started_epoch) >= 5.0
+
+
+@contextlib.contextmanager
+def user_global_upgrade_lock(
+    lock_path: Path | str | None = None,
+    *,
+    timeout_s: float = 30.0,
+    stale_ttl_s: float = 600.0,
+    poll_interval_s: float = 0.05,
+) -> Iterator[Path]:
+    """Cross-platform, same-process re-entrant user-global upgrade lock.
+
+    Atomically creates ``~/.fractalpus/.upgrade_in_progress.lock`` (or override)
+    with ``O_CREAT | O_EXCL``, recovers stale locks (dead PID or expired TTL),
+    waits up to ``timeout_s`` on live contention, and unlinks in ``finally``.
+    """
+    target = resolve_user_global_upgrade_lock_path(lock_path)
+    lock_key = os.path.normcase(str(target))
+    current_tid = threading.get_ident()
+    current_pid = os.getpid()
+
+    # Fast-path same-process re-entrancy (prevents local_main_sync -> local_self_upgrade self-deadlock).
+    with _GLOBAL_UPGRADE_LOCK_REENTRANT_GUARD:
+        entry = _GLOBAL_UPGRADE_LOCK_STATE.get(lock_key)
+        if entry is not None and entry.get("pid") == current_pid:
+            entry["depth"] = int(entry.get("depth", 0)) + 1
+            entered_reentrant = True
+        else:
+            entered_reentrant = False
+
+    if entered_reentrant:
+        try:
+            yield target
+        finally:
+            with _GLOBAL_UPGRADE_LOCK_REENTRANT_GUARD:
+                entry = _GLOBAL_UPGRADE_LOCK_STATE.get(lock_key)
+                if entry is not None:
+                    new_depth = int(entry.get("depth", 1)) - 1
+                    if new_depth <= 0:
+                        _GLOBAL_UPGRADE_LOCK_STATE.pop(lock_key, None)
+                    else:
+                        entry["depth"] = new_depth
+        return
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    acquired = False
+    last_holder: dict[str, Any] = {}
+
+    while True:
+        try:
+            fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                payload = {
+                    "schema_version": _SCHEMA_VERSION,
+                    "pid": current_pid,
+                    "tid": current_tid,
+                    "token": token,
+                    "timestamp_utc": _utc_now_iso(),
+                    "started_epoch": time.time(),
+                }
+                os.write(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            last_holder = _read_lock_payload(target)
+            if _is_global_lock_stale(
+                last_holder,
+                target,
+                stale_ttl_s=float(stale_ttl_s),
+                now_epoch=time.time(),
+            ):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                holder_pid = last_holder.get("pid")
+                raise UserGlobalUpgradeLockError(
+                    f"Timed out waiting for user-global upgrade lock {target} "
+                    f"(held by pid={holder_pid}, timeout_s={timeout_s})"
+                ) from None
+            time.sleep(max(0.01, float(poll_interval_s)))
+
+    with _GLOBAL_UPGRADE_LOCK_REENTRANT_GUARD:
+        _GLOBAL_UPGRADE_LOCK_STATE[lock_key] = {
+            "pid": current_pid,
+            "token": token,
+            "depth": 1,
+        }
+    try:
+        yield target
+    finally:
+        should_unlink = False
+        with _GLOBAL_UPGRADE_LOCK_REENTRANT_GUARD:
+            entry = _GLOBAL_UPGRADE_LOCK_STATE.get(lock_key)
+            if entry is not None and entry.get("token") == token:
+                new_depth = int(entry.get("depth", 1)) - 1
+                if new_depth <= 0:
+                    _GLOBAL_UPGRADE_LOCK_STATE.pop(lock_key, None)
+                    should_unlink = True
+                else:
+                    entry["depth"] = new_depth
+        if acquired and should_unlink:
+            try:
+                current_payload = _read_lock_payload(target)
+                if not current_payload or current_payload.get("token") == token:
+                    target.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _available_ram_mb() -> float | None:
+    """Best-effort available physical RAM in MiB, or None if unavailable."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat_buf = _MemStatusEx()
+            stat_buf.dwLength = ctypes.sizeof(_MemStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat_buf)):
+                return float(stat_buf.ullAvailPhys) / (1024.0 * 1024.0)
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(parts[1]) / 1024.0
+        except OSError:
+            return None
+    return None
+
+
+def _compute_parallel_worker_count(
+    item_count: int,
+    *,
+    cpu_count: int | None = None,
+    ram_mb_probe: Callable[[], float | None] | None = None,
+) -> int:
+    """Size a thread pool dynamically from real OS CPU/RAM headroom (zero invented caps)."""
+    count = int(item_count)
+    if count <= 1:
+        return max(1, count)
+    cpu_headroom = (os.cpu_count() if cpu_count is None else cpu_count) or 1
+    ram_mb = _available_ram_mb() if ram_mb_probe is None else ram_mb_probe()
+    if ram_mb is not None and ram_mb > 0.0:
+        # Budget ~128 MiB per concurrent pip/canary subprocess.
+        ram_headroom = max(1, int(ram_mb // 128.0))
+        headroom = min(cpu_headroom, ram_headroom)
+    else:
+        headroom = cpu_headroom
+    return max(1, min(count, headroom))
 
 
 def _sha256_file(path: Path) -> str:
@@ -1237,6 +1511,48 @@ def _extract_wheel_verification_digests(whl: Path) -> dict[str, str]:
     )
 
 
+def _probe_installed_wheel_meta(
+    exe: str,
+    tmp_cwd: str,
+    clean_env: dict[str, str],
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Read installed fractalpus ``_WHEEL_INSTALL_META_FILENAME`` inside ``exe`` if present."""
+    snippet = (
+        "import importlib.util, json, os, pathlib; "
+        "spec = importlib.util.find_spec('fractalpus'); "
+        "pkg_dir = pathlib.Path(spec.origin).resolve().parent if spec and spec.origin else None; "
+        f"meta_p = pkg_dir / {_WHEEL_INSTALL_META_FILENAME!r} if pkg_dir else None; "
+        "data = json.loads(meta_p.read_text(encoding='utf-8-sig')) if meta_p and meta_p.is_file() else None; "
+        "print(json.dumps({'pkg_dir': str(pkg_dir) if pkg_dir else '', 'meta': data}))"
+    )
+    try:
+        proc = subprocess.run(
+            [exe, "-I", "-B", "-c", snippet],
+            cwd=tmp_cwd,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    raw_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not raw_lines:
+        return None
+    try:
+        parsed = json.loads(raw_lines[-1])
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _install_single_wheel_and_verify(
     exe: str,
     whl: Path,
@@ -1248,12 +1564,15 @@ def _install_single_wheel_and_verify(
     expected_commit_sha: str | None = None,
     expected_wheel_sha256: str = "",
     expected_digests: dict[str, str] | None = None,
+    meta_probe: Callable[..., dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     digests_to_check = dict(expected_digests or {})
     check_files = sorted(digests_to_check.keys())
     row: dict[str, Any] = {
         "interpreter": exe,
         "ok": False,
+        "skipped": False,
+        "reason": "",
         "version": "",
         "is_site_packages": False,
         "package_location": "",
@@ -1265,6 +1584,25 @@ def _install_single_wheel_and_verify(
         "error": None,
     }
     try:
+        if expected_wheel_sha256:
+            probe_fn = _probe_installed_wheel_meta if meta_probe is None else meta_probe
+            existing_info = probe_fn(exe, tmp_cwd, clean_env)
+            meta = existing_info.get("meta") if isinstance(existing_info, dict) else None
+            pkg_dir_existing = str(existing_info.get("pkg_dir") or "") if isinstance(existing_info, dict) else ""
+            if isinstance(meta, dict):
+                installed_sha = str(meta.get("wheel_sha256") or "").strip().lower()
+                installed_ver = str(meta.get("version") or "").strip()
+                ver_ok = (not norm_expected) or (installed_ver.lstrip("v") == norm_expected)
+                if installed_sha and installed_sha == expected_wheel_sha256.lower() and ver_ok:
+                    row["ok"] = True
+                    row["skipped"] = True
+                    row["reason"] = "wheel_sha256_match"
+                    row["version"] = installed_ver
+                    row["package_location"] = pkg_dir_existing
+                    row["is_site_packages"] = True
+                    row["verified_files"] = check_files
+                    return row
+
         from fractalpus.upgrade_cells.upgrade_sentinel_lock import (
             upgrade_in_progress_lock,
         )
@@ -1401,6 +1739,9 @@ def install_wheel_across_interpreters(
     expected_version: str | None = None,
     expected_commit_sha: str | None = None,
     timeout: float | None = None,
+    installer: Callable[..., dict[str, Any]] | None = None,
+    cpu_count: int | None = None,
+    ram_mb_probe: Callable[[], float | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Force-reinstall wheel across all interpreters in parallel and verify import with ``PYTHONPATH=''``."""
     whl = Path(wheel_path).expanduser().resolve()
@@ -1417,10 +1758,11 @@ def install_wheel_across_interpreters(
     clean_env = dict(os.environ)
     clean_env["PYTHONPATH"] = ""
 
+    install_fn = _install_single_wheel_and_verify if installer is None else installer
     with tempfile.TemporaryDirectory(prefix="fractalpus-whl-verify-") as tmp_cwd:
         if len(exe_list) == 1:
             return [
-                _install_single_wheel_and_verify(
+                install_fn(
                     exe_list[0],
                     whl,
                     tmp_cwd,
@@ -1432,11 +1774,16 @@ def install_wheel_across_interpreters(
                     expected_digests=expected_digests,
                 )
             ]
-        # Parallelize across all discovered interpreters (no static invented cap).
-        with ThreadPoolExecutor(max_workers=len(exe_list)) as pool:
+        # Parallelize across interpreters sized dynamically from real OS CPU/RAM headroom.
+        worker_count = _compute_parallel_worker_count(
+            len(exe_list),
+            cpu_count=cpu_count,
+            ram_mb_probe=ram_mb_probe,
+        )
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
             futures = [
                 pool.submit(
-                    _install_single_wheel_and_verify,
+                    install_fn,
                     exe,
                     whl,
                     tmp_cwd,
@@ -2007,7 +2354,8 @@ def _verify_plugin_slot(
     if len(interpreters) <= 1:
         iso_results = [_run_iso_canary(exe) for exe in interpreters]
     else:
-        with ThreadPoolExecutor(max_workers=len(interpreters)) as pool:
+        worker_count = _compute_parallel_worker_count(len(interpreters))
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
             iso_results = list(pool.map(_run_iso_canary, interpreters))
     canary_5of5_ok = (not violations) and bool(iso_results) and all(r.get("ok") is True for r in iso_results)
 
@@ -2856,7 +3204,7 @@ def run_local_self_upgrade(
         )
         return receipt
 
-    with _self_upgrade_single_flight_lock(
+    with user_global_upgrade_lock(), _self_upgrade_single_flight_lock(
         live_plugin,
         metadata={"version": version, "merge_commit_sha": merge_sha},
     ) as (sf_acquired, sf_holder):

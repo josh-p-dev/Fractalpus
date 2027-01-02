@@ -44,6 +44,7 @@ from fractalpus.local_self_upgrade import (
     install_wheel_across_interpreters,
     is_fractalpus_source_checkout,
     run_local_self_upgrade_cli,
+    user_global_upgrade_lock,
 )
 from fractalpus.upgrade_cells.activation_receipt import (
     PLUGIN_RECEIPT_NAME,
@@ -1118,6 +1119,33 @@ def run_local_main_with_full_sync(
     python_prober: Callable[[str | Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run resilient shadow eviction, local-main upgrade, full sync, and receipt writes."""
+    dry_run = bool(getattr(args, "dry_run", False))
+    _global_lock_stack = contextlib.ExitStack()
+    if not dry_run:
+        _global_lock_stack.enter_context(user_global_upgrade_lock())
+    try:
+        return _run_local_main_with_full_sync_inner(
+            args,
+            upgrade_runner=upgrade_runner,
+            repo_root=repo_root,
+            plugins_dir=plugins_dir,
+            home_dir=home_dir,
+            python_prober=python_prober,
+        )
+    finally:
+        _global_lock_stack.close()
+
+
+def _run_local_main_with_full_sync_inner(
+    args: argparse.Namespace,
+    *,
+    upgrade_runner: Callable[[argparse.Namespace], int] | None = None,
+    repo_root: Path | None = None,
+    plugins_dir: Path | None = None,
+    home_dir: Path | None = None,
+    python_prober: Callable[[str | Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Inner implementation of ``run_local_main_with_full_sync`` under the global upgrade lock."""
     raw_repo = (
         repo_root
         if repo_root is not None

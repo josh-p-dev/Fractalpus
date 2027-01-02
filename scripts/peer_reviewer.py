@@ -82,6 +82,44 @@ def _normalize_diff_path(path: str) -> str:
     return norm
 
 
+def _is_excluded_diff_path(path: str) -> bool:
+    """Return True if path is an internal ops/git/lock artifact excluded from peer review."""
+    norm = _normalize_diff_path(path)
+    if not norm:
+        return False
+    return (
+        norm in {".ops", ".git"}
+        or norm.startswith((".ops/", ".git/"))
+        or norm.endswith(".lock")
+    )
+
+
+def _filter_diff_text(diff_text: str) -> str:
+    """Strip unified diff sections belonging to excluded paths (.ops/, .git/, *.lock)."""
+    if not diff_text:
+        return ""
+    kept_sections: list[str] = []
+    current_lines: list[str] = []
+    skip_current = False
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            if current_lines and not skip_current:
+                kept_sections.append("".join(current_lines))
+            current_lines = [line]
+            skip_current = False
+            parts = line.strip().split()
+            if len(parts) >= 4:
+                a_path = parts[2].removeprefix("a/")
+                b_path = parts[3].removeprefix("b/")
+                if _is_excluded_diff_path(a_path) or _is_excluded_diff_path(b_path):
+                    skip_current = True
+        else:
+            current_lines.append(line)
+    if current_lines and not skip_current:
+        kept_sections.append("".join(current_lines))
+    return "".join(kept_sections)
+
+
 def classify_diff_blast_radius(files: Sequence[str]) -> dict[str, Any]:
     """Classify changed files as doc-only and/or high-blast-radius.
 
@@ -450,10 +488,25 @@ def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
     # Claude Code info
     claude_enabled = bool(claude_cfg.get("enabled", _DEFAULT_CONFIG["claude_code"]["enabled"]))
     claude_cli = str(claude_cfg.get("cli", _DEFAULT_CONFIG["claude_code"]["cli"]))
+    claude_binary_path: str | None = None
+    claude_mod = _get_claude_portable()
+    if claude_mod is not None and hasattr(claude_mod, "discover_claude_cli"):
+        try:
+            claude_binary_path = claude_mod.discover_claude_cli()
+        except Exception:
+            claude_binary_path = None
+    if not claude_binary_path:
+        claude_binary_path = shutil.which(claude_cli) or (
+            claude_cli if Path(claude_cli).is_file() and os.access(claude_cli, os.X_OK) else None
+        )
     claude_direct = bool(shutil.which(claude_cli)) or (Path(claude_cli).is_file() and os.access(claude_cli, os.X_OK))
-    claude_available = claude_direct or _can_discover_claude()
+    claude_available = bool(claude_binary_path) or claude_direct or _can_discover_claude()
     claude_cli_available = claude_available
-    claude_model = claude_cfg.get("default_model") or _resolve_ssot_default_model("claude_code", cwd=eff_cwd)
+    raw_repo_cfg = _read_json_dict(eff_cwd / ".ops" / "fractalpus.json")
+    raw_peer_rev = raw_repo_cfg.get("peer_reviewers") if isinstance(raw_repo_cfg.get("peer_reviewers"), dict) else {}
+    raw_repo_claude = raw_peer_rev.get("claude_code") if isinstance(raw_peer_rev.get("claude_code"), dict) else {}
+    raw_claude_model = raw_repo_claude.get("default_model")
+    claude_model = raw_claude_model.strip() if isinstance(raw_claude_model, str) and raw_claude_model.strip() else None
     claude_effort = str(claude_cfg.get("effort", _DEFAULT_CONFIG["claude_code"]["effort"]))
 
     providers = {
@@ -470,6 +523,9 @@ def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
             "cli": claude_cli,
             "cli_available": claude_cli_available,
             "available": claude_available,
+            "binary_path": claude_binary_path,
+            "consent_status": "granted" if claude_enabled else "unasked",
+            "next_step": "already enabled" if claude_enabled else "fractalpus peer-review enable claude-code",
             "default_model": claude_model,
             "effort": claude_effort,
         },
@@ -604,9 +660,9 @@ def _collect_git_diff(
     files = [
         line.strip()
         for line in ((names_res.stdout if names_res and names_res.returncode == 0 else "") or "").splitlines()
-        if line.strip()
+        if line.strip() and not _is_excluded_diff_path(line.strip())
     ]
-    diff_text = (diff_res.stdout if diff_res and diff_res.returncode == 0 else "") or ""
+    diff_text = _filter_diff_text((diff_res.stdout if diff_res and diff_res.returncode == 0 else "") or "")
 
     if not base:
         untracked_res = _run_git(["ls-files", "--others", "--exclude-standard"])
@@ -614,7 +670,7 @@ def _collect_git_diff(
             seen = set(files)
             for line in untracked_res.stdout.splitlines():
                 item = line.strip()
-                if item and item not in seen:
+                if item and item not in seen and not _is_excluded_diff_path(item):
                     files.append(item)
                     seen.add(item)
 
@@ -623,8 +679,12 @@ def _collect_git_diff(
             fb_names = _run_git(["diff", "--name-only", f"{ref}...HEAD"])
             if fb_names is not None and fb_names.returncode == 0 and fb_names.stdout.strip():
                 fb_diff = _run_git(["diff", f"{ref}...HEAD"])
-                files = [line.strip() for line in fb_names.stdout.splitlines() if line.strip()]
-                diff_text = (fb_diff.stdout if fb_diff and fb_diff.returncode == 0 else "") or ""
+                files = [
+                    line.strip()
+                    for line in fb_names.stdout.splitlines()
+                    if line.strip() and not _is_excluded_diff_path(line.strip())
+                ]
+                diff_text = _filter_diff_text((fb_diff.stdout if fb_diff and fb_diff.returncode == 0 else "") or "")
                 break
 
     return files, diff_text
@@ -919,7 +979,10 @@ def run_peer_review(
             }
 
     # 5. Resolve model, effort, and review prompt
-    eff_model = model or prov_info.get("default_model") or _resolve_ssot_default_model(provider_key)
+    if chosen_provider == "claude-code":
+        eff_model = model if model is not None else prov_info.get("default_model")
+    else:
+        eff_model = model or prov_info.get("default_model") or _resolve_ssot_default_model(provider_key)
     eff_effort = effort or prov_info.get("effort") or "auto"
 
     if prompt and prompt.strip():

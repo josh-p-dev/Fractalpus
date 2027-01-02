@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.doctor_repair import RepairReceipt, run_self_repair
+from fractalpus.scale_ops.ops_auto_compactor import (
+    OpsAutoCompactConfig,
+    run_ops_auto_compact,
+)
 
 
 def run_doctor_fix(
@@ -18,7 +22,13 @@ def run_doctor_fix(
 ) -> dict[str, Any]:
     """Execute the autonomous self-repair engine and return its JSON-serializable receipt."""
     receipt: RepairReceipt = run_self_repair(repo_dir, dry_run=dry_run, yes=yes)
-    return receipt.to_dict()
+    payload = receipt.to_dict()
+    compact_receipt = run_ops_auto_compact(
+        Path(repo_dir) / ".ops",
+        config=OpsAutoCompactConfig(dry_run=dry_run, repo_root=Path(repo_dir)),
+    )
+    payload["ops_auto_compaction"] = compact_receipt.to_dict()
+    return payload
 
 
 def format_doctor_fix_human(receipt_dict: dict[str, Any]) -> str:
@@ -36,7 +46,18 @@ def format_doctor_fix_human(receipt_dict: dict[str, Any]) -> str:
         summary=dict(receipt_dict.get("summary") or {}),
         schema_version=str(receipt_dict.get("schema_version", "1.0")),
     )
-    return receipt.format_human()
+    text = receipt.format_human()
+    comp = receipt_dict.get("ops_auto_compaction")
+    if isinstance(comp, dict):
+        mode = "DRY-RUN" if comp.get("dry_run") else "APPLY"
+        sha = str(comp.get("sha384", ""))[:12]
+        text += (
+            f"\nops-auto-compact [{mode}] scanned={comp.get('scanned_count', 0)} "
+            f"reclaimed={comp.get('reclaimed_count', 0)} "
+            f"bytes={comp.get('bytes_reclaimed', 0)} "
+            f"skipped={comp.get('skipped_count', 0)} sha384={sha}"
+        )
+    return text
 
 
 def cmd_doctor_fix(args: argparse.Namespace) -> int:

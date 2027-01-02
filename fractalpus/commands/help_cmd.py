@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec, discover_commands
+from fractalpus.commands.registry_index_cache import (
+    default_cache_path,
+    get_or_build_commands_index,
+    get_or_build_skills_index,
+)
 
 _CLI_REF_RE = re.compile(r"\bfractalpus\s+([a-z][a-z0-9_-]*)")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -87,12 +92,19 @@ def _extract_command_refs(text: str, alias_to_canonical: dict[str, str]) -> list
     return refs
 
 
-def _discover_commands_and_aliases() -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Return discovered command entries and a lookup map from name/alias to canonical name."""
+def _alias_map_from_commands(entries: list[dict[str, Any]]) -> dict[str, str]:
+    alias_to_canonical: dict[str, str] = {}
+    for entry in entries:
+        name = entry["name"]
+        alias_to_canonical[name.lower()] = name
+        for alias in entry.get("aliases", ()):
+            alias_to_canonical[str(alias).lower()] = name
+    return alias_to_canonical
+
+
+def _build_command_entries() -> list[dict[str, Any]]:
     registry = discover_commands()
     entries: list[dict[str, Any]] = []
-    alias_to_canonical: dict[str, str] = {}
-
     for spec in sorted(registry.values(), key=lambda s: (s.group or "general", s.name)):
         group = spec.group or "general"
         aliases = list(spec.aliases)
@@ -105,19 +117,27 @@ def _discover_commands_and_aliases() -> tuple[list[dict[str, Any]], dict[str, st
         if spec.tier:
             entry["tier"] = spec.tier
         entries.append(entry)
-        alias_to_canonical[spec.name.lower()] = spec.name
-        for alias in aliases:
-            alias_to_canonical[alias.lower()] = spec.name
-
-    return entries, alias_to_canonical
+    return entries
 
 
-def _discover_skills(alias_to_canonical: dict[str, str], skills_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Scan ``skills/*/SKILL.md`` dynamically and link referenced CLI commands."""
-    root = skills_dir if skills_dir is not None else _find_skills_dir()
-    if root is None or not root.is_dir():
-        return []
+def _discover_commands_and_aliases(
+    *,
+    cache_path: Path | None = None,
+    commands_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Return discovered command entries and a lookup map from name/alias to canonical name."""
+    cmd_dir = commands_dir if commands_dir is not None else Path(__file__).resolve().parent
+    repo_root = cmd_dir.parents[1] if len(cmd_dir.parents) >= 2 else cmd_dir.parent
+    entries = get_or_build_commands_index(
+        cmd_dir,
+        _build_command_entries,
+        cache_path=cache_path,
+        repo_root=repo_root,
+    )
+    return entries, _alias_map_from_commands(entries)
 
+
+def _scan_skills(root: Path, alias_to_canonical: dict[str, str]) -> list[dict[str, Any]]:
     skills: list[dict[str, Any]] = []
     for skill_md in sorted(root.glob("*/SKILL.md")):
         try:
@@ -158,6 +178,27 @@ def _discover_skills(alias_to_canonical: dict[str, str], skills_dir: Path | None
         skills.append(entry)
 
     return skills
+
+
+def _discover_skills(
+    alias_to_canonical: dict[str, str],
+    skills_dir: Path | None = None,
+    *,
+    cache_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Scan ``skills/*/SKILL.md`` dynamically with fingerprint-keyed registry caching."""
+    root = skills_dir if skills_dir is not None else _find_skills_dir()
+    if root is None or not root.is_dir():
+        return []
+
+    resolved_cache = cache_path if cache_path is not None else default_cache_path(root.parent)
+    context_key = json.dumps(sorted(alias_to_canonical.items()), separators=(",", ":"))
+    return get_or_build_skills_index(
+        root,
+        lambda: _scan_skills(root, alias_to_canonical),
+        cache_path=resolved_cache,
+        context_key=context_key,
+    )
 
 
 def _tokenize(text: str) -> list[str]:
@@ -224,10 +265,20 @@ def _score_skill(skill: dict[str, Any], q_lower: str, q_tokens: list[str]) -> in
     return score
 
 
-def search_help(query: str | None = None, *, skills_dir: Path | None = None) -> dict[str, Any]:
+def search_help(
+    query: str | None = None,
+    *,
+    skills_dir: Path | None = None,
+    cache_path: Path | None = None,
+) -> dict[str, Any]:
     """Build structured help discovery results for commands and skills."""
-    commands, alias_to_canonical = _discover_commands_and_aliases()
-    skills = _discover_skills(alias_to_canonical, skills_dir=skills_dir)
+    resolved_cache = (
+        cache_path
+        if cache_path is not None
+        else (default_cache_path(skills_dir.parent) if skills_dir is not None else default_cache_path())
+    )
+    commands, alias_to_canonical = _discover_commands_and_aliases(cache_path=resolved_cache)
+    skills = _discover_skills(alias_to_canonical, skills_dir=skills_dir, cache_path=resolved_cache)
 
     cleaned = (query or "").strip()
     if not cleaned:

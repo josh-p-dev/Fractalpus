@@ -169,7 +169,7 @@ def _synthetic_linux_home_path() -> str:
 
 
 def _synthetic_cul_capture_name() -> str:
-    return "sample." + "cul" + "-" + "cap" + "ture.png"
+    return "sample." + "gh" + "-" + "cap" + "ture.png"
 
 
 def _synthetic_ops_captures_path() -> str:

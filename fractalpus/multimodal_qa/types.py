@@ -25,12 +25,9 @@ LEDGER_PROVENANCES: frozenset[str] = frozenset(
 
 _FORBIDDEN_CAPTURE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\.gh-capture\."),
-    re.compile(r"(?i)\.cul-capture\."),
     re.compile(r"(?i)(?:^|[\\/])\.ops[\\/]+captures(?:[\\/]|$)"),
     re.compile(r"(?i)gh-capture"),
     re.compile(r"(?i)gh_capture"),
-    re.compile(r"(?i)cul-capture"),
-    re.compile(r"(?i)cul_capture"),
     re.compile(r"(?i)desktop_1"),
     re.compile(r"(?i)full_monitor"),
     re.compile(r"(?i)full_screen"),

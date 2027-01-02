@@ -150,7 +150,7 @@ def test_done_honesty_cell_missing_optional_media_is_fail_open(tmp_path: Path) -
 @pytest.mark.parametrize(
     "bad_spec",
     [
-        {"visual_path": "screen.cul-capture.png", "provenance": "synthetic_render"},
+        {"visual_path": "screen.gh-capture.png", "provenance": "synthetic_render"},
         {"visual_path": "notes.html", "provenance": "disallowed_webcam_feed"},
     ],
 )

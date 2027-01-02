@@ -7,7 +7,9 @@ linked git worktrees under ``<ops_dir>/worktrees/prewarm`` and tracks them in
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import shutil
 import subprocess
 import uuid
@@ -36,6 +38,7 @@ __all__ = [
     "evict_stale_prewarmed_slots",
     "inspect_prewarm_pool",
     "prewarm_slots",
+    "probe_ram_telemetry",
 ]
 
 
@@ -146,6 +149,84 @@ def _free_gb_for_path(
     return max(0.0, free_bytes / _BYTES_PER_GB)
 
 
+def probe_ram_telemetry() -> dict[str, Any]:
+    """Probe live host RAM headroom using stdlib only, with graceful fallback."""
+    if os.name == "nt":
+        try:
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                total_gb = round(float(stat.ullTotalPhys) / _BYTES_PER_GB, 3)
+                free_gb = round(float(stat.ullAvailPhys) / _BYTES_PER_GB, 3)
+                return {
+                    "available": True,
+                    "total_gb": total_gb,
+                    "free_gb": free_gb,
+                    "source": "GlobalMemoryStatusEx",
+                }
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    proc_meminfo = Path("/proc/meminfo")
+    if proc_meminfo.is_file():
+        try:
+            values_kb: dict[str, float] = {}
+            for line in proc_meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split(":", 1)
+                if len(parts) != 2:
+                    continue
+                key = parts[0].strip()
+                tokens = parts[1].strip().split()
+                if tokens:
+                    values_kb[key] = float(tokens[0])
+            total_kb = values_kb.get("MemTotal")
+            avail_kb = values_kb.get("MemAvailable", values_kb.get("MemFree"))
+            if total_kb is not None and avail_kb is not None:
+                return {
+                    "available": True,
+                    "total_gb": round(total_kb / (1024.0**2), 3),
+                    "free_gb": round(avail_kb / (1024.0**2), 3),
+                    "source": "/proc/meminfo",
+                }
+        except (OSError, ValueError):
+            pass
+
+    return {
+        "available": False,
+        "total_gb": None,
+        "free_gb": None,
+        "source": "unavailable",
+    }
+
+
+def _resolve_ram_telemetry(ram_probe_fn: Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
+    if ram_probe_fn is None:
+        return probe_ram_telemetry()
+    raw = ram_probe_fn()
+    if not isinstance(raw, dict):
+        return {"available": False, "total_gb": None, "free_gb": None, "source": "unavailable"}
+    return {
+        "available": bool(raw.get("available", raw.get("free_gb") is not None)),
+        "total_gb": raw.get("total_gb"),
+        "free_gb": raw.get("free_gb"),
+        "source": str(raw.get("source") or "custom"),
+    }
+
+
 def prewarm_slots(
     repo_root: str | Path,
     *,
@@ -155,11 +236,14 @@ def prewarm_slots(
     ops_dir: str | Path | None = None,
     min_free_gb: float = DEFAULT_MIN_FREE_GB,
     estimated_slot_gb: float = DEFAULT_ESTIMATED_SLOT_GB,
+    min_free_ram_gb: float = 0.0,
+    estimated_slot_ram_gb: float = 0.0,
     disk_usage_fn: Callable[[Any], Any] | None = None,
+    ram_probe_fn: Callable[[], dict[str, Any]] | None = None,
     run_cmd: Callable[..., Any] | None = None,
     now_utc: datetime | str | None = None,
 ) -> dict[str, Any]:
-    """Create detached linked git worktrees when live free disk headroom permits."""
+    """Create detached linked git worktrees when live free disk and RAM headroom permit."""
     resolved_root = Path(repo_root).expanduser().resolve()
     resolved_ops = _resolve_ops_dir(resolved_root, ops_dir)
     reg_path = resolved_ops / PREWARM_REGISTRY_FILENAME
@@ -170,16 +254,27 @@ def prewarm_slots(
     )
     requested = int(count)
     free_gb = _free_gb_for_path(target_pool_root, disk_usage_fn=disk_usage_fn)
+    ram = _resolve_ram_telemetry(ram_probe_fn)
 
     if requested <= 0 or free_gb < float(min_free_gb):
+        reason = (
+            f"Paused pre-warming: requested count {requested} is non-positive."
+            if requested <= 0
+            else (
+                f"Paused pre-warming: free disk ({free_gb:.2f} GB) is below "
+                f"min_free_gb ({float(min_free_gb):.2f} GB)."
+            )
+        )
         return {
             "ok": True,
             "created": [],
             "skipped_reason": "disk_floor_backpressure",
+            "reason": reason,
             "requested": requested,
             "allowed": 0,
             "free_gb": free_gb,
             "min_free_gb": float(min_free_gb),
+            "ram": ram,
             "pool_path": str(reg_path),
             "errors": [],
         }
@@ -193,13 +288,61 @@ def prewarm_slots(
             "ok": True,
             "created": [],
             "skipped_reason": "disk_floor_backpressure",
+            "reason": (
+                f"Paused pre-warming: disk headroom ({headroom_gb:.2f} GB above floor) "
+                f"cannot fit a {est_gb:.2f} GB slot."
+            ),
             "requested": requested,
             "allowed": 0,
             "free_gb": free_gb,
             "min_free_gb": float(min_free_gb),
+            "ram": ram,
             "pool_path": str(reg_path),
             "errors": [],
         }
+
+    min_ram = float(min_free_ram_gb)
+    est_ram = float(estimated_slot_ram_gb)
+    if ram["available"] and ram["free_gb"] is not None and (min_ram > 0.0 or est_ram > 0.0):
+        free_ram_gb = float(ram["free_gb"])
+        if free_ram_gb < min_ram:
+            return {
+                "ok": True,
+                "created": [],
+                "skipped_reason": "ram_floor_backpressure",
+                "reason": (
+                    f"Paused pre-warming: free RAM ({free_ram_gb:.2f} GB) is below "
+                    f"min_free_ram_gb ({min_ram:.2f} GB)."
+                ),
+                "requested": requested,
+                "allowed": 0,
+                "free_gb": free_gb,
+                "min_free_gb": float(min_free_gb),
+                "ram": ram,
+                "pool_path": str(reg_path),
+                "errors": [],
+            }
+        if est_ram > 0.0:
+            ram_headroom_gb = max(0.0, free_ram_gb - min_ram)
+            allowed_by_ram = int(ram_headroom_gb // est_ram)
+            allowed = min(allowed, allowed_by_ram)
+            if allowed <= 0:
+                return {
+                    "ok": True,
+                    "created": [],
+                    "skipped_reason": "ram_floor_backpressure",
+                    "reason": (
+                        f"Paused pre-warming: RAM headroom ({ram_headroom_gb:.2f} GB above floor) "
+                        f"cannot fit a {est_ram:.2f} GB slot."
+                    ),
+                    "requested": requested,
+                    "allowed": 0,
+                    "free_gb": free_gb,
+                    "min_free_gb": float(min_free_gb),
+                    "ram": ram,
+                    "pool_path": str(reg_path),
+                    "errors": [],
+                }
 
     target_pool_root.mkdir(parents=True, exist_ok=True)
     now_iso = _resolve_now_utc(now_utc).isoformat()
@@ -253,10 +396,12 @@ def prewarm_slots(
         "ok": len(errors) == 0,
         "created": created,
         "skipped_reason": None,
+        "reason": None,
         "requested": requested,
         "allowed": allowed,
         "free_gb": free_gb,
         "min_free_gb": float(min_free_gb),
+        "ram": ram,
         "pool_path": str(reg_path),
         "errors": errors,
     }
@@ -437,19 +582,31 @@ def inspect_prewarm_pool(
     repo_root: str | Path,
     *,
     ops_dir: str | Path | None = None,
+    disk_usage_fn: Callable[[Any], Any] | None = None,
+    ram_probe_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return a read-only summary of the speculative pre-warm worktree pool."""
     resolved_root = Path(repo_root).expanduser().resolve()
-    reg_path = _registry_path(resolved_root, ops_dir)
+    resolved_ops = _resolve_ops_dir(resolved_root, ops_dir)
+    reg_path = resolved_ops / PREWARM_REGISTRY_FILENAME
     registry = _read_registry(reg_path)
     slots = list(registry.get("slots") or [])
     available = sum(1 for item in slots if item.get("status") == "available")
     claimed = sum(1 for item in slots if item.get("status") == "claimed")
+    free_disk_gb = round(
+        _free_gb_for_path(resolved_ops / "worktrees" / "prewarm", disk_usage_fn=disk_usage_fn),
+        3,
+    )
+    ram = _resolve_ram_telemetry(ram_probe_fn)
     return {
         "schema_version": _SCHEMA_VERSION,
         "pool_path": str(reg_path),
         "total": len(slots),
         "available": available,
         "claimed": claimed,
+        "ready_count": available,
+        "claimed_count": claimed,
+        "free_disk_gb": free_disk_gb,
+        "ram": ram,
         "slots": slots,
     }

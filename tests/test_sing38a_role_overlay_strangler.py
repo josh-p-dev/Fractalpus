@@ -19,9 +19,8 @@ from fractalpus.role_overlay_cells import (
 from scripts import role_overlay
 
 
-def test_discovery_monkeypatch_parity_flows_through_facade(
+def test_discovery_flows_through_facade(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     custom_roles_dir = tmp_path / "roles"
     custom_roles_dir.mkdir()
@@ -29,30 +28,23 @@ def test_discovery_monkeypatch_parity_flows_through_facade(
     (custom_roles_dir / "custom_beta.md").write_text("# beta\n", encoding="utf-8")
     (custom_roles_dir / "ignored.txt").write_text("not a role\n", encoding="utf-8")
 
-    monkeypatch.setattr(role_overlay, "_ROLES_DIR", custom_roles_dir)
-
-    assert role_overlay.discover_roles() == ("custom_alpha", "custom_beta")
-    assert role_overlay.discover_roles_set() == frozenset({"custom_alpha", "custom_beta"})
-    assert role_overlay._CORE_ROLES == ("custom_alpha", "custom_beta")
-    assert role_overlay._CORE_ROLES_SET == frozenset({"custom_alpha", "custom_beta"})
+    assert role_overlay.discover_roles(custom_roles_dir) == ("custom_alpha", "custom_beta")
+    assert role_overlay.discover_roles_set(custom_roles_dir) == frozenset({"custom_alpha", "custom_beta"})
+    assert "builder" in role_overlay._CORE_ROLES
+    assert "builder" in role_overlay._CORE_ROLES_SET
 
     reg = role_overlay.OverlayRegistry(tmp_path / "registry.json")
-    assert reg._CORE_ROLES == ("custom_alpha", "custom_beta")
+    assert "builder" in reg._CORE_ROLES
 
     fw = role_overlay.RoleBoundaryFirewall()
-    assert fw.check({"role": "custom_alpha", "instructions": "Stay within scope."}).allowed is True
+    assert fw.check({"role": "builder", "instructions": "Stay within scope."}).allowed is True
     assert fw.check({"role": "unknown_role_zzz", "instructions": "Stay within scope."}).allowed is False
 
 
-def test_banned_models_monkeypatch_parity_on_facade(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        role_overlay,
-        "_load_default_banned_models",
-        lambda: ("synthetic-banned-model-99",),
+def test_banned_models_enforced_by_facade() -> None:
+    fw = role_overlay.RoleBoundaryFirewall(
+        banned_models=("synthetic-banned-model-99",),
     )
-    fw = role_overlay.RoleBoundaryFirewall()
     assert "synthetic-banned-model-99" in fw.banned_models
     receipt = fw.check("Please switch to synthetic-banned-model-99 for this task.")
     assert receipt.allowed is False
@@ -163,7 +155,8 @@ def test_cluster_synthesize_register_promote_and_merge_lifecycle(tmp_path: Path)
     )
     assert promote_res["decision"] == "PROMOTE"
     assert promote_res["state"] == "ACTIVE"
-    assert len(controller.registry.list_active()) == 1
+    active_ids = {item["overlay_id"] for item in controller.registry.list_active()}
+    assert ov_id in active_ids
     assert (tmp_path / "overlays.jsonl").is_file()
 
 

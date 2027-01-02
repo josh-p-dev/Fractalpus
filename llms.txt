@@ -1,4 +1,4 @@
-# Fractalpus (`5.21.83`)
+# Fractalpus (`5.21.84`)
 
 ## Agent Onboarding Entry Point (Read-Only First — Consent Before Installing)
 
@@ -29,7 +29,7 @@ command -v fractalpus || python3 -m fractalpus --version
 # Phase 2 (ONLY AFTER explicit user consent):
 # Install the latest GitHub Release wheel (NEVER git clone for end users; NOT on PyPI)
 # Latest release page: https://github.com/josh-p-dev/Fractalpus/releases/latest
-python3 -m pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.83/fractalpus-5.21.83-py3-none-any.whl
+python3 -m pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.84/fractalpus-5.21.84-py3-none-any.whl
 
 # Sync plugin assets & initialize with the user's interview choices
 fractalpus install --mode copy
@@ -58,7 +58,7 @@ fractalpus upgrade --all-repos
 - **Dual-Mode Native Blood Core & 3-Layer Anti-Brick Shield:** `fractalpus-native/` (Blood crates with typed `needs`/`fails` effects; live crate count synced below) separates runtime SHA-256 binary dispatch (`scripts/dual_mode_dispatch.py` with fail-closed Python fallback) from cutover Pareto verdict gating (`fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py` `NativeParetoOracle`). Hooks are protected by pure-stdlib Bucket-A rules, `python -I -S -B` isolation canaries (`fractalpus/hook_isolation_canary.py`), and atomic A/B rollback + watchdog (`fractalpus/autopilot/daemon_supervisor.py`).
 - **Shift Budgets & `gear_state`:** Shift limits are `600/800` turns and `3500/4500` steps across live `fractalpus.config.json`, `pcp_rotation_compactions: 2` (`context_first_when_tokens_present: true`). `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
-## 241 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 243 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pass `--all` for legacy top-level command compatibility). Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`, `fractalpus stack-profile` -> `fractalpus init stack-profile`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 
@@ -222,7 +222,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus ui` — launch the local Fractalpus mission control and live telemetry web UI.
 
 <!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:START -->
-### Complete Auto-Generated CLI Command Index (`241` Commands)
+### Complete Auto-Generated CLI Command Index (`243` Commands)
 
 `fractalpus activation-sweeper` · `fractalpus anti-mock-gate` · `fractalpus arch-map` · `fractalpus arch-svg` · `fractalpus architect` · `fractalpus arena` · `fractalpus auction`
 `fractalpus audit-repo` · `fractalpus auto-upgrade` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus autopilot-health` · `fractalpus autopilot-ipc`
@@ -233,31 +233,31 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 `fractalpus compose` · `fractalpus compounding-dashboard` · `fractalpus compounding-scorecard` · `fractalpus config` · `fractalpus connect` · `fractalpus consent-onboarding`
 `fractalpus contradiction-scan` · `fractalpus contribute` · `fractalpus cost` · `fractalpus crosscheck` · `fractalpus crucible-gen4` · `fractalpus crucible-gen4-live` · `fractalpus daemon-watchdog`
 `fractalpus deliverable-qa` · `fractalpus demo` · `fractalpus depot` · `fractalpus depot-crucible` · `fractalpus depot-parity` · `fractalpus discover` · `fractalpus distill-mind` · `fractalpus do`
-`fractalpus doctor` · `fractalpus doctor-fastpath` · `fractalpus doctor-repair-nul` · `fractalpus doctor-verify` · `fractalpus doctrine` · `fractalpus dogfood` · `fractalpus end-user-proof`
-`fractalpus epistemic` · `fractalpus epistemic-cal` · `fractalpus eval` · `fractalpus exorcise` · `fractalpus experiment-scientist` · `fractalpus fault-taxonomy` · `fractalpus feature-bench`
-`fractalpus federate` · `fractalpus federation-hub` · `fractalpus federation-stress` · `fractalpus feedback` · `fractalpus fleet` · `fractalpus fleet-heal` · `fractalpus fleet-upgrade-verify`
-`fractalpus flywheel-crucible` · `fractalpus gear` · `fractalpus genius-capsule` · `fractalpus gh-portal` · `fractalpus ghost-hands` · `fractalpus graveyard` · `fractalpus gravity-well`
-`fractalpus handoff-capsule` · `fractalpus handoff-compress` · `fractalpus handoff-verify` · `fractalpus hands` · `fractalpus hardware-probe` · `fractalpus harness` · `fractalpus headless-audit`
-`fractalpus help` · `fractalpus hemorrhage-audit` · `fractalpus hook-bench` · `fractalpus host-governor` · `fractalpus hub-scale` · `fractalpus hud` · `fractalpus hud-receipts`
-`fractalpus humanizer` · `fractalpus hunt-smartscripts` · `fractalpus init` · `fractalpus install` · `fractalpus installer-slo-chaos` · `fractalpus intel` · `fractalpus intervention-credit`
-`fractalpus jev` · `fractalpus jev-craft` · `fractalpus jev-tune` · `fractalpus jit` · `fractalpus keys` · `fractalpus lab` · `fractalpus lease` · `fractalpus lifecycle-audit`
-`fractalpus live-probes` · `fractalpus mcp` · `fractalpus meld-sync` · `fractalpus memory` · `fractalpus merkle` · `fractalpus metabolic` · `fractalpus metrics` · `fractalpus models`
-`fractalpus multistack-crucible` · `fractalpus native-cutover` · `fractalpus new` · `fractalpus octopus-census` · `fractalpus offline-bundle` · `fractalpus onboard` · `fractalpus onboarding-crucible`
-`fractalpus ops-gc` · `fractalpus org-learning` · `fractalpus organism-hud` · `fractalpus orphan-sweep` · `fractalpus oss-shield` · `fractalpus override` · `fractalpus packaging-parity`
-`fractalpus parity-check` · `fractalpus peer-review` · `fractalpus perturbation` · `fractalpus plan-council` · `fractalpus playbook` · `fractalpus podcast` · `fractalpus pqc`
-`fractalpus pqc-release-verify` · `fractalpus pre-pr-antibodies` · `fractalpus preset` · `fractalpus prior-art-gate` · `fractalpus profile` · `fractalpus profile-guard` · `fractalpus projects`
-`fractalpus prompt` · `fractalpus prompt-audit` · `fractalpus proof-verify` · `fractalpus proprioception` · `fractalpus quickstart` · `fractalpus quorum` · `fractalpus race`
+`fractalpus docs-cold-wheel` · `fractalpus doctor` · `fractalpus doctor-fastpath` · `fractalpus doctor-repair-nul` · `fractalpus doctor-verify` · `fractalpus doctrine` · `fractalpus dogfood`
+`fractalpus end-user-proof` · `fractalpus epistemic` · `fractalpus epistemic-cal` · `fractalpus eval` · `fractalpus exorcise` · `fractalpus experiment-scientist` · `fractalpus fault-taxonomy`
+`fractalpus feature-bench` · `fractalpus federate` · `fractalpus federation-hub` · `fractalpus federation-stress` · `fractalpus feedback` · `fractalpus fleet` · `fractalpus fleet-heal`
+`fractalpus fleet-upgrade-verify` · `fractalpus flywheel-crucible` · `fractalpus gear` · `fractalpus genius-capsule` · `fractalpus gh-portal` · `fractalpus ghost-hands` · `fractalpus graveyard`
+`fractalpus gravity-well` · `fractalpus handoff-capsule` · `fractalpus handoff-compress` · `fractalpus handoff-verify` · `fractalpus hands` · `fractalpus hardware-probe` · `fractalpus harness`
+`fractalpus headless-audit` · `fractalpus help` · `fractalpus hemorrhage-audit` · `fractalpus hook-bench` · `fractalpus host-governor` · `fractalpus hub-scale` · `fractalpus hud`
+`fractalpus hud-receipts` · `fractalpus humanizer` · `fractalpus hunt-smartscripts` · `fractalpus init` · `fractalpus install` · `fractalpus installer-slo-chaos` · `fractalpus intel`
+`fractalpus intervention-credit` · `fractalpus jev` · `fractalpus jev-craft` · `fractalpus jev-tune` · `fractalpus jit` · `fractalpus keys` · `fractalpus lab` · `fractalpus lease`
+`fractalpus lifecycle-audit` · `fractalpus live-probes` · `fractalpus mcp` · `fractalpus meld-sync` · `fractalpus memory` · `fractalpus merkle` · `fractalpus metabolic` · `fractalpus metrics`
+`fractalpus models` · `fractalpus multistack-crucible` · `fractalpus native-cutover` · `fractalpus new` · `fractalpus octopus-census` · `fractalpus offline-bundle` · `fractalpus onboard`
+`fractalpus onboarding-crucible` · `fractalpus ops-gc` · `fractalpus org-learning` · `fractalpus organism-hud` · `fractalpus orphan-sweep` · `fractalpus oss-shield` · `fractalpus override`
+`fractalpus packaging-parity` · `fractalpus parity-check` · `fractalpus peer-review` · `fractalpus perturbation` · `fractalpus plan-council` · `fractalpus playbook` · `fractalpus podcast`
+`fractalpus pqc` · `fractalpus pqc-release-verify` · `fractalpus pre-pr-antibodies` · `fractalpus preset` · `fractalpus prior-art-gate` · `fractalpus profile` · `fractalpus profile-guard`
+`fractalpus projects` · `fractalpus prompt` · `fractalpus prompt-audit` · `fractalpus proof-verify` · `fractalpus proprioception` · `fractalpus quickstart` · `fractalpus quorum` · `fractalpus race`
 `fractalpus reachability` · `fractalpus recover-intent` · `fractalpus release-parity` · `fractalpus release-precut-gate` · `fractalpus release-sim` · `fractalpus release-train`
 `fractalpus reopen-ideas` · `fractalpus reopen-radar` · `fractalpus replay` · `fractalpus replay-card` · `fractalpus reply-discussion` · `fractalpus role-tournament` · `fractalpus roles`
 `fractalpus route` · `fractalpus routing` · `fractalpus routing-calibration` · `fractalpus rsi` · `fractalpus rsi-gate-synth` · `fractalpus rsi-loop` · `fractalpus rubric-antibodies`
 `fractalpus s2-floor` · `fractalpus s2-floor-activate` · `fractalpus sale-dala` · `fractalpus scar` · `fractalpus scorecard` · `fractalpus script` · `fractalpus script-hunt` · `fractalpus shadow-rsi`
-`fractalpus shatter` · `fractalpus shift` · `fractalpus ship` · `fractalpus ship-sharded` · `fractalpus showcase-airlock` · `fractalpus skill-config` · `fractalpus smartscript-compound`
-`fractalpus smartscript-heal` · `fractalpus smartscript-native` · `fractalpus smartscripts` · `fractalpus smartscripts-preflight` · `fractalpus smoke-check` · `fractalpus specialization`
-`fractalpus speculative` · `fractalpus stack-detect` · `fractalpus stack-profile` · `fractalpus start` · `fractalpus status` · `fractalpus studio` · `fractalpus supervisor-daemon`
-`fractalpus swarm-summary` · `fractalpus tablets` · `fractalpus team` · `fractalpus telemetry` · `fractalpus top` · `fractalpus topology` · `fractalpus train` · `fractalpus transfer-crucible`
-`fractalpus triad-demo` · `fractalpus truth-check` · `fractalpus ui` · `fractalpus upgrade` · `fractalpus upgrade-chaos` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus verify-falsify`
-`fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus watchdog` · `fractalpus wheel-purity` · `fractalpus wire` · `fractalpus wire-mesh` · `fractalpus witness-audit`
-`fractalpus work-market` · `fractalpus worktree` · `fractalpus worktree-gc` · `fractalpus worktree-pool`
+`fractalpus shatter` · `fractalpus shelfware-gate` · `fractalpus shift` · `fractalpus ship` · `fractalpus ship-sharded` · `fractalpus showcase-airlock` · `fractalpus skill-config`
+`fractalpus smartscript-compound` · `fractalpus smartscript-heal` · `fractalpus smartscript-native` · `fractalpus smartscripts` · `fractalpus smartscripts-preflight` · `fractalpus smoke-check`
+`fractalpus specialization` · `fractalpus speculative` · `fractalpus stack-detect` · `fractalpus stack-profile` · `fractalpus start` · `fractalpus status` · `fractalpus studio`
+`fractalpus supervisor-daemon` · `fractalpus swarm-summary` · `fractalpus tablets` · `fractalpus team` · `fractalpus telemetry` · `fractalpus top` · `fractalpus topology` · `fractalpus train`
+`fractalpus transfer-crucible` · `fractalpus triad-demo` · `fractalpus truth-check` · `fractalpus ui` · `fractalpus upgrade` · `fractalpus upgrade-chaos` · `fractalpus v3-doctor`
+`fractalpus v3-status` · `fractalpus verify-falsify` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus watchdog` · `fractalpus wheel-purity` · `fractalpus wire`
+`fractalpus wire-mesh` · `fractalpus witness-audit` · `fractalpus work-market` · `fractalpus worktree` · `fractalpus worktree-gc` · `fractalpus worktree-pool`
 <!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:END -->
 
 ## 48 Bundled Skills (`skills/*/SKILL.md`)
@@ -272,14 +272,14 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live `v5.21.83` Capabilities & Parity Snapshot
+## Live `v5.21.84` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.21.83` · `241` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `83` scripts · `109` native Blood crates (`fractalpus-native/`) · `13` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.21.84` · `243` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `84` scripts · `110` native Blood crates (`fractalpus-native/`) · `13` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus coupling-based 1-hop sniper fast path.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=127`, `enabled_capabilities_count=15` (verify live receipts via `fractalpus capabilities --verify-live`).
-- **`v5.21.83` Highlights (`CHANGELOG.md`):** **Stripped-`PATH` Hook Auto-Upgrade Cure (`#9904` / `#9956`):** Rewrote chained bare `PATH` commands to quoted absolute paths so staged… · **Onboarding Truth & Wheel-Safe 6-Harness Wiring (`ONB-TRUTH-1 #9975`, `ONB-TRUTH-3 #9979`):** Polished `README.md` copy-paste fence with… · **Main CI Regression Cure (`#9899` / `#9953`):** Resolved 3 main pytest regressions.
+- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=128`, `enabled_capabilities_count=15` (verify live receipts via `fractalpus capabilities --verify-live`).
+- **`v5.21.84` Highlights (`CHANGELOG.md`):** **Onboarding Truth Epic (`#9946` — `ONB-TRUTH-2/4/5`):** Fixed 5 cold-wheel onboarding CLI ergonomics failures (`#9973`), cured sub-second… · **SmartScripts Real-ROI Epic (`#9959` — `SS-REAL-2/3`):** Hardened 5 daily-driver 3-gear fleet SmartScripts (`#9989`) and wired… · **Meta-Meta Anti-Slop Epic (`#9966` — `MM-1..4`):** Added executable docs & cold-wheel isolated end-user gate (`#9992`), zero-silent-zero…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
 
@@ -298,7 +298,7 @@ Deterministic 6-layer precedence (lowest to highest):
 6. `FRACTALPUS_*` env vars (`ANTIGRAVITY_PROJECT_ID`)
 
 - **Auto-detect & Assets:** `init --auto` populates `github.repo` via `origin` auto-detect. `assets/logo.svg` is bundled as `share/fractalpus/assets/logo.svg`.
-- **Live Scripts (`83` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
+- **Live Scripts (`84` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
 
 ## Docs Index
 

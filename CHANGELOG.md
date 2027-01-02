@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.84] - 2027-01-02
+
+**ALL 3 Founder P0 Truth & Meta-Meta Epics 100% Merged (`#9946`, `#9959`, `#9966`), Singularity Cellular Wave (`SING-37`, `SING-38`) & Pure-Blood S0 (`SING-16A`)** (**40/40 consecutive published green micro-releases!**) shipping **14 merged commits** since `v5.21.83`!
+
+### Fixed & Wired — ALL 3 Founder P0 Truth & Meta-Meta Epics (`#9946`, `#9959`, `#9966`)
+- **Onboarding Truth Epic (`#9946` — `ONB-TRUTH-2/4/5`):** Fixed 5 cold-wheel onboarding CLI ergonomics failures (`#9973`), cured sub-second `lock.pip_debris` and downstream `live_probes` deadlocks (`#9985`), and guaranteed `*_cells` wheel inclusion with truthful `llms.txt` counts (`#9984`).
+- **SmartScripts Real-ROI Epic (`#9959` — `SS-REAL-2/3`):** Hardened 5 daily-driver 3-gear fleet SmartScripts (`#9989`) and wired daily-driver SmartScripts into default PCP roles and sniper launch defaults (`#9980`).
+- **Meta-Meta Anti-Slop Epic (`#9966` — `MM-1..4`):** Added executable docs & cold-wheel isolated end-user gate (`#9992`), zero-silent-zero AST gate curing 6 modules (`#9986`), SmartScript & CLI shelfware exorcism tool with 1-in-1-wired gate (`#9990`), and silent-stall watchdog + post-release local-parity gate (`#9988`).
+
+### Accelerated & Refactored — Singularity Cellular Wave (`SING-37`, `SING-38`) & Pure-Blood S0 (`SING-16A`)
+- **`<1ms` Cached Config & Strangler-Fig Decomposition (`SING-37`, `SING-38`):** Extracted `config_loader` into `config_cells` with `<1ms` mtime/size/env cache (`#9987`); decomposed `daemon_supervisor` into `supervisor_cells` (`#9991`), `dirty_install_healer` (`#9978`), and `speciation_engine` into `speciation_cells` (`#9976`).
+- **Pure-Blood S0 (`SING-16A #9765` / `#9940`):** Added pure-Blood S0 `theater_guard_s0` crate.
+
 ## [5.21.83] - 2027-01-02
 
 **P0 Local Auto-Upgrade Cure (`#9904`), Onboarding Truth (`ONB-TRUTH-1/3`), SmartScripts Real-ROI (`SS-REAL-1/4`), Compounding Hardening (`COMP-1..5`), & 4 Full Epics Closed (`SING-31/32/33/36`, `SING-20A`, `SING-38A/B`)** (**39/39 consecutive published green micro-releases!**) shipping **24 merged commits** since `v5.21.82` (and removing **8,510+ dead LOC**)!

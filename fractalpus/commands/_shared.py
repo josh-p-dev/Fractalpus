@@ -7,14 +7,41 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING, Any
 
-from fractalpus.doctor_cells._common import (
-    DEFAULT_TMP_ENV_VAR,
-    SKIP_DIR_NAMES,
-    iter_repo_files,
-    resolve_ops_tmp_dir,
-    should_skip_scan_path,
+if TYPE_CHECKING:
+    from fractalpus.doctor_cells._common import (
+        DEFAULT_TMP_ENV_VAR,
+        SKIP_DIR_NAMES,
+        iter_repo_files,
+        resolve_ops_tmp_dir,
+        should_skip_scan_path,
+    )
+
+_LAZY_DOCTOR_COMMON_EXPORTS: frozenset[str] = frozenset(
+    {
+        "DEFAULT_TMP_ENV_VAR",
+        "SKIP_DIR_NAMES",
+        "iter_repo_files",
+        "resolve_ops_tmp_dir",
+        "should_skip_scan_path",
+    }
 )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_DOCTOR_COMMON_EXPORTS:
+        from fractalpus.doctor_cells import _common as _doctor_common
+
+        value = getattr(_doctor_common, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))
+
 
 __all__ = [
     "DEFAULT_TMP_ENV_VAR",

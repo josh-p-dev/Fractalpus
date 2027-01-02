@@ -277,13 +277,7 @@ def test_handle_send_propagates_delivery_mode_and_dlqs_failures(
     assert out_ok["delivery_mode"] == "durable_inbox_fallback"
 
     # Case B: failed send with HTTP 404 is not dropped and gets DLQ'd
-    dlq_calls: list[dict[str, Any]] = []
-
-    def _spy_dlq(envelope: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        dlq_calls.append({"envelope": envelope, "kwargs": kwargs})
-        return {"enqueued": True, "digest": "dlq-abc"}
-
-    monkeypatch.setattr(bus_send, "_enqueue_failed_handoff_safe", _spy_dlq)
+    target_cid = "33333333-3333-3333-3333-333333333333"
     monkeypatch.setattr(
         comms_router,
         "send_comms_message",
@@ -295,11 +289,23 @@ def test_handle_send_propagates_delivery_mode_and_dlqs_failures(
         },
     )
     rc_fail = bus_send._handle_send(
-        _make_send_args(to="33333333-3333-3333-3333-333333333333", kind="status", ops_dir=ops_dir)
+        _make_send_args(to=target_cid, kind="status", ops_dir=ops_dir)
     )
     out_fail = json.loads(capsys.readouterr().out.strip())
     assert rc_fail == 1
     assert out_fail["delivery_mode"] == "failed_http_404"
     assert out_fail["dlq_enqueued"] is True
-    assert out_fail["dlq_digest"] == "dlq-abc"
-    assert len(dlq_calls) == 1
+    assert out_fail["dlq_digest"]
+
+    dlq_path = ops_dir / "bus" / "dlq.jsonl"
+    assert dlq_path.is_file()
+    dlq_entries = [
+        json.loads(line)
+        for line in dlq_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(dlq_entries) == 1
+    assert dlq_entries[0]["digest"] == out_fail["dlq_digest"]
+    assert dlq_entries[0]["error"] == "HTTP 404"
+    assert dlq_entries[0]["envelope"]["to"] == target_cid
+    assert dlq_entries[0]["envelope"]["kind"] == "status"

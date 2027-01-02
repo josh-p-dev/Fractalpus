@@ -227,12 +227,9 @@ def test_specialist_capsule_cell_rejects_unsigned_tablet_fail_closed(
         role="builder",
     )
 
-    overlay = cs_res["federated_tablets_overlay"]
+    # tablets_federated was exorcised in SING-4B (#9735); overlay must fail-closed as absent/None
     assert cs_res["instructions"] == ""
-    assert overlay is not None
-    assert overlay["status"] == "rejected"
-    assert overlay["admitted_count"] == 0
-    assert overlay["rejected_count"] == 1
+    assert cs_res["federated_tablets_overlay"] is None
 
 
 def test_build_selection_receipt_without_overlay_succeeds() -> None:
@@ -345,7 +342,8 @@ def test_ledger_suppression_honored_and_rejections_have_zero_crash_count(
         global_consent_path=global_consent,
         record_ledger=False,
     )
-    assert tab_res["status"] == "rejected"
+    assert tab_res["status"] == "unavailable"
+    assert tab_res["reason"] == "tablets_federated_unavailable"
     assert len(_read_ledger_events()) == before_count
 
 

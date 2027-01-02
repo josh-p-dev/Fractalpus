@@ -22,17 +22,35 @@ import pytest
 from fractalpus.federation_v2.cross_repo_compounding_hub import (
     CrossRepoCompoundingHub,
 )
+from fractalpus.federation_v2.hub import compute_content_hash
 from fractalpus.federation_v2.sanitizer import (
     sanitize_item,
     verify_serialized_bytes_clean,
 )
 from fractalpus.federation_v2.types import BucketAViolationError, IntegrityError
+from fractalpus.security.smartscript_share_consent import build_required_consent_phrase
 from fractalpus.smartscripts.canary import SmartScriptCanary
 from fractalpus.smartscripts.cross_project_compounding import (
+    OutboundShareConsentError,
     SanitizationLeakError,
     detect_unsanitized_leaks,
     export_compounding_bundle,
 )
+
+
+def _make_consent_receipt(
+    repo: Path,
+    hub_dir: Path,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "source_repo_name": repo.name,
+        "target_repo": hub_dir.name,
+        "pack_sha256": compute_content_hash(payload),
+        "typed_phrase": build_required_consent_phrase(repo.name, hub_dir.name),
+        "preview_shown": True,
+        "bucket_a_redacted": True,
+    }
 from fractalpus.smartscripts.graduation_pipeline import (
     mine_and_graduate,
     replay_graduated_skill,
@@ -261,6 +279,7 @@ def test_full_live_contract_mine_graduate_replay_publish_import(tmp_path: Path) 
     hub.enroll_repo(repo_a)
     hub.enroll_repo(repo_b)
 
+    payload = {"description": "Parameterized two-step verification motif"}
     pub = hub.publish_smartscript_capsule(
         repo_a,
         {
@@ -268,9 +287,10 @@ def test_full_live_contract_mine_graduate_replay_publish_import(tmp_path: Path) 
             "capsule_kind": "smartscript.v2",
             "name": "verified_two_step",
             "description": "Parameterized two-step verification motif",
-            "payload": {"description": "Parameterized two-step verification motif"},
+            "payload": payload,
         },
         require_enrolled=True,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, payload),
     )
     assert pub.ok is True
     assert Path(pub.hub_path).is_file()
@@ -445,12 +465,12 @@ def test_sanitizer_rejects_sensitive_dict_keys_and_cross_project_leaks(tmp_path:
     )
     assert len(leaks) >= 4
 
-    # dry_run=True writes 0 files
+    # dry_run=True without consent receipt fails closed and writes 0 files
     out_file = tmp_path / "bundle.json"
     repo = tmp_path / "repo"
     repo.mkdir()
-    bundle = export_compounding_bundle(repo, output_path=out_file, dry_run=True)
-    assert "manifest_sha256" in bundle
+    with pytest.raises(OutboundShareConsentError, match="missing_consent_receipt"):
+        export_compounding_bundle(repo, output_path=out_file, dry_run=True)
     assert not out_file.exists()
 
 
@@ -478,15 +498,17 @@ def test_three_repo_consent_repo_b_receives_repo_c_rejected(tmp_path: Path) -> N
     hub.enroll_repo(repo_b)
     # repo_c is intentionally NOT enrolled / NOT consented.
 
+    payload = {"description": "safe shared workflow"}
     pub = hub.publish_smartscript_capsule(
         repo_a,
         {
             "capsule_id": "cap-consent",
             "capsule_kind": "smartscript.v2",
             "name": "consented_capsule",
-            "payload": {"description": "safe shared workflow"},
+            "payload": payload,
         },
         require_enrolled=True,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, payload),
     )
     assert pub.ok is True
 
@@ -510,25 +532,29 @@ def test_content_addressed_storage_does_not_clobber_same_id_revisions(
     hub = CrossRepoCompoundingHub(hub_dir)
     hub.enroll_repo(repo_a)
 
+    payload_v1 = {"description": "revision one"}
     pub_v1 = hub.publish_smartscript_capsule(
         repo_a,
         {
             "capsule_id": "cap-shared-id",
             "capsule_kind": "smartscript.v2",
             "name": "same_id_cap",
-            "payload": {"description": "revision one"},
+            "payload": payload_v1,
         },
         require_enrolled=True,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, payload_v1),
     )
+    payload_v2 = {"description": "revision two"}
     pub_v2 = hub.publish_smartscript_capsule(
         repo_a,
         {
             "capsule_id": "cap-shared-id",
             "capsule_kind": "smartscript.v2",
             "name": "same_id_cap",
-            "payload": {"description": "revision two"},
+            "payload": payload_v2,
         },
         require_enrolled=True,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, payload_v2),
     )
 
     assert pub_v1.content_digest != pub_v2.content_digest

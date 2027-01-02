@@ -16,12 +16,41 @@ import pytest
 from fractalpus.federation_v2.cross_repo_compounding_hub import (
     CrossRepoCompoundingHub,
     compute_pack_signature,
+    sanitize_and_redact_payload,
     verify_smartscript_capsule,
 )
 from fractalpus.federation_v2.hub import canonical_json_bytes, compute_content_hash
 from fractalpus.federation_v2.types import BucketAViolationError, IntegrityError
+from fractalpus.security.smartscript_share_consent import build_required_consent_phrase
 
 SIGNING_KEY = "test-fleet-key"
+
+
+def _make_consent_receipt(
+    repo: Path,
+    hub_dir: Path,
+    capsule: dict[str, Any],
+    *,
+    redact: bool = False,
+) -> dict[str, Any]:
+    cleaned, _ = sanitize_and_redact_payload(
+        {
+            "name": capsule.get("name", ""),
+            "summary": capsule.get("summary", ""),
+            "payload": capsule.get("payload", {}),
+            "tags": list(capsule.get("tags", ())),
+        },
+        source_repo_path=repo,
+        redact=redact,
+    )
+    return {
+        "source_repo_name": repo.name,
+        "target_repo": hub_dir.name,
+        "pack_sha256": compute_content_hash(cleaned["payload"]),
+        "typed_phrase": build_required_consent_phrase(repo.name, hub_dir.name),
+        "preview_shown": True,
+        "bucket_a_redacted": True,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -158,15 +187,19 @@ def test_cross_repo_publish_import_and_deduplication(tmp_path: Path) -> None:
     hub.enroll_repo(repo_a)
     hub.enroll_repo(repo_b)
 
+    cap1 = _sample_smartscript_capsule()
+    cap2 = _sample_pattern_capsule()
     r1 = hub.publish_smartscript_capsule(
         repo_a,
-        _sample_smartscript_capsule(),
+        cap1,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, cap1),
     )
     r2 = hub.publish_smartscript_capsule(
         repo_a,
-        _sample_pattern_capsule(),
+        cap2,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, cap2),
     )
     assert r1.ok and r2.ok
 
@@ -201,10 +234,12 @@ def test_tamper_rejection_payload_signature_and_digest(tmp_path: Path) -> None:
     hub.enroll_repo(repo_a)
     hub.enroll_repo(repo_b)
 
+    cap = _sample_smartscript_capsule()
     receipt = hub.publish_smartscript_capsule(
         repo_a,
-        _sample_smartscript_capsule(),
+        cap,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, cap),
     )
     hub_file = Path(receipt.hub_path)
     original = json.loads(hub_file.read_text(encoding="utf-8"))
@@ -278,6 +313,7 @@ def test_airlock_redact_true_strips_secrets_paths_and_pii(tmp_path: Path) -> Non
         dirty_capsule,
         redact=True,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, dirty_capsule, redact=True),
     )
     assert receipt.ok
     assert sum(receipt.redaction_summary.values()) > 0
@@ -339,10 +375,12 @@ def test_import_airlock_rejects_resigned_capsule_with_secret_or_local_path(tmp_p
     hub.enroll_repo(repo_a)
     hub.enroll_repo(repo_b)
 
+    cap = _sample_smartscript_capsule()
     receipt = hub.publish_smartscript_capsule(
         repo_a,
-        _sample_smartscript_capsule(),
+        cap,
         signing_key=SIGNING_KEY,
+        consent_receipt=_make_consent_receipt(repo_a, hub_dir, cap),
     )
     orig_file = Path(receipt.hub_path)
     original = json.loads(orig_file.read_text(encoding="utf-8"))

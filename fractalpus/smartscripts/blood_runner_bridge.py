@@ -66,29 +66,53 @@ def _default_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def resolve_smartscript_runner_binary(
+def resolve_smartscript_runner_binary_with_reason(
     repo_root: Path | str | None = None,
-) -> Path | None:
-    """Resolve the compiled Blood ``smartscript_runner`` binary path, if available."""
+) -> tuple[Path | None, str]:
+    """Resolve the compiled runner binary path and source/failure reason.
+
+    Resolution order:
+    1. ``FRACTALPUS_SMARTSCRIPT_RUNNER_BIN`` env override (when existing file).
+    2. ``<repo_root>/.ops/native/fractalpus-native(.exe)`` when SHA-256 verified
+       against ``SHA256SUMS.txt`` (fails closed on missing/tampered manifest).
+    3. Legacy relative ``smartscript_runner`` build paths under ``repo_root``.
+    4. ``PATH`` lookup for ``smartscript_runner``.
+    """
     env_override = os.environ.get(ENV_RUNNER_BIN, "").strip()
     if env_override:
         candidate = Path(env_override).expanduser()
         if candidate.is_file():
-            return candidate.resolve()
+            return candidate.resolve(), "env"
 
     root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+    from fractalpus.bus.native_dispatch import resolve_verified_ops_native_binary
+
+    ops_bin, ops_reason = resolve_verified_ops_native_binary(repo_root=root)
+    if ops_bin is not None:
+        return ops_bin, "ops_native_verified"
+    if ops_reason != "native_binary_not_found":
+        return None, ops_reason
+
     for rel in _RELATIVE_RUNNER_CANDIDATES:
         candidate = root / rel
         if candidate.is_file():
-            return candidate.resolve()
+            return candidate.resolve(), "relative_candidate"
 
     which_hit = shutil.which("smartscript_runner")
     if which_hit:
         candidate = Path(which_hit)
         if candidate.is_file():
-            return candidate.resolve()
+            return candidate.resolve(), "path"
 
-    return None
+    return None, "native_binary_not_found"
+
+
+def resolve_smartscript_runner_binary(
+    repo_root: Path | str | None = None,
+) -> Path | None:
+    """Resolve the compiled Blood ``smartscript_runner`` binary path, if available."""
+    binary, _reason = resolve_smartscript_runner_binary_with_reason(repo_root=repo_root)
+    return binary
 
 
 def _available_ram_mb() -> int | None:
@@ -525,11 +549,17 @@ def _invoke_native_binary(
     return parsed, ""
 
 
-def _resolve_candidate(binary_path: Path | str | None) -> Path | None:
+def _resolve_candidate_with_reason(
+    binary_path: Path | str | None,
+    *,
+    repo_root: Path | str | None = None,
+) -> tuple[Path | None, str]:
     if binary_path is not None:
         candidate = Path(binary_path).expanduser()
-        return candidate.resolve() if candidate.is_file() else None
-    return resolve_smartscript_runner_binary()
+        if candidate.is_file():
+            return candidate.resolve(), "explicit"
+        return None, "native_binary_not_found"
+    return resolve_smartscript_runner_binary_with_reason(repo_root=repo_root)
 
 
 def validate_smartscript_dag(
@@ -537,6 +567,7 @@ def validate_smartscript_dag(
     *,
     force_python: bool = False,
     binary_path: Path | str | None = None,
+    repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Validate a SmartScript DAG using the native Blood binary or Python fallback."""
     payload = _normalize_dag_payload(dag, dry_run=True, iterations=1)
@@ -547,12 +578,12 @@ def validate_smartscript_dag(
             fallback_reason="force_python_requested",
         )
 
-    binary = _resolve_candidate(binary_path)
+    binary, resolve_reason = _resolve_candidate_with_reason(binary_path, repo_root=repo_root)
     if binary is None:
         return _python_execute_dag(
             payload,
             mode="validate",
-            fallback_reason="native_binary_not_found",
+            fallback_reason=resolve_reason,
         )
 
     native_result, reason = _invoke_native_binary(binary, ["validate"], payload)
@@ -567,6 +598,7 @@ def run_smartscript_dag(
     dry_run: bool = False,
     force_python: bool = False,
     binary_path: Path | str | None = None,
+    repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Execute a SmartScript DAG using the native Blood binary or Python fallback."""
     payload = _normalize_dag_payload(dag, dry_run=dry_run, iterations=1)
@@ -577,12 +609,12 @@ def run_smartscript_dag(
             fallback_reason="force_python_requested",
         )
 
-    binary = _resolve_candidate(binary_path)
+    binary, resolve_reason = _resolve_candidate_with_reason(binary_path, repo_root=repo_root)
     if binary is None:
         return _python_execute_dag(
             payload,
             mode="run",
-            fallback_reason="native_binary_not_found",
+            fallback_reason=resolve_reason,
         )
 
     cli_args = ["run"]
@@ -601,6 +633,7 @@ def benchmark_native_vs_python(
     step_count: int = 4,
     force_python: bool = False,
     binary_path: Path | str | None = None,
+    repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Benchmark native Blood runner vs deterministic pure-Python runner."""
     iters = iterations if iterations > 0 else 1
@@ -632,9 +665,11 @@ def benchmark_native_vs_python(
     if force_python:
         fallback_reason = "force_python_requested"
     else:
-        binary = _resolve_candidate(binary_path)
+        binary, resolve_reason = _resolve_candidate_with_reason(
+            binary_path, repo_root=repo_root
+        )
         if binary is None:
-            fallback_reason = "native_binary_not_found"
+            fallback_reason = resolve_reason
         else:
             native_result, fallback_reason = _invoke_native_binary(
                 binary,

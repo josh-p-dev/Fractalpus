@@ -7,11 +7,14 @@ with truthful, schema-validated fallback to the pure-Python reference modules.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,6 +33,20 @@ ENV_DISABLE_NATIVE = "FRACTALPUS_DISABLE_NATIVE_BUS"
 DEFAULT_TIMEOUT_S = 5.0
 _TRUTHY_VALUES = frozenset({"1", "true", "yes"})
 _NATIVE_BIN_CANDIDATES = ("fractalpus-native", "fractalpus-bus-comms")
+_OPS_NATIVE_MANIFEST_NAMES = ("SHA256SUMS.txt", "fractalpus-native-SHA256SUMS.txt")
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_OPS_NATIVE_FAILURE_REASONS = frozenset(
+    {
+        "sha256_mismatch",
+        "sha256_manifest_missing",
+        "sha256_manifest_unreadable",
+        "sha256_manifest_entry_missing",
+        "sha256_binary_unreadable",
+    }
+)
+_SHA256_CHUNK_SIZE = 1024 * 1024
+_SHA256_CACHE_LOCK = threading.Lock()
+_SHA256_VERIFY_CACHE: dict[tuple[str, int, int, str, int], tuple[bool, str]] = {}
 
 
 @dataclass(frozen=True)
@@ -63,18 +80,166 @@ def _is_native_disabled() -> bool:
     return raw.strip().lower() in _TRUTHY_VALUES
 
 
-def resolve_native_bus_binary() -> tuple[Path | None, str]:
+def _default_repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _ops_native_binary_names() -> tuple[str, ...]:
+    if os.name == "nt":
+        return ("fractalpus-native.exe", "fractalpus-native")
+    return ("fractalpus-native", "fractalpus-native.exe")
+
+
+def clear_ops_native_sha256_cache() -> None:
+    """Clear the in-process SHA-256 verification cache for ``.ops/native`` binaries."""
+    with _SHA256_CACHE_LOCK:
+        _SHA256_VERIFY_CACHE.clear()
+
+
+def _parse_sha256_manifest(manifest_path: Path) -> dict[str, str] | None:
+    """Parse ``<64-hex-sha256>  <filename>`` entries from a SHA256SUMS manifest."""
+    try:
+        text = manifest_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    entries: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _SHA256_LINE_RE.match(line)
+        if not match:
+            continue
+        digest = match.group(1).lower()
+        name = Path(match.group(2).strip()).name
+        if not name:
+            continue
+        entries[name] = digest
+        if os.name == "nt":
+            entries[name.lower()] = digest
+    return entries
+
+
+def _compute_file_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_SHA256_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def verify_ops_native_binary(binary_path: Path, manifest_path: Path) -> tuple[bool, str]:
+    """Verify ``binary_path`` against ``manifest_path`` with mtime/size caching.
+
+    Returns ``(True, "ops_native_verified")`` on digest match, or
+    ``(False, <explicit_reason>)`` on any missing/unreadable/mismatch failure.
+    """
+    try:
+        resolved_bin = binary_path.resolve()
+        bin_stat = resolved_bin.stat()
+    except OSError:
+        return False, "native_binary_not_found"
+
+    try:
+        resolved_manifest = manifest_path.resolve()
+        man_stat = resolved_manifest.stat()
+    except OSError:
+        return False, "sha256_manifest_missing"
+
+    cache_key = (
+        str(resolved_bin),
+        bin_stat.st_mtime_ns,
+        bin_stat.st_size,
+        str(resolved_manifest),
+        man_stat.st_mtime_ns,
+    )
+    with _SHA256_CACHE_LOCK:
+        cached = _SHA256_VERIFY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    entries = _parse_sha256_manifest(resolved_manifest)
+    if entries is None:
+        result = (False, "sha256_manifest_unreadable")
+    else:
+        target_name = resolved_bin.name
+        expected = entries.get(target_name)
+        if expected is None and os.name == "nt":
+            expected = entries.get(target_name.lower())
+        if expected is None:
+            result = (False, "sha256_manifest_entry_missing")
+        else:
+            try:
+                actual = _compute_file_sha256(resolved_bin)
+            except OSError:
+                result = (False, "sha256_binary_unreadable")
+            else:
+                if actual == expected:
+                    result = (True, "ops_native_verified")
+                else:
+                    result = (False, "sha256_mismatch")
+
+    with _SHA256_CACHE_LOCK:
+        _SHA256_VERIFY_CACHE[cache_key] = result
+    return result
+
+
+def resolve_verified_ops_native_binary(
+    repo_root: str | Path | None = None,
+) -> tuple[Path | None, str]:
+    """Locate and SHA-256 verify ``<repo_root>/.ops/native/fractalpus-native(.exe)``."""
+    root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+    ops_native_dir = root / ".ops" / "native"
+
+    candidate: Path | None = None
+    for filename in _ops_native_binary_names():
+        probe = ops_native_dir / filename
+        if probe.is_file():
+            candidate = probe
+            break
+
+    if candidate is None:
+        return None, "native_binary_not_found"
+
+    manifest: Path | None = None
+    for manifest_name in _OPS_NATIVE_MANIFEST_NAMES:
+        probe = ops_native_dir / manifest_name
+        if probe.is_file():
+            manifest = probe
+            break
+
+    if manifest is None:
+        return None, "sha256_manifest_missing"
+
+    ok, reason = verify_ops_native_binary(candidate, manifest)
+    if ok:
+        return candidate.resolve(), reason
+    return None, reason
+
+
+def resolve_native_bus_binary(
+    repo_root: str | Path | None = None,
+) -> tuple[Path | None, str]:
     """Locate the native ``fractalpus-native`` / ``bus_comms`` S0 binary.
 
     Resolution order:
     1. ``FRACTALPUS_NATIVE_BUS_BIN`` env override (returned even if missing so
        callers fail closed to ``python_fallback`` deterministically).
-    2. ``PATH`` lookup for ``fractalpus-native`` or ``fractalpus-bus-comms``.
-    3. Standard local install path ``~/.local/bin/fractalpus-native(.exe)``.
+    2. ``<repo_root>/.ops/native/fractalpus-native(.exe)`` when SHA-256 verified
+       against ``SHA256SUMS.txt`` (or ``fractalpus-native-SHA256SUMS.txt``).
+    3. ``PATH`` lookup for ``fractalpus-native`` or ``fractalpus-bus-comms``.
+    4. Standard local install path ``~/.local/bin/fractalpus-native(.exe)``.
     """
     env_override = os.environ.get(ENV_NATIVE_BIN, "").strip()
     if env_override:
         return Path(env_override), "env"
+
+    ops_path, ops_reason = resolve_verified_ops_native_binary(repo_root=repo_root)
+    if ops_path is not None:
+        return ops_path, "ops_native_verified"
 
     for name in _NATIVE_BIN_CANDIDATES:
         found = shutil.which(name)
@@ -87,6 +252,8 @@ def resolve_native_bus_binary() -> tuple[Path | None, str]:
         if candidate.is_file():
             return candidate, "local_bin"
 
+    if ops_reason in _OPS_NATIVE_FAILURE_REASONS:
+        return None, ops_reason
     return None, "missing"
 
 
@@ -183,6 +350,7 @@ def _run_native_or_fallback(
     fallback_fn: Callable[[], Any],
     timeout_s: float = DEFAULT_TIMEOUT_S,
     stdin_text: str | None = None,
+    repo_root: str | Path | None = None,
 ) -> NativeDispatchResult:
     """Execute a native ``bus`` subcommand with fail-closed fallback provenance."""
     t0 = time.perf_counter()
@@ -210,8 +378,13 @@ def _run_native_or_fallback(
     if _is_native_disabled():
         return _fallback(f"disabled_by_env:{ENV_DISABLE_NATIVE}")
 
-    bin_path, _source = resolve_native_bus_binary()
+    if repo_root is None:
+        bin_path, source = resolve_native_bus_binary()
+    else:
+        bin_path, source = resolve_native_bus_binary(repo_root=repo_root)
     if bin_path is None:
+        if source in _OPS_NATIVE_FAILURE_REASONS:
+            return _fallback(source)
         return _fallback("binary_not_found:unresolved")
     if not bin_path.is_file():
         return _fallback(f"binary_not_found:{bin_path}", binary_path=str(bin_path))
@@ -380,6 +553,7 @@ def dispatch_status(
         validator=_validate_status_schema,
         fallback_fn=_py_fallback,
         timeout_s=timeout_s,
+        repo_root=repo_root,
     )
 
 

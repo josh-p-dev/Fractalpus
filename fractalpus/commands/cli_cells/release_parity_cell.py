@@ -16,6 +16,8 @@ from fractalpus.crucibles.release_to_upgrade_crucible import (
 from fractalpus.docs_sync.pipeline import run_living_docs_pipeline
 from fractalpus.release_parity_mirror import (
     format_human_report,
+    format_local_parity_human_report,
+    run_post_release_local_parity_gate,
     run_pre_release_parity_mirror,
 )
 
@@ -70,6 +72,47 @@ def _build_subparser_args(parser: argparse.ArgumentParser, *, allow_action: bool
         default=None,
         help="Optional sandbox directory for --run-crucible (defaults to a temporary directory).",
     )
+    parser.add_argument(
+        "--local-parity",
+        dest="local_parity",
+        action="store_true",
+        default=False,
+        help="Run the fail-closed 3-surface Post-Release Local-Parity Gate.",
+    )
+    parser.add_argument(
+        "--tag",
+        dest="tag",
+        default=None,
+        help="Released tag (e.g. v0.1.0) verified by --local-parity.",
+    )
+    parser.add_argument(
+        "--plugin-json",
+        dest="plugin_json",
+        type=Path,
+        default=None,
+        help="Optional override path to installed plugin.json for --local-parity.",
+    )
+    parser.add_argument(
+        "--native-binary",
+        dest="native_binary",
+        type=Path,
+        default=None,
+        help="Optional override path to fractalpus-native binary for --local-parity.",
+    )
+    parser.add_argument(
+        "--sha256sums",
+        dest="sha256sums",
+        type=Path,
+        default=None,
+        help="Optional override path to release SHA256SUMS.txt for --local-parity.",
+    )
+    parser.add_argument(
+        "--force-local-parity",
+        dest="force_local_parity",
+        action="store_true",
+        default=False,
+        help="Fail closed on missing host plugin.json even when running on CI/headless Linux.",
+    )
 
 
 def cmd_release_parity(args: argparse.Namespace) -> int:
@@ -104,6 +147,20 @@ def cmd_release_parity(args: argparse.Namespace) -> int:
             keys = docs_result.get("mismatched_keys") or []
             print(f"living_docs_sync: status={status} mismatched_keys={keys}")
         return int(docs_result.get("exit_code", 1))
+    if getattr(args, "local_parity", False):
+        lp_report = run_post_release_local_parity_gate(
+            tag=getattr(args, "tag", None) or getattr(args, "expected_version", None),
+            repo_root=repo_root,
+            plugin_json_path=getattr(args, "plugin_json", None),
+            native_binary_path=getattr(args, "native_binary", None),
+            sha256sums_path=getattr(args, "sha256sums", None),
+            force=bool(getattr(args, "force_local_parity", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(lp_report.to_dict(), indent=2))
+        else:
+            print(format_local_parity_human_report(lp_report))
+        return int(lp_report.exit_code)
     report = run_pre_release_parity_mirror(
         repo_root,
         expected_version=getattr(args, "expected_version", None),

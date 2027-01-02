@@ -24,8 +24,8 @@ _ZERO = Decimal("0")
 HOSTED_JEV_MODEL_ID: str = "jev-1.16.0"
 HOSTED_JEV_ENDPOINT: str = "https://api.typesafe.ai/v1/systemone"
 HOSTED_JEV_PRICING_BASIS: str = "typesafe_std_2027_0.042_per_1M_in_0_out"
-TYPESAFE_STD_2027_INPUT_USD_PER_1M: float = _helpers.TYPESAFE_STD_2027_INPUT_USD_PER_1M
-TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: float = _helpers.TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
+TYPESAFE_STD_2027_INPUT_USD_PER_1M: float = 0.042
+TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: float = 0.0
 DEFAULT_DOGFOOD_RUN_SCOPE: str = "dogfood_run"
 DEFAULT_DAILY_JEV_SCOPE: str = "daily_jev"
 DEFAULT_DOGFOOD_RUN_CAP_USD: float = 0.50
@@ -108,6 +108,8 @@ def estimate_hosted_jev_cost_usd(
         input_tokens,
         output_tokens,
         cache_hit=cache_hit,
+        input_usd_per_1m=TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+        output_usd_per_1m=TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     )
 
 _SCHEMA_SQL = (

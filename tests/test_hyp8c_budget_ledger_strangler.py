@@ -145,20 +145,33 @@ class TestCanonicalDbAndPeerDiscovery:
         assert primary_db.resolve() in peers
 
 
-class TestMonkeypatchSeamsAndInvariants:
-    def test_ledger_monkeypatch_seams_remain_writable(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        called: list[str] = []
-        monkeypatch.setattr(ledger, "_is_pid_alive", lambda pid: called.append(f"pid:{pid}") or True)
-        monkeypatch.setattr(ledger, "_backoff_sleep", lambda attempt: called.append(f"sleep:{attempt}"))
-        monkeypatch.setattr(
-            ledger,
-            "_emit_budget_capability_receipt",
-            lambda *args, **kwargs: called.append("receipt"),
-        )
-        assert ledger._is_pid_alive(1234) is True
-        ledger._backoff_sleep(2)
-        ledger._emit_budget_capability_receipt(Path("x"), action="noop", effective=False, detail={})
-        assert called == ["pid:1234", "sleep:2", "receipt"]
+class TestLedgerBehaviorAndInvariants:
+    def test_real_ledger_lifecycle_and_reconciliation(self, tmp_path: Path) -> None:
+        db_path = tmp_path / ".ops" / "budget_ledger.db"
+        bl = ledger.BudgetLedger(db_path, default_cap_usd=10.0)
+        try:
+            handle = bl.reserve("agent-1", "test_scope", 2.0, lease_ttl_s=60.0)
+            assert handle.estimated_usd == pytest.approx(2.0)
+            receipt = bl.commit(handle.reservation_id, 1.25)
+            assert receipt.actual_usd == pytest.approx(1.25)
+            assert receipt.refund_usd == pytest.approx(0.75)
+
+            snap = bl.snapshot("test_scope")
+            assert snap.spent_usd == pytest.approx(1.25)
+            assert snap.available_usd == pytest.approx(8.75)
+
+            # Real PID check + non-.ops capability receipt fail-open path
+            assert ledger._is_pid_alive(os.getpid()) is True
+            ledger._emit_budget_capability_receipt(
+                tmp_path / "plain.db",
+                action="noop",
+                effective=False,
+                detail={"ok": True},
+            )
+            # Zero-attempt backoff stays fast and returns cleanly
+            ledger._backoff_sleep(0)
+        finally:
+            bl.close()
 
     def test_strangler_cell_invariants(self) -> None:
         cell_path = Path(helpers.__file__)
@@ -168,3 +181,5 @@ class TestMonkeypatchSeamsAndInvariants:
         assert "from datetime import UTC" not in source
         assert "import fractalpus.budget.ledger" not in source
         assert "from fractalpus.budget.ledger" not in source
+        assert "TYPESAFE_STD_2027_INPUT_USD_PER_1M" not in source
+        assert "TYPESAFE_STD_2027_OUTPUT_USD_PER_1M" not in source

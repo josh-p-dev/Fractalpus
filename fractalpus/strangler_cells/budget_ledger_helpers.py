@@ -30,8 +30,6 @@ __all__ = [
     "OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M",
     "OPENROUTER_DEEPSEEK_V41_1214_MODEL",
     "OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M",
-    "TYPESAFE_STD_2027_INPUT_USD_PER_1M",
-    "TYPESAFE_STD_2027_OUTPUT_USD_PER_1M",
     "UNCAPPED_BUDGET_TOKENS",
     "UNCAPPED_HIGH_WATERMARK_USD",
     "_backoff_sleep",
@@ -57,9 +55,6 @@ __all__ = [
 ]
 
 BUSY_ERROR_CODES = frozenset({5, 6, 14, 261, 262, 517, 773})
-
-TYPESAFE_STD_2027_INPUT_USD_PER_1M: float = 0.042
-TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: float = 0.0
 
 OPENROUTER_DEEPSEEK_V41_1214_MODEL: str = "deepseek/deepseek-v4.1-flash-1214"
 OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M: float = 0.02
@@ -196,6 +191,8 @@ def estimate_hosted_jev_cost_usd(
     output_tokens: int | None = 0,
     *,
     cache_hit: bool = False,
+    input_usd_per_1m: float,
+    output_usd_per_1m: float,
 ) -> float | None:
     """Estimate hosted jev-1.16.0 cost under TypeSafe Std 2027 pricing."""
     if cache_hit:
@@ -205,8 +202,8 @@ def estimate_hosted_jev_cost_usd(
     in_tok = 0 if input_tokens is None else _validate_int_non_negative("input_tokens", input_tokens)
     out_tok = 0 if output_tokens is None else _validate_int_non_negative("output_tokens", output_tokens)
     cost = (
-        Decimal(in_tok) * Decimal(str(TYPESAFE_STD_2027_INPUT_USD_PER_1M)) / Decimal("1000000")
-        + Decimal(out_tok) * Decimal(str(TYPESAFE_STD_2027_OUTPUT_USD_PER_1M)) / Decimal("1000000")
+        Decimal(in_tok) * Decimal(str(input_usd_per_1m)) / Decimal("1000000")
+        + Decimal(out_tok) * Decimal(str(output_usd_per_1m)) / Decimal("1000000")
     )
     return round(float(cost), 10)
 

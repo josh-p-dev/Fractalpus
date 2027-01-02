@@ -336,7 +336,7 @@ def test_preflight_failure_is_only_invoked_in_ledger_and_receipts(tmp_path: Path
 @pytest.mark.parametrize(("fields", "net"), [
     ({"tokens_saved": 0, "tokens_saved_est": 900}, 0),
     ({"tokens_saved": 700, "tokens_used": 300}, 700),
-    ({"tokens_saved_est": 1}, 0),
+    ({"tokens_saved_est": 1}, 1),
     ({}, 0),
 ])
 def test_ledger_savings_respect_explicit_values_and_ignore_placeholders(

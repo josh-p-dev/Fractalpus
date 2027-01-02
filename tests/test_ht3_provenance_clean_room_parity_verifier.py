@@ -251,3 +251,68 @@ def test_rejects_tampered_parity_receipt(tmp_path: Path) -> None:
     checked = verify_parity_receipt(receipt)
     assert checked["ok"] is False
     assert checked["reason"] == "receipt_invalid"
+
+
+def test_live_entrypoint_provenance_verifier_delegation(tmp_path: Path) -> None:
+    from fractalpus.upgrade_cells import provenance_verifier
+
+    wheel = tmp_path / "fractalpus-5.21.99-py3-none-any.whl"
+    sha256, sha384 = _make_wheel(wheel, version="5.21.99")
+    prov = tmp_path / "provenance.json"
+    prov.write_text(json.dumps({"algorithm": "sha384", "sha384": sha384}), encoding="utf-8")
+    prefix, imp_path, cli_path = _make_clean_room_paths(tmp_path)
+
+    # Approved clean-room wheel parity via live provenance_verifier entrypoint.
+    ok_res = provenance_verifier.verify_clean_room_wheel_parity(
+        wheel,
+        expected_sha256=sha256,
+        provenance_record_path=prov,
+        expected_version="5.21.99",
+        installed_version="5.21.99",
+        clean_room_prefix=prefix,
+        resolved_import_path=imp_path,
+        resolved_cli_path=cli_path,
+        which_fn=lambda _name: None,
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["reason"] == "verified"
+    assert ok_res["artifact_sha384"] == sha384
+    receipt = ok_res["parity_receipt"]
+    assert receipt is not None
+    assert verify_parity_receipt(receipt)["ok"] is True
+
+    # Fail-closed rejection on tampered SHA-256 digest via live entrypoint.
+    bad_sha256 = ("0" if sha256[0] != "0" else "f") + sha256[1:]
+    bad_digest_res = provenance_verifier.verify_clean_room_wheel_parity(
+        wheel,
+        expected_sha256=bad_sha256,
+        expected_sha384=sha384,
+        expected_version="5.21.99",
+        installed_version="5.21.99",
+        clean_room_prefix=prefix,
+        resolved_import_path=imp_path,
+        resolved_cli_path=cli_path,
+        which_fn=lambda _name: None,
+    )
+    assert bad_digest_res["ok"] is False
+    assert bad_digest_res["reason"] == "digest_mismatch"
+    assert bad_digest_res["parity_receipt"] is None
+
+    # Fail-closed rejection on shadowed import path via live entrypoint.
+    shadow_imp = tmp_path / "editable_checkout" / "fractalpus" / "__init__.py"
+    shadow_imp.parent.mkdir(parents=True, exist_ok=True)
+    shadow_imp.write_text("# shadow\n", encoding="utf-8")
+    shadow_res = provenance_verifier.verify_clean_room_wheel_parity(
+        wheel,
+        expected_sha256=sha256,
+        expected_sha384=sha384,
+        expected_version="5.21.99",
+        installed_version="5.21.99",
+        clean_room_prefix=prefix,
+        resolved_import_path=shadow_imp,
+        resolved_cli_path=cli_path,
+        which_fn=lambda _name: None,
+    )
+    assert shadow_res["ok"] is False
+    assert shadow_res["reason"] == "import_path_shadow_drift"
+    assert shadow_res["parity_receipt"] is None

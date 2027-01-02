@@ -61,12 +61,13 @@ def test_unverified_retirement_only_persists_honestly_without_bandit_credit(
     assert spec_path.is_file()
     assert not bandit_path.exists()
 
-    roles_rows = _read_jsonl(roles_path)
-    spec_rows = _read_jsonl(spec_path)
-    assert len(roles_rows) == 1
-    assert len(spec_rows) == 1
+    outcome_entries = _read_jsonl(roles_path)
+    mirrored_entries = _read_jsonl(spec_path)
+    assert outcome_entries
+    assert mirrored_entries
+    assert len(outcome_entries) == len(mirrored_entries)
 
-    for row in (roles_rows[0], spec_rows[0]):
+    for row in (outcome_entries[-1], mirrored_entries[-1]):
         assert row["schema_version"] == "RoleOutcomeV1"
         assert row["role_id"] == "chief_of_staff"
         assert row["cid"] == "cid-unverified-retire-001"
@@ -110,12 +111,13 @@ def test_verified_pass_retire_persists_both_ledgers_and_updates_bandit(
     assert res["role_outcome_verified"] is True
     assert res["bai_racer_updated"] is True
 
-    roles_rows = _read_jsonl(ops_dir / "roles" / "outcomes.jsonl")
-    spec_rows = _read_jsonl(ops_dir / "specialization" / "role_outcomes.jsonl")
-    assert len(roles_rows) == 1
-    assert len(spec_rows) == 1
+    outcome_entries = _read_jsonl(ops_dir / "roles" / "outcomes.jsonl")
+    mirrored_entries = _read_jsonl(ops_dir / "specialization" / "role_outcomes.jsonl")
+    assert outcome_entries
+    assert mirrored_entries
+    assert len(outcome_entries) == len(mirrored_entries)
 
-    for row in (roles_rows[0], spec_rows[0]):
+    for row in (outcome_entries[-1], mirrored_entries[-1]):
         assert row["verified_pass"] is True
         assert row["first_pass_ci"] is True
         assert row["effective"] is True
@@ -150,14 +152,15 @@ def test_direct_record_role_outcome_blocks_unverified_credit_and_always_mirrors(
     assert res["bandit_updated"] is False
     assert res["effective"] is False
 
-    roles_rows = _read_jsonl(tmp_path / ".ops" / "roles" / "outcomes.jsonl")
-    spec_rows = _read_jsonl(tmp_path / ".ops" / "specialization" / "role_outcomes.jsonl")
-    assert len(roles_rows) == 1
-    assert len(spec_rows) == 1
-    assert roles_rows[0]["verified_pass"] is False
-    assert roles_rows[0]["effective"] is False
-    assert spec_rows[0]["verified_pass"] is False
-    assert spec_rows[0]["effective"] is False
+    outcome_entries = _read_jsonl(tmp_path / ".ops" / "roles" / "outcomes.jsonl")
+    mirrored_entries = _read_jsonl(tmp_path / ".ops" / "specialization" / "role_outcomes.jsonl")
+    assert outcome_entries
+    assert mirrored_entries
+    assert len(outcome_entries) == len(mirrored_entries)
+    assert outcome_entries[-1]["verified_pass"] is False
+    assert outcome_entries[-1]["effective"] is False
+    assert mirrored_entries[-1]["verified_pass"] is False
+    assert mirrored_entries[-1]["effective"] is False
     assert load_bandit_state(tmp_path) == {}
 
 

@@ -112,13 +112,29 @@ WHEEL_URL="$(curl -fsSL https://api.github.com/repos/josh-p-dev/Fractalpus/relea
 python3 -m pip install --upgrade "$WHEEL_URL"
 ```
 
+#### PEP 668 Fallback (Ubuntu 24.04 / Debian 12+ / macOS Homebrew `externally-managed-environment`)
+If `python3 -m pip install` fails with `error: externally-managed-environment`, install into an isolated tool environment instead:
+```bash
+# Option A (fastest): uv tool install
+uv tool install --upgrade "$WHEEL_URL"
+
+# Option B: pipx install
+pipx install --force "$WHEEL_URL"
+
+# Option C: isolated virtualenv (stdlib only — no extra tools required)
+python3 -m venv "$HOME/.fractalpus/venv"
+"$HOME/.fractalpus/venv/bin/python" -m pip install --upgrade "$WHEEL_URL"
+```
+
 #### Windows PowerShell (with `gh` CLI)
 ```powershell
 $wheelDir = Join-Path $env:TEMP "fractalpus-wheel"
 New-Item -ItemType Directory -Force -Path $wheelDir | Out-Null
 gh release download --repo josh-p-dev/Fractalpus --pattern 'fractalpus-*.whl' --dir $wheelDir --clobber
 $wheel = Get-ChildItem -Path $wheelDir -Filter 'fractalpus-*.whl' | Select-Object -First 1 -ExpandProperty FullName
+# Use `py -m pip` if `python` is unavailable or points to the Microsoft Store stub
 python -m pip install --upgrade $wheel
+# py -m pip install --upgrade $wheel
 Remove-Item -Recurse -Force $wheelDir
 ```
 
@@ -126,16 +142,21 @@ Remove-Item -Recurse -Force $wheelDir
 ```powershell
 $release = Invoke-RestMethod 'https://api.github.com/repos/josh-p-dev/Fractalpus/releases/latest'
 $wheelUrl = ($release.assets | Where-Object { $_.name -like '*.whl' } | Select-Object -First 1).browser_download_url
+# Use `py -m pip` if `python` is unavailable or points to the Microsoft Store stub
 python -m pip install --upgrade $wheelUrl
+# py -m pip install --upgrade $wheelUrl
 ```
 
 #### Post-Install Sanity Check (All OSes)
 ```bash
 fractalpus --version
 fractalpus install --mode copy
+fractalpus mcp install            # install/register stdlib MCP server config
+fractalpus harness sync --all     # 1-command wiring across all 6 harnesses
+fractalpus connect                # verify/connect active harnesses & MCP endpoints
 ```
 
-Use `--mode copy` by default on Windows (and anywhere symlink privileges may be restricted). If `fractalpus` is not found on `PATH` right after installing, run `python -m fractalpus --version` (or `python3 -m fractalpus --version`) and add the Python Scripts/bin directory to `PATH` (or invoke via `python -m fractalpus`).
+Use `--mode copy` by default on Windows (and anywhere symlink privileges may be restricted). If `fractalpus` is not found on `PATH` right after installing, run `python -m fractalpus --version`, `py -m fractalpus --version` (Windows), or `python3 -m fractalpus --version` (POSIX) and add the Python Scripts/bin directory (or `~/.fractalpus/venv/bin`) to `PATH`.
 
 ### 2.2 Harness Adaptation Matrix (All 6 Supported Harnesses)
 
@@ -146,11 +167,11 @@ Wire integration for the detected harness directly — do **not** ask the user t
 | **Antigravity** | **Native Plugin Mode** | Plugin dir (hooks, rules, skills, PCP) + repo `AGENTS.md` | Run `fractalpus install --mode copy` and `fractalpus init --auto`. Hooks (`hooks.json`), skills, and context recovery load automatically. Start work via `/fractalpus <goal>` or `fractalpus bus launch-one --level L0`. |
 | **Claude Code** | **CLI + MCP + Repo Instructions** | `AGENTS.md` (+ `CLAUDE.md` pointer), `.mcp.json` | Run `fractalpus init --auto`, register the stdlib MCP server (`fractalpus mcp`) in Claude Code's MCP config, and use `fractalpus doctor --fix`. Optional: enable 1-pass cross-family PR review via `claude` CLI ([`PEER-REVIEWERS.md`](../reference/PEER-REVIEWERS.md)). |
 | **Codex** | **CLI + Cross-Harness Hook Bridge + MCP** | `.codex/hooks.json`, `AGENTS.md`, Codex MCP config | Run `fractalpus init --auto --codex-hooks` to install the stdlib cross-harness hook bridge, register `fractalpus mcp` in Codex MCP settings, and verify with `fractalpus doctor --fix`. |
-| **Cursor** | **Workspace Rules + MCP + CLI** | `AGENTS.md` / `.cursor/rules/`, `.cursor/mcp.json` | Run `fractalpus init --auto`, point Cursor workspace rules at `AGENTS.md`, add `fractalpus mcp` to `.cursor/mcp.json` (command: `fractalpus`, args: `["mcp"]`), and verify with `fractalpus doctor --repo .`. |
-| **Windsurf** | **Workspace Rules + MCP + CLI** | `AGENTS.md` / `.windsurfrules`, Windsurf MCP config | Run `fractalpus init --auto`, reference `AGENTS.md` from Windsurf workspace rules, register `fractalpus mcp` in Windsurf's MCP config (command: `fractalpus`, args: `["mcp"]`), and verify with `fractalpus doctor --repo .`. |
-| **Gemini CLI** | **CLI + MCP + Repo Instructions** | `AGENTS.md` (+ `GEMINI.md` pointer), `~/.gemini/settings.json` | Run `fractalpus init --auto`, reference `AGENTS.md` from `GEMINI.md`, register `fractalpus mcp` in Gemini CLI's `mcpServers` settings, and verify with `fractalpus doctor --repo .`. |
+| **Cursor** | **Workspace Rules + MCP + CLI** | `AGENTS.md` / `.cursor/rules/`, `.cursor/mcp.json` | Run `fractalpus init --auto`, `fractalpus mcp install`, and `fractalpus harness sync --all` (or `fractalpus connect`), add `fractalpus mcp serve` to `.cursor/mcp.json` (command: `fractalpus`, args: `["mcp", "serve"]`), and verify with `fractalpus doctor --repo .`. |
+| **Windsurf** | **Workspace Rules + MCP + CLI** | `AGENTS.md` / `.windsurfrules`, Windsurf MCP config | Run `fractalpus init --auto`, `fractalpus mcp install`, and `fractalpus harness sync --all` (or `fractalpus connect`), register `fractalpus mcp serve` in Windsurf's MCP config (command: `fractalpus`, args: `["mcp", "serve"]`), and verify with `fractalpus doctor --repo .`. |
+| **Gemini CLI** | **CLI + MCP + Repo Instructions** | `AGENTS.md` (+ `GEMINI.md` pointer), `~/.gemini/settings.json` | Run `fractalpus init --auto`, `fractalpus mcp install`, and `fractalpus harness sync --all` (or `fractalpus connect`), register `fractalpus mcp serve` in Gemini CLI's `mcpServers` settings (command: `fractalpus`, args: `["mcp", "serve"]`), and verify with `fractalpus doctor --repo .`. |
 
-**MCP note:** `fractalpus mcp` is a zero-dependency, pure-stdlib Living-Organism MCP server exposing Fractalpus intelligence, memory, quality, and wave tools across harnesses (see `fractalpus mcp --help` and [`AGENT-SETUP.md`](../AGENT-SETUP.md)).
+**MCP note:** `fractalpus mcp serve` is a zero-dependency, pure-stdlib Living-Organism MCP server exposing Fractalpus intelligence, memory, quality, and wave tools across harnesses (install with `fractalpus mcp install`, wire all 6 harnesses in one command via `fractalpus harness sync --all` or `fractalpus connect`, and see `fractalpus mcp --help` and [`AGENT-SETUP.md`](../AGENT-SETUP.md)).
 
 ### 2.3 Initialize Repo & Verify Health
 
@@ -158,7 +179,9 @@ Apply the user's Phase 1 interview choices and verify:
 
 ```bash
 fractalpus init --auto                        # add --codex-hooks for Codex, --bootstrap-main if unborn HEAD
-fractalpus config gear cruise                 # or eco | high | overdrive
+fractalpus config gear set cruise             # or eco | high | overdrive
+fractalpus mcp install                        # register zero-dependency stdlib MCP server
+fractalpus harness sync --all                 # wire all 6 harnesses (or run: fractalpus connect)
 fractalpus doctor --fix                       # self-heal common config/path/hygiene issues
 fractalpus doctor --json                      # confirm machine-readable health
 fractalpus capabilities --verify-live         # confirm active capabilities & live receipts
@@ -198,7 +221,7 @@ On Antigravity, once `fractalpus doctor --json` passes, spawn the first official
 | :--- | :--- |
 | *"What's new since I installed Fractalpus?"* | Compare `fractalpus status` against [`CHANGELOG.md`](../../CHANGELOG.md) and [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md). |
 | *"Upgrade me without losing my settings"* | Run `fractalpus upgrade --from-github --latest` and `fractalpus doctor --fix` (see [`UPGRADE-AND-MIGRATION.md`](../reference/UPGRADE-AND-MIGRATION.md)). |
-| *"Tune my speed, models, or spend"* | Inspect `.ops/fractalpus.json` and run `fractalpus config gear <eco\|cruise\|high\|overdrive>` or `fractalpus config models`. |
+| *"Tune my speed, models, or spend"* | Inspect `.ops/fractalpus.json` and run `fractalpus config gear set <eco\|cruise\|high\|overdrive>` or `fractalpus config models`. |
 | *"Refresh my repo stack profile or checks"* | Run `fractalpus stack-profile --summary` or `fractalpus stack-profile --pre-pr-plan`. |
 | *"What capabilities am I not using yet?"* | Run `fractalpus capabilities --verify-live` and link relevant sections of [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md). |
 | *"Check my intelligence keys safely"* | Run `fractalpus keys status` (boolean/source status only — never print secret values). |

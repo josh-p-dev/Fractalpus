@@ -47,7 +47,7 @@ def _strip_skill_manifest_autogen_block(text: str) -> str:
 
 def test_llms_txt_opens_with_agent_onboarding_entry_point() -> None:
     text = LLMS_TXT.read_text(encoding="utf-8")
-    opening = text[:2000]
+    opening = text[:2800]
 
     assert "Agent Onboarding Entry Point" in opening
     assert "docs/guide/AGENT-ONBOARDING-INTERVIEW.md" in opening
@@ -56,6 +56,16 @@ def test_llms_txt_opens_with_agent_onboarding_entry_point() -> None:
     assert "command -v fractalpus" in opening
     assert "Get-Command fractalpus" in opening
     assert "python -m fractalpus --version" in opening
+    assert "Antigravity" in opening
+    assert "Codex" in opening
+    assert "Claude Code" in opening
+
+    # Strict order: Phase 0 (Read-Only) -> Phase 1 (Explain + Interview + Consent) -> Phase 2 (Install).
+    p0 = opening.find("**Phase 0")
+    p1 = opening.find("**Phase 1")
+    p2 = opening.find("**Phase 2")
+    assert -1 not in (p0, p1, p2) and p0 < p1 < p2
+    assert "explicit user consent" in opening[p1:p2].lower()
 
     # Install-state check must appear strictly before the first runnable fractalpus subcommand.
     check_idx = opening.find("command -v fractalpus")
@@ -67,17 +77,26 @@ def test_llms_txt_opens_with_agent_onboarding_entry_point() -> None:
 def test_onboarding_doc_checks_install_state_before_any_fractalpus_subcommand() -> None:
     text = ONBOARDING_DOC.read_text(encoding="utf-8")
 
-    # Step 0 must explicitly check install state and appear before Step 1.
-    step0 = text.find("## Step 0")
-    step1 = text.find("## Step 1")
-    assert step0 != -1 and step1 != -1 and step0 < step1
+    # Strict order: Phase 0 (Read-Only) -> Phase 1 (Explain + Interview + Consent) -> Phase 2 (Install).
+    phase0 = text.find("## Phase 0")
+    phase1 = text.find("## Phase 1")
+    phase2 = text.find("## Phase 2")
+    assert -1 not in (phase0, phase1, phase2) and phase0 < phase1 < phase2
 
-    step0_body = text[step0:step1]
-    assert "command -v fractalpus" in step0_body
-    assert "Get-Command fractalpus" in step0_body
-    assert "python -m fractalpus --version" in step0_body
+    phase0_body = text[phase0:phase1]
+    assert "read-only" in phase0_body.lower()
+    assert "command -v fractalpus" in phase0_body
+    assert "Get-Command fractalpus" in phase0_body
+    assert "python -m fractalpus --version" in phase0_body
 
-    # First executable fractalpus subcommand in any fenced code block must come after Step 0.
+    phase1_body = text[phase1:phase2].lower()
+    assert "antigravity" in phase1_body
+    assert "codex" in phase1_body
+    assert "claude code" in phase1_body
+    assert "interactive interview" in phase1_body
+    assert "explicit consent" in phase1_body or "explicit user consent" in phase1_body
+
+    # First executable fractalpus subcommand in any fenced code block must come in Phase 2 or later.
     code_blocks = list(re.finditer(r"```(?:bash|powershell|sh)\n(.*?)```", text, re.DOTALL))
     assert len(code_blocks) >= 2
     first_subcmd_pos: int | None = None
@@ -91,8 +110,8 @@ def test_onboarding_doc_checks_install_state_before_any_fractalpus_subcommand() 
             first_subcmd_pos = block.start() + m.start()
             break
     assert first_subcmd_pos is not None
-    assert first_subcmd_pos > step1, (
-        "No runnable fractalpus subcommand may appear before Step 0 install check and Step 1 install."
+    assert first_subcmd_pos > phase2, (
+        "No runnable fractalpus subcommand may appear before Phase 0 read-only check and Phase 1 consent gate."
     )
 
     # Must forbid git clone for end-user installation and point to GitHub Releases.
@@ -103,16 +122,16 @@ def test_onboarding_doc_checks_install_state_before_any_fractalpus_subcommand() 
 
 def test_onboarding_doc_contains_all_six_harnesses_in_matrix() -> None:
     text = ONBOARDING_DOC.read_text(encoding="utf-8")
-    step2 = text.find("## Step 2")
-    step3 = text.find("## Step 3")
-    assert step2 != -1 and step3 != -1 and step2 < step3
+    matrix_start = text.find("### 2.2 Harness Adaptation Matrix")
+    matrix_end = text.find("### 2.3")
+    assert matrix_start != -1 and matrix_end != -1 and matrix_start < matrix_end
 
-    matrix_section = text[step2:step3]
+    matrix_section = text[matrix_start:matrix_end]
     for harness in EXPECTED_HARNESSES:
-        assert harness in matrix_section, f"Missing harness {harness!r} in Step 2 adaptation matrix"
+        assert harness in matrix_section, f"Missing harness {harness!r} in 2.2 adaptation matrix"
         # Ensure each harness has a dedicated markdown table row.
         assert re.search(rf"^\|\s*\*\*{re.escape(harness)}\*\*\s*\|", matrix_section, re.MULTILINE), (
-            f"Harness {harness!r} should have its own row in the Step 2 adaptation matrix"
+            f"Harness {harness!r} should have its own row in the 2.2 adaptation matrix"
         )
 
 

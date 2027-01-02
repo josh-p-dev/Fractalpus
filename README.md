@@ -16,37 +16,30 @@
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
 </p>
 
-## 1-Click Install Prompt — Paste Into Any Coding Agent (No Install Required Yet)
+## Onboarding Prompt — Read-Only First, Consent Before Installing
 
-Works with **Antigravity, Claude Code, Codex, Cursor, Windsurf, and Gemini CLI** — even if Fractalpus is **not** installed on your machine yet. Copy this single block into a chat inside your project and let your agent handle the rest:
+Built as a **native Antigravity plugin** that pairs seamlessly with **cross-family peer reviewers (Codex / Claude Code)** — and adapts cleanly to **Cursor, Windsurf, and Gemini CLI** too. Paste this block into a chat inside your project. It is **100% read-only first**: your agent will inspect your repo, explain what Fractalpus is and how it helps *your* project, interview you, and **wait for your explicit consent** before installing or modifying anything:
 
 ```text
-Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) for me
-inside this repository. I do not necessarily have it installed yet.
+Help me explore and onboard Fractalpus
+(https://github.com/josh-p-dev/Fractalpus) for this project.
+Do NOT install anything or modify any files yet until I give consent.
 
-1. Check if `fractalpus` is already installed first (`fractalpus --version`).
-   Do NOT run `fractalpus start` before Fractalpus is installed.
-2. Detect your own host agent harness (Antigravity, Claude Code, Codex, Cursor,
-   Windsurf, or Gemini CLI) and my operating system/shell (Windows PowerShell,
-   macOS, or Linux).
-3. Install the latest official GitHub Release wheel (Python 3.10+, zero
-   third-party runtime dependencies) from:
-   https://github.com/josh-p-dev/Fractalpus/releases/latest
-   - Do NOT `git clone` the Fractalpus repository to install it for me.
-   - Do NOT use a bare PyPI package-name install.
-   - Download/install only the release `.whl` asset from GitHub Releases.
-4. Run the plugin install/sync step for my detected harness
-   (e.g., `fractalpus install --mode copy` on Windows).
-5. Read `llms.txt` and `docs/guide/AGENT-ONBOARDING-INTERVIEW.md` from the
-   installed package or GitHub repo, then run an interactive plain-English setup
-   interview WITH me:
-   - Help me choose an autonomy profile (`careful`, `balanced`, `high`, or
-     `ultra-aggro`) and configure this repository via `fractalpus init`.
-   - Ask whether I want optional API keys (OpenRouter / hosted Jev) or
-     cross-family peer review (Codex / Claude Code) — never required offline.
-   - Run `fractalpus doctor` to verify hooks, rules, and environment health.
-6. Stop and show me a crisp ready-to-use summary with the exact next command
-   for my harness.
+First (read-only):
+1. Read https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/llms.txt
+   and https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/AGENT-ONBOARDING-INTERVIEW.md
+2. Inspect my current repo, OS, and environment (without changing anything).
+
+Then walk me through onboarding:
+1. Explain in plain English what Fractalpus is (how it works natively as
+   an Antigravity plugin, how it pairs with peer reviewers like Codex or
+   Claude Code, and how it adapts to whatever agent I am using) and
+   specifically how it can help THIS project.
+2. Run a short interactive interview with me (my goals, comfort/autonomy
+   level, model gearing, optional peer reviewers or API keys).
+3. Show me the exact release-plugin install plan (never git cloning the
+   repo) and WAIT for my explicit consent before installing or modifying
+   anything on my PC — then handle setup with me step-by-step.
 ```
 
 > [!TIP]

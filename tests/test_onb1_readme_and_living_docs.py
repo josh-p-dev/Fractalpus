@@ -56,7 +56,7 @@ def test_one_click_agent_prompt_appears_before_fractalpus_start() -> None:
     prompt_pos, prompt_text = _first_prompt_block(content)
 
     # Prompt sits near the very top (above hero body / manual install).
-    assert prompt_pos < 2000, f"1-click prompt is too far down README.md (offset={prompt_pos})"
+    assert prompt_pos < 2000, f"Onboarding prompt is too far down README.md (offset={prompt_pos})"
 
     # Strictly before any fenced shell/bash `fractalpus start` CLI call.
     cli_start_match = re.search(
@@ -66,17 +66,36 @@ def test_one_click_agent_prompt_appears_before_fractalpus_start() -> None:
     )
     assert cli_start_match is not None, "Expected manual/quickstart `fractalpus start` block below prompt"
     assert prompt_pos < cli_start_match.start(), (
-        "1-click agent onboarding prompt must appear strictly before `fractalpus start` CLI calls"
+        "Onboarding prompt must appear strictly before `fractalpus start` CLI calls"
     )
 
-    # Prompt instructs the agent to check install first, use GitHub Releases, and avoid git clone.
+    # Every non-URL line must wrap cleanly <= 78 chars (no horizontal scrollbar on GitHub).
+    long_lines = [
+        (i, len(line), line)
+        for i, line in enumerate(prompt_text.splitlines(), start=1)
+        if "http://" not in line and "https://" not in line and len(line) > 78
+    ]
+    assert long_lines == [], f"README.md prompt has unwrapped lines > 78 chars: {long_lines}"
+
+    # Read-only first -> explain & interview -> explicit consent BEFORE install.
     lower_prompt = prompt_text.lower()
-    assert "fractalpus --version" in lower_prompt
-    assert "releases/latest" in lower_prompt
-    assert "git clone" in lower_prompt and "do not" in lower_prompt
+    assert "do not install anything or modify any files" in lower_prompt
+    assert "first (read-only):" in lower_prompt
     assert "llms.txt" in lower_prompt
     assert "docs/guide/agent-onboarding-interview.md" in lower_prompt
-    assert "fractalpus doctor" in lower_prompt
+    assert "antigravity" in lower_prompt
+    assert "codex" in lower_prompt
+    assert "claude code" in lower_prompt
+    assert "never git cloning" in lower_prompt
+    assert "explicit consent" in lower_prompt
+
+    readonly_pos = lower_prompt.find("first (read-only):")
+    explain_pos = lower_prompt.find("explain in plain english")
+    interview_pos = lower_prompt.find("interactive interview")
+    consent_pos = lower_prompt.find("wait for my explicit consent")
+    setup_pos = lower_prompt.find("handle setup with me")
+    assert -1 not in (readonly_pos, explain_pos, interview_pos, consent_pos, setup_pos)
+    assert readonly_pos < explain_pos < interview_pos < consent_pos < setup_pos
 
 
 def test_readme_has_zero_slash_command_leaks_and_zero_pip_install_fractalpus() -> None:
@@ -93,8 +112,10 @@ def test_readme_explicitly_supports_all_six_harnesses() -> None:
 
     for harness in REQUIRED_HARNESSES:
         assert harness in content, f"README.md must explicitly mention {harness!r}"
-        assert harness in prompt_text, (
-            f"1-click agent onboarding prompt must explicitly name {harness!r}"
+
+    for core in ("Antigravity", "Codex", "Claude Code"):
+        assert core in prompt_text, (
+            f"Onboarding prompt must explicitly name {core!r}"
         )
 
 

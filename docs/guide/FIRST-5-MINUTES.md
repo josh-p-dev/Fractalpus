@@ -19,28 +19,40 @@ And it runs on **pure Python 3.10+ stdlib with zero third-party dependencies**.
 
 ---
 
-## Minute 0–1: Install via 1-Click Agent Prompt (Recommended)
+## Minute 0–1: Consent-First Onboarding Prompt (Read-Only First)
 
-**You do NOT need `fractalpus start` yet — Fractalpus isn't installed yet.**
+**You do NOT need `fractalpus start` yet — and your agent will NOT install anything or touch any files until you give explicit consent.**
 
-Copy this single prompt and paste it into **any coding agent you already use** (Antigravity, Claude Code, Codex, Cursor, Windsurf, or Gemini CLI) inside your project folder:
+Fractalpus runs natively as an **Antigravity plugin**, pairs cleanly with cross-family **peer reviewers (Codex / Claude Code)**, and adapts to **Cursor, Windsurf, and Gemini CLI**. Copy this prompt into a chat inside your project folder:
 
 ```text
-Install and set up Fractalpus in this repository using the latest GitHub Release
-(https://github.com/josh-p-dev/Fractalpus/releases/latest):
+Help me explore and onboard Fractalpus
+(https://github.com/josh-p-dev/Fractalpus) for this project.
+Do NOT install anything or modify any files yet until I give consent.
 
-1. Detect my OS, shell, Python 3.10+ command, and which coding-agent harness I am using.
-2. Install the latest Fractalpus wheel directly from GitHub Releases
-   (zero third-party dependencies — do NOT use `git clone` for my install).
-3. Run `fractalpus install --mode copy` to install the plugin and slash commands.
-4. Walk me through 3 quick interactive questions (autonomy profile, GitHub Issues
-   board, and optional accelerators), then run `fractalpus init` with my choices.
-5. Run `fractalpus doctor` and confirm everything is healthy.
+First (read-only):
+1. Read https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/llms.txt
+   and https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/AGENT-ONBOARDING-INTERVIEW.md
+2. Inspect my current repo, OS, and environment (without changing anything).
 
-When setup is verified, summarize what is ready and show me my first post-install command.
+Then walk me through onboarding:
+1. Explain in plain English what Fractalpus is (how it works natively as
+   an Antigravity plugin, how it pairs with peer reviewers like Codex or
+   Claude Code, and how it adapts to whatever agent I am using) and
+   specifically how it can help THIS project.
+2. Run a short interactive interview with me (my goals, comfort/autonomy
+   level, model gearing, optional peer reviewers or API keys).
+3. Show me the exact release-plugin install plan (never git cloning the
+   repo) and WAIT for my explicit consent before installing or modifying
+   anything on my PC — then handle setup with me step-by-step.
 ```
 
-> **Prefer to install manually?** Download or install the wheel directly from the latest GitHub Release (`https://github.com/josh-p-dev/Fractalpus/releases/latest`, Python 3.10+, zero third-party dependencies):
+Behind the scenes, your agent follows the strict 3-phase runbook in [AGENT-ONBOARDING-INTERVIEW.md](AGENT-ONBOARDING-INTERVIEW.md):
+1. **Phase 0 (Read-Only):** Inspects your repo, OS, harness, and existing install state without changing a single file.
+2. **Phase 1 (Explain, Interview & Consent Gate):** Explains how Fractalpus helps *your* project, interviews you, shows the exact GitHub Release install plan, and **waits for your explicit consent**.
+3. **Phase 2 (Consent-Gated Install):** Only after you approve, installs the official GitHub Release wheel (never `git clone`), configures your harness, and verifies with `fractalpus doctor`.
+
+> **Prefer to install manually?** Download or install the wheel directly from the latest GitHub Release (`https://github.com/josh-p-dev/Fractalpus/releases/latest`, Python 3.10+, zero third-party dependencies — never `git clone` for user installs):
 >
 > ```bash
 > # Replace <VERSION> with the latest tag from https://github.com/josh-p-dev/Fractalpus/releases/latest

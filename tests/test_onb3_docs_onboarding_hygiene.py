@@ -129,15 +129,40 @@ def test_first_five_minutes_installs_before_fractalpus_start() -> None:
     text = FIRST_5_MIN.read_text(encoding="utf-8")
     assert "https://github.com/josh-p-dev/Fractalpus/releases/latest" in text
 
-    prompt_pos = text.find("1-Click Agent Prompt")
+    prompt_pos = text.find("Consent-First Onboarding Prompt")
     release_pos = text.find("releases/latest")
     start_cmd_pos = text.find("```bash\nfractalpus start\n```")
 
-    assert prompt_pos != -1, "Missing 1-Click Agent Prompt section"
+    assert prompt_pos != -1, "Missing Consent-First Onboarding Prompt section"
     assert release_pos != -1, "Missing GitHub Release link"
     assert start_cmd_pos != -1, "Missing post-install fractalpus start command"
-    assert prompt_pos < start_cmd_pos, "1-Click Agent Prompt must appear before fractalpus start"
+    assert prompt_pos < start_cmd_pos, "Onboarding prompt must appear before fractalpus start"
     assert release_pos < start_cmd_pos, "GitHub Release install must appear before fractalpus start"
+
+    # Prompt itself must be read-only first, consent-gated, and cleanly wrapped <= 78 chars (non-URL).
+    prompt_match = re.search(r"```text\r?\n(.*?)\r?\n```", text, flags=re.DOTALL)
+    assert prompt_match is not None, "FIRST-5-MINUTES must include a fenced ```text onboarding prompt"
+    prompt_text = prompt_match.group(1)
+    long_lines = [
+        (i, len(line), line)
+        for i, line in enumerate(prompt_text.splitlines(), start=1)
+        if "http://" not in line and "https://" not in line and len(line) > 78
+    ]
+    assert long_lines == [], f"FIRST-5-MINUTES prompt has unwrapped lines > 78 chars: {long_lines}"
+
+    lower_prompt = prompt_text.lower()
+    assert "do not install anything or modify any files" in lower_prompt
+    assert "first (read-only):" in lower_prompt
+    assert "antigravity" in lower_prompt
+    assert "codex" in lower_prompt
+    assert "claude code" in lower_prompt
+    assert "explicit consent" in lower_prompt
+
+    # Phase 0 -> Phase 1 -> Phase 2 ordering in FIRST-5-MINUTES.md
+    p0 = text.find("Phase 0 (Read-Only)")
+    p1 = text.find("Phase 1 (Explain, Interview & Consent Gate)")
+    p2 = text.find("Phase 2 (Consent-Gated Install)")
+    assert -1 not in (p0, p1, p2) and p0 < p1 < p2
 
     clone_blocks = [
         line.strip()

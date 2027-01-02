@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -75,6 +76,12 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
         return float(sorted_values[lo])
     frac = rank - lo
     return float(sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * frac)
+
+
+def compute_envelope_sha384(envelope: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-384 hex digest over a canonical JSON envelope."""
+    canonical = json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha384(canonical).hexdigest()
 
 
 def atomic_write_json_with_retry(
@@ -480,6 +487,30 @@ def run_bus_storm_resilience_crucible(
         )
 
 
+def run_100k_storm_soak(
+    *,
+    message_count: int = 100_000,
+    lanes: int = 8,
+    inject_drop_indices: Sequence[int] | None = None,
+    inject_causal_inversion_indices: Sequence[int] | None = None,
+    inject_tamper_indices: Sequence[int] | None = None,
+    measure_memory: bool = False,
+) -> Any:
+    """Delegate to the 100K-message bus storm & SHA-384 soak crucible."""
+    from fractalpus.crucibles.bus_100k_storm_soak_crucible import (
+        run_bus_100k_storm_soak_crucible,
+    )
+
+    return run_bus_100k_storm_soak_crucible(
+        message_count=message_count,
+        lanes=lanes,
+        inject_drop_indices=inject_drop_indices,
+        inject_causal_inversion_indices=inject_causal_inversion_indices,
+        inject_tamper_indices=inject_tamper_indices,
+        measure_memory=measure_memory,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint outputting a JSON ``StormResilienceReport``."""
     parser = argparse.ArgumentParser(
@@ -509,7 +540,9 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = [
     "StormResilienceReport",
     "atomic_write_json_with_retry",
+    "compute_envelope_sha384",
     "main",
+    "run_100k_storm_soak",
     "run_bus_storm_resilience_crucible",
     "validate_shift_card_readback",
 ]

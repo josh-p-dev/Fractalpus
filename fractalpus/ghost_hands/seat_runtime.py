@@ -1337,6 +1337,44 @@ class SeatRuntimeManager:
     def probe_system_headroom(self) -> SystemHeadroom:
         return probe_system_headroom()
 
+    def verify_canon_isolation(
+        self,
+        *,
+        seat: SeatSurface | None = None,
+        event: HardwareInputEvent | dict[str, Any] | None = None,
+        receipt: HardwareInputReceipt | None = None,
+        commands: list[str] | tuple[str, ...] = (),
+        config: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        leaked_handles: list[str] | tuple[str, ...] = (),
+        leaked_processes: list[str] | tuple[str, ...] = (),
+        lingering_displays: list[str] | tuple[str, ...] = (),
+        focus_bleed: bool = False,
+        desktop_1_bleed: bool = False,
+        guard_state: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify Canon Law 1 hardware-only dispatch and isolated teardown."""
+        from fractalpus.ghost_hands.seat_runtime_canon_verifier import (
+            verify_seat_runtime_canon,
+        )
+
+        report = verify_seat_runtime_canon(
+            seat=seat,
+            manager=self,
+            event=event,
+            receipt=receipt,
+            commands=commands,
+            config=config,
+            metadata=metadata,
+            leaked_handles=leaked_handles,
+            leaked_processes=leaked_processes,
+            lingering_displays=lingering_displays,
+            focus_bleed=focus_bleed,
+            desktop_1_bleed=desktop_1_bleed,
+            guard_state=guard_state,
+        )
+        return report.to_dict()
+
 
 def dispatch_seat_runtime(action: str, **kwargs: Any) -> dict[str, Any]:
     """Dispatch seat runtime control actions (``probe``, ``status``, ``list-surfaces``)."""
@@ -1373,12 +1411,33 @@ def dispatch_seat_runtime(action: str, **kwargs: Any) -> dict[str, Any]:
         leases = list(kwargs.get("leases") or [])
         force_python = bool(kwargs.get("force_python", False))
         return validate_hdesk_leases(now_ms, leases, force_python=force_python)
+    if normalized == "verify-canon":
+        from fractalpus.ghost_hands.seat_runtime_canon_verifier import (
+            verify_seat_runtime_canon,
+        )
+
+        report = verify_seat_runtime_canon(
+            seat=kwargs.get("seat"),
+            manager=kwargs.get("manager"),
+            event=kwargs.get("event"),
+            receipt=kwargs.get("receipt"),
+            commands=kwargs.get("commands") or (),
+            config=kwargs.get("config"),
+            metadata=kwargs.get("metadata"),
+            leaked_handles=kwargs.get("leaked_handles") or (),
+            leaked_processes=kwargs.get("leaked_processes") or (),
+            lingering_displays=kwargs.get("lingering_displays") or (),
+            focus_bleed=bool(kwargs.get("focus_bleed", False)),
+            desktop_1_bleed=bool(kwargs.get("desktop_1_bleed", False)),
+            guard_state=kwargs.get("guard_state"),
+        )
+        return report.to_dict()
     return {
         "ok": False,
         "action": normalized,
         "error": (
             f"Unknown action '{action}'. "
-            "Supported: probe, status, list-surfaces, validate-hdesk-leases."
+            "Supported: probe, status, list-surfaces, validate-hdesk-leases, verify-canon."
         ),
     }
 

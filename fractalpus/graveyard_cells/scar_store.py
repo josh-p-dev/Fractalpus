@@ -31,38 +31,81 @@ def _has_bucket_a_leak(value: Any) -> bool:
         return False
     return bool(_BUCKET_A_LEAK_RE.search(value))
 
+
+_PS_SET_LOCATION_BOILERPLATE_RE = re.compile(
+    r"(?i)(?:\b(?:Set-Location|sl)\s+(?:-(?:LiteralPath|Path)\s+)?)"
+    r"(?:'[^']*'|\"[^\"]*\"|\S+)"
+    r"(?:\s+-ErrorAction\s+\w+)?\s*;?",
+)
+_PS_ENV_PYTHONPATH_RE = re.compile(
+    r"(?i)\$env:PYTHONPATH\s*=\s*(?:\(Get-Location\)\.Path|'[^']*'|\"[^\"]*\"|[^\s;]+)\s*;?",
+)
+_PS_ERROR_ACTION_RE = re.compile(r"(?i)\s*-ErrorAction\s+(?:Stop|SilentlyContinue|Continue)\b")
+_EPHEMERAL_WIN_WT_RE = re.compile(
+    r"(?i)[A-Za-z]:[\\/][^\s'\"`;]*-wt-[^\\/\s'\"`;]*",
+)
+_EPHEMERAL_POSIX_WT_RE = re.compile(
+    r"(?<![\w.-])/(?:[^\s'\"`;]+/)*[^\s'\"`;]*-wt-[^\\/\s'\"`;]*",
+)
+_EPHEMERAL_REL_WT_RE = re.compile(
+    r"(?i)\b[\w.-]+-wt-[\w.-]+\b",
+)
+_MULTI_WORKTREE_TOKEN_RE = re.compile(r"(?:<worktree>\s*)+")
+
+_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("pytest", re.compile(r"(?i)\bpytest\b|===\s*failures\s*===|\bassertionerror\b|\btest_\w+\b.*(?:\bfailed\b|\berror\b)")),
+    ("ruff", re.compile(r"(?i)\bruff\b")),
+    ("gh", re.compile(r"(?i)\bgh\s+(?:pr|issue|run|api|release|repo|workflow|auth|label|gist)\b|\bgh\b")),
+    ("git", re.compile(r"(?i)\bgit\s+(?:push|pull|fetch|merge|rebase|commit|checkout|switch|worktree|branch|status|diff|reset|stash|clone|add|cherry-pick|log|rev-parse)\b|\bfatal:\s+not a git repository\b|\bnon-fast-forward\b")),
+    ("compile", re.compile(r"(?i)\bsyntaxerror\b|\bindentationerror\b|\btaberror\b|\bpy_compile\b|\bcargo\s+(?:build|check)\b|\bblood\s+(?:build|check|compile)\b|\bmypy\b|\btsc\b|\bcompile\s+(?:error|failed)\b|\bcompilation\s+failed\b")),
+    ("import", re.compile(r"(?i)\bmodulenotfounderror\b|\bimporterror\b|\bcircular import\b|\bno module named\b|\bcannot import name\b")),
+    ("runtime", re.compile(r"(?i)\btraceback\b|\bruntimeerror\b|\bvalueerror\b|\btypeerror\b|\bkeyerror\b|\battributeerror\b|\boserror\b|\bpermissionerror\b|\bfilenotfounderror\b|\btimeout(?:error|expired)?\b|\bzerodivisionerror\b|\bindexerror\b|\bnameerror\b|\bexception\b|\bpanic\b|\bexit(?:\s+code)?\s*[=:]?\s*[1-9]\d*\b|\bstatus=error\b")),
+)
+
+
+def normalize_scar_text(text: str) -> str:
+    """Scrub ephemeral worktree paths and PowerShell boilerplate into clean normalized text."""
+    raw = _collapse_ws(text)
+    if not raw:
+        return ""
+    s = _PS_SET_LOCATION_BOILERPLATE_RE.sub(" ", raw)
+    s = _PS_ENV_PYTHONPATH_RE.sub(" ", s)
+    s = _PS_ERROR_ACTION_RE.sub(" ", s)
+    s = _EPHEMERAL_WIN_WT_RE.sub("<worktree>", s)
+    s = _EPHEMERAL_POSIX_WT_RE.sub("<worktree>", s)
+    s = _EPHEMERAL_REL_WT_RE.sub("<worktree>", s)
+    s = _MULTI_WORKTREE_TOKEN_RE.sub("<worktree> ", s)
+    s = _collapse_ws(s).strip(" ;")
+    if not s:
+        if any(
+            pat.search(raw)
+            for pat in (_EPHEMERAL_WIN_WT_RE, _EPHEMERAL_POSIX_WT_RE, _EPHEMERAL_REL_WT_RE)
+        ):
+            return "<worktree>"
+        return raw
+    return s
+
+
+def classify_scar_category(text: str, *, existing_category: str = "") -> str:
+    """Classify a scar failure category when missing or ``unknown``."""
+    existing = str(existing_category or "").strip().lower()
+    if existing and existing != "unknown":
+        return existing
+    sample = str(text or "")
+    for category, pattern in _CATEGORY_PATTERNS:
+        if pattern.search(sample):
+            return category
+    return "unknown"
+
 from .file_lock import (
-    GRAVEYARD_SCHEMA_VERSION,
-    MAX_ANTIBODY_ADVICE_CHARS,
-    TREG_MAX_OVERRIDE_RATIO,
-    TREG_MIN_FIRINGS,
-    VALID_ANTIBODY_STATES,
-    VALID_GRAVEYARD_SOURCES,
-    VALID_GRAVEYARD_TRUST_TIERS,
-    VALID_SEVERITIES,
-    _DIGITS_4PLUS_RE,
-    _GRAVEYARD_APPEND_LOCK,
-    _HEX_PREFIX_RE,
-    _LINE_COLON_RE,
-    _LINE_WORD_RE,
-    _LONG_HEX_RE,
-    _append_jsonl_line_unlocked,
-    _collapse_ws,
-    _graveyard_file_lock,
-    _graveyard_lock_path,
-    _has_graveyard_receipt,
-    _has_invalid_receipt_sha256,
-    _is_nonempty_str,
-    _is_valid_receipt_value,
-    _is_valid_sha256_digest,
-    _normalize_glob_pattern,
-    _normalize_sha256_digest,
-    _parse_iso_utc,
-    _sha256_file,
-    _stamp_now,
-    _truncate_text,
-    _validate_falsifying_receipt_sha256,
-    config_loader,
+    GRAVEYARD_SCHEMA_VERSION, MAX_ANTIBODY_ADVICE_CHARS, TREG_MAX_OVERRIDE_RATIO, TREG_MIN_FIRINGS,
+    VALID_ANTIBODY_STATES, VALID_GRAVEYARD_SOURCES, VALID_GRAVEYARD_TRUST_TIERS, VALID_SEVERITIES,
+    _DIGITS_4PLUS_RE, _GRAVEYARD_APPEND_LOCK, _HEX_PREFIX_RE, _LINE_COLON_RE, _LINE_WORD_RE,
+    _LONG_HEX_RE, _append_jsonl_line_unlocked, _collapse_ws, _graveyard_file_lock,
+    _graveyard_lock_path, _has_graveyard_receipt, _has_invalid_receipt_sha256, _is_nonempty_str,
+    _is_valid_receipt_value, _is_valid_sha256_digest, _normalize_glob_pattern,
+    _normalize_sha256_digest, _parse_iso_utc, _sha256_file, _stamp_now, _truncate_text,
+    _validate_falsifying_receipt_sha256, config_loader,
 )
 
 
@@ -158,7 +201,7 @@ def _clean_falsifying_receipt(value: str | list[str] | tuple[str, ...] | None) -
 
 
 def _normalize_symptom_for_fp(text: str) -> str:
-    s = _collapse_ws(text)
+    s = normalize_scar_text(text)
     s = _HEX_PREFIX_RE.sub("<N>", s)
     s = _LONG_HEX_RE.sub("<N>", s)
     s = _LINE_WORD_RE.sub("<N>", s)
@@ -552,6 +595,7 @@ def _record_graveyard_scar_unlocked(
     last_seen_utc: str = "",
     timestamp_utc: str = "",
     mast_code: str = "",
+    category: str = "",
     ttl_days: int | float | None = None,
     fingerprint: str = "",
     repo_root: str | pathlib.Path | None = None,
@@ -715,9 +759,12 @@ def _record_graveyard_scar_unlocked(
         eff_valid_to = ttl_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         eff_expires_utc = eff_valid_to
 
+    eff_symptom_norm = normalize_scar_text(eff_symptom)
+    eff_category = classify_scar_category(eff_symptom, existing_category=category)
+
     eff_fp = str(fingerprint or "").strip() or compute_scar_fingerprint(
         norm_source,
-        eff_symptom,
+        eff_symptom_norm,
         tm["file_globs"],
         tm["tools"],
         tm["symbols"],
@@ -744,11 +791,12 @@ def _record_graveyard_scar_unlocked(
         "id": eff_id,
         "fingerprint": eff_fp,
         "source": norm_source,
+        "category": eff_category,
         "antibody_state": eff_state,
         "status": eff_status,
         "severity": norm_severity,
-        "symptom_pattern": eff_symptom,
-        "summary": eff_symptom,
+        "symptom_pattern": eff_symptom_norm,
+        "summary": eff_symptom_norm,
         "trigger_matcher": tm,
         "owned_globs": eff_globs,
         "tags": clean_tags,
@@ -795,93 +843,37 @@ def _record_graveyard_scar_unlocked(
 
 
 def record_graveyard_scar(
-    repo_root: str | pathlib.Path,
-    *,
-    summary: str = "",
-    trust_tier: str = "receipt_verified",
-    receipt_verified: bool | None = None,
-    falsifying_receipt: str | list[str] | tuple[str, ...] = "",
-    falsifying_receipt_sha256: str = "",
-    owned_globs: Sequence[str] | None = None,
-    tags: Sequence[str] | None = None,
-    valid_from: str = "",
-    invalid_at: str | None = None,
-    valid_to: str | None = None,
-    superseded_by: str | None = None,
-    supersedes: str = "",
-    do_instead: str = "",
-    boundary_conditions: str = "",
-    author: str = "",
-    scar_id: str = "",
-    repo_scope: str = "",
-    target_ast_hash: str = "",
-    reason: str = "",
-    expires_utc: str | None = None,
-    e_value: float = 1.0,
-    quarantined: bool = False,
-    source: str = "manual",
-    antibody_state: str = "",
-    severity: str = "P1",
-    symptom_pattern: str = "",
-    trigger_matcher: dict[str, Any] | None = None,
-    antibody_advice: str = "",
-    repro_test_path: str = "",
-    expiry_condition: str = "",
-    hit_count: int = 1,
-    prevented_count: int = 0,
-    override_count: int = 0,
-    firing_count: int = 0,
-    last_seen_utc: str = "",
-    timestamp_utc: str = "",
-    mast_code: str = "",
-    ttl_days: int | float | None = None,
-    fingerprint: str = "",
+    repo_root: str | pathlib.Path, *, summary: str = "", trust_tier: str = "receipt_verified",
+    receipt_verified: bool | None = None, falsifying_receipt: str | list[str] | tuple[str, ...] = "",
+    falsifying_receipt_sha256: str = "", owned_globs: Sequence[str] | None = None,
+    tags: Sequence[str] | None = None, valid_from: str = "", invalid_at: str | None = None,
+    valid_to: str | None = None, superseded_by: str | None = None, supersedes: str = "",
+    do_instead: str = "", boundary_conditions: str = "", author: str = "", scar_id: str = "",
+    repo_scope: str = "", target_ast_hash: str = "", reason: str = "", expires_utc: str | None = None,
+    e_value: float = 1.0, quarantined: bool = False, source: str = "manual",
+    antibody_state: str = "", severity: str = "P1", symptom_pattern: str = "",
+    trigger_matcher: dict[str, Any] | None = None, antibody_advice: str = "",
+    repro_test_path: str = "", expiry_condition: str = "", hit_count: int = 1,
+    prevented_count: int = 0, override_count: int = 0, firing_count: int = 0,
+    last_seen_utc: str = "", timestamp_utc: str = "", mast_code: str = "", category: str = "",
+    ttl_days: int | float | None = None, fingerprint: str = "",
     graveyard_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Validate and append a v2.0 bi-temporal scar record to `.ops/graveyard.jsonl`."""
     gy_path = resolve_graveyard_path(repo_root, graveyard_path=graveyard_path)
-    with _GRAVEYARD_APPEND_LOCK:
-        with _graveyard_file_lock(_graveyard_lock_path(gy_path)):
-            return _record_graveyard_scar_unlocked(
-                gy_path,
-                summary=summary,
-                trust_tier=trust_tier,
-                receipt_verified=receipt_verified,
-                falsifying_receipt=falsifying_receipt,
-                falsifying_receipt_sha256=falsifying_receipt_sha256,
-                owned_globs=owned_globs,
-                tags=tags,
-                valid_from=valid_from,
-                invalid_at=invalid_at,
-                valid_to=valid_to,
-                superseded_by=superseded_by,
-                supersedes=supersedes,
-                do_instead=do_instead,
-                boundary_conditions=boundary_conditions,
-                author=author,
-                scar_id=scar_id,
-                repo_scope=repo_scope,
-                target_ast_hash=target_ast_hash,
-                reason=reason,
-                expires_utc=expires_utc,
-                e_value=e_value,
-                quarantined=quarantined,
-                source=source,
-                antibody_state=antibody_state,
-                severity=severity,
-                symptom_pattern=symptom_pattern,
-                trigger_matcher=trigger_matcher,
-                antibody_advice=antibody_advice,
-                repro_test_path=repro_test_path,
-                expiry_condition=expiry_condition,
-                hit_count=hit_count,
-                prevented_count=prevented_count,
-                override_count=override_count,
-                firing_count=firing_count,
-                last_seen_utc=last_seen_utc,
-                timestamp_utc=timestamp_utc,
-                mast_code=mast_code,
-                ttl_days=ttl_days,
-                fingerprint=fingerprint,
-                repo_root=repo_root,
-            )
+    with _GRAVEYARD_APPEND_LOCK, _graveyard_file_lock(_graveyard_lock_path(gy_path)):
+        return _record_graveyard_scar_unlocked(
+            gy_path, summary=summary, trust_tier=trust_tier, receipt_verified=receipt_verified,
+            falsifying_receipt=falsifying_receipt, falsifying_receipt_sha256=falsifying_receipt_sha256,
+            owned_globs=owned_globs, tags=tags, valid_from=valid_from, invalid_at=invalid_at,
+            valid_to=valid_to, superseded_by=superseded_by, supersedes=supersedes,
+            do_instead=do_instead, boundary_conditions=boundary_conditions, author=author,
+            scar_id=scar_id, repo_scope=repo_scope, target_ast_hash=target_ast_hash, reason=reason,
+            expires_utc=expires_utc, e_value=e_value, quarantined=quarantined, source=source,
+            antibody_state=antibody_state, severity=severity, symptom_pattern=symptom_pattern,
+            trigger_matcher=trigger_matcher, antibody_advice=antibody_advice,
+            repro_test_path=repro_test_path, expiry_condition=expiry_condition, hit_count=hit_count,
+            prevented_count=prevented_count, override_count=override_count, firing_count=firing_count,
+            last_seen_utc=last_seen_utc, timestamp_utc=timestamp_utc, mast_code=mast_code,
+            category=category, ttl_days=ttl_days, fingerprint=fingerprint, repo_root=repo_root,
+        )

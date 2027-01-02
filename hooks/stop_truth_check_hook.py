@@ -169,6 +169,8 @@ def _extract_done_and_deliverable(
             "claimed_tier",
             "live_verified",
             "exit_code",
+            "objective_status",
+            "unverified_remaining",
             "truth_check_receipt",
             "truth_check_receipt_path",
         )
@@ -188,6 +190,89 @@ def _extract_done_and_deliverable(
                 deliverable_text = None
 
     return done_dict, deliverable_text, tc_receipt
+
+
+_VALID_OBJECTIVE_STATUSES: frozenset[str] = frozenset({"complete", "partial", "blocked"})
+_LIVE_CLAIMED_TIERS: frozenset[str] = frozenset(
+    {"live_verified", "live-run", "experientially_evaluated", "human_accepted"}
+)
+
+
+def _is_operational_preflight_only(done_dict: Mapping[str, Any]) -> bool:
+    if done_dict.get("outcome_verified") is True:
+        return False
+    receipts = done_dict.get("receipts")
+    if isinstance(receipts, Mapping):
+        if receipts.get("outcome_verified") is True:
+            return False
+        if (
+            receipts.get("operational_only") is True
+            or receipts.get("kind") in {"smartscript_preflight", "operational_preflight"}
+            or (receipts.get("operational_ok") is True and receipts.get("outcome_verified") is False)
+        ):
+            return True
+    elif isinstance(receipts, list) and receipts:
+        all_preflight = all(
+            isinstance(item, Mapping)
+            and (
+                item.get("outcome_verified") is False
+                or item.get("operational_only") is True
+                or item.get("kind") in {"smartscript_preflight", "operational_preflight"}
+            )
+            for item in receipts
+        )
+        if all_preflight:
+            return True
+    if done_dict.get("operational_ok") is True and done_dict.get("outcome_verified") is False:
+        return True
+    return False
+
+
+def _apply_objective_status_check(
+    done_dict: Mapping[str, Any] | None,
+    verdict_dict: dict[str, Any],
+) -> None:
+    """Flag closeout/stop claims asserting complete/live_verified with unverified_remaining or preflight-only proof."""
+    if not isinstance(done_dict, Mapping):
+        return
+    violations = list(verdict_dict.get("violations") or [])
+    raw_os = done_dict.get("objective_status")
+    obj_status: str | None = None
+    if raw_os is not None:
+        if isinstance(raw_os, str) and raw_os.strip().lower() in _VALID_OBJECTIVE_STATUSES:
+            obj_status = raw_os.strip().lower()
+        else:
+            violations.append("invalid_objective_status")
+
+    raw_ur = done_dict.get("unverified_remaining")
+    unverified: list[str] = []
+    if raw_ur is not None:
+        if isinstance(raw_ur, list):
+            unverified = [str(item).strip() for item in raw_ur if isinstance(item, str) and item.strip()]
+        else:
+            violations.append("invalid_unverified_remaining")
+
+    if obj_status is not None:
+        verdict_dict["objective_status"] = obj_status
+    if raw_ur is not None:
+        verdict_dict["unverified_remaining"] = unverified
+
+    raw_tier = done_dict.get("verification_tier") or done_dict.get("claimed_tier") or verdict_dict.get("claimed_tier")
+    tier_norm = str(raw_tier).strip().lower() if isinstance(raw_tier, str) else ""
+    claims_complete_or_live = (
+        obj_status == "complete"
+        or tier_norm in _LIVE_CLAIMED_TIERS
+        or done_dict.get("live_verified") is True
+    )
+    if claims_complete_or_live and unverified:
+        violations.append("objective_complete_with_unverified_remaining")
+    if claims_complete_or_live and _is_operational_preflight_only(done_dict):
+        violations.append("objective_complete_operational_preflight_only")
+
+    if violations != list(verdict_dict.get("violations") or []):
+        verdict_dict["violations"] = violations
+        verdict_dict["ok"] = False
+        verdict_dict["verdict"] = "violation"
 
 
 def handle_event(
@@ -216,6 +301,7 @@ def handle_event(
             enable_jev_escalation=enable_jev_escalation,
         )
         verdict_dict = verdict.to_dict()
+        _apply_objective_status_check(done_dict, verdict_dict)
         verdict_dict["hook_elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
         return verdict_dict
     except Exception as exc:  # noqa: BLE001

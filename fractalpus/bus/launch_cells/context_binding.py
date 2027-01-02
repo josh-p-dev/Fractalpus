@@ -495,12 +495,15 @@ def _bind_pre_dispatch_context(
     specialist_id: str = "",
     epic_issue: int | str | None = None,
     ticket_issue: int | str | None = None,
+    preloaded_capsule_injection: str | None = None,
+    dry_run: bool = False,
 ) -> tuple[str, dict[str, Any], Any, str]:
     """Bind specialist overlay, AST cones, ShiftCapsuleV1, memory cone digest & bridge BEFORE RPC send.
 
     Preserves leading ``/goal `` at char index 0 for L0 shifts (and ``/swarm`` for child levels).
     Returns ``(bound_prompt, binding_meta, effective_overlay, auto_overlay_id)``.
     """
+    t_cb_start = time.perf_counter()
     sections: list[str] = []
     meta: dict[str, Any] = {}
     effective_overlay: Any = None
@@ -508,24 +511,77 @@ def _bind_pre_dispatch_context(
     _is_coord = _lf()._is_coordinator_lane(norm_bus_lvl, role)
 
     # 1, 3, 4: Run independent pre-dispatch read stages concurrently with fail-open timeout
-    resolve_ov = getattr(ob, "_resolve_auto_specialist_overlay", None)
-    load_cap = getattr(ob, "_load_verified_capsule_injection", None)
     parallel_stages: dict[str, Callable[[], Any]] = {}
 
-    if callable(resolve_ov) and (not _is_coord or explicit_overlay is not None):
-        def _stage_overlay() -> tuple[Any, str]:
-            return resolve_ov(
-                ops_dir=ops_dir,
-                role=role,
-                task_family=task_family,
-                tags=tags,
-                explicit_overlay=explicit_overlay,
-                disabled=no_auto_overlay,
-                repo_root=resolved_cwd,
-                task_title=title,
-                owned_globs=owned_globs,
+    if not dry_run:
+        resolve_ov = getattr(ob, "_resolve_auto_specialist_overlay", None)
+        if callable(resolve_ov) and (not _is_coord or explicit_overlay is not None):
+            def _stage_overlay() -> tuple[Any, str]:
+                return resolve_ov(
+                    ops_dir=ops_dir,
+                    role=role,
+                    task_family=task_family,
+                    tags=tags,
+                    explicit_overlay=explicit_overlay,
+                    disabled=no_auto_overlay,
+                    repo_root=resolved_cwd,
+                    task_title=title,
+                    owned_globs=owned_globs,
+                )
+            parallel_stages["overlay"] = _stage_overlay
+        elif _is_coord and explicit_overlay is None:
+            meta["overlay_suppressed_for_coordinator"] = True
+            sections.append(
+                "### Coordinator CLI Instinct Card\n"
+                "- Launch L1/sniper: `fractalpus bus launch-one --level L1 --role <role> --slot <s> --title \"<t>\" --epic <E> --issue <I> --brief-file <f>` | `fractalpus bus launch-sniper --slot <s> --title \"<t>\" --issue <I> --sniper-file <p> --brief-file <f>`\n"
+                "- Retire/tidy/rebind: `fractalpus bus retire --conversation-id <cid> --archive --no-recursive --no-reap-orphans --no-worktree-cleanup` | `fractalpus bus tidy` | `fractalpus bus rebind` | `fractalpus bus directory rebind`\n"
+                "- Board verbs: `fractalpus board create|link|transition|close|audit` (e.g. `board transition --issue <I> --status in-review --comment \"PR #<N> (<sha>)\"`)\n"
+                "- Daemon ops: `fractalpus autopilot status|start|stop`"
             )
-        parallel_stages["overlay"] = _stage_overlay
+
+        if preloaded_capsule_injection is None and ops_dir is not None:
+            load_cap = getattr(ob, "_load_verified_capsule_injection", None)
+            if callable(load_cap):
+                def _stage_capsule() -> str:
+                    return str(
+                        load_cap(
+                            ops_dir=ops_dir,
+                            repo_root=resolved_cwd or pathlib.Path.cwd(),
+                            scope_id=slot,
+                        )
+                        or ""
+                    ).strip()
+                parallel_stages["capsule"] = _stage_capsule
+
+        if resolved_cwd is not None and resolved_cwd.exists() and (owned_globs or prompt_text.strip()):
+            def _stage_memory_cone() -> str:
+                from fractalpus.memory_cone_injector import inject_cone_memory
+
+                cone_res = inject_cone_memory(
+                    resolved_cwd,
+                    owned_globs=owned_globs,
+                    task_context=prompt_text[:500],
+                    ops_dir=ops_dir,
+                    record_ledger=False,
+                )
+                return str(getattr(cone_res, "block", "") or "").strip()
+            parallel_stages["memory_cone"] = _stage_memory_cone
+
+        def _stage_smartscripts_cheat_card() -> tuple[str, list[str]]:
+            return _build_smartscripts_cheat_card(resolved_cwd, ops_dir)
+
+        parallel_stages["smartscripts_cheat_card"] = _stage_smartscripts_cheat_card
+
+        def _stage_ghost_hands() -> tuple[str, dict[str, Any]]:
+            return _lf().enrich_lane_with_ghost_hands_context(
+                prompt_text=prompt_text,
+                title=title,
+                tags=tags,
+                slot=slot,
+            )
+
+        parallel_stages["ghost_hands"] = _stage_ghost_hands
+
     elif _is_coord and explicit_overlay is None:
         meta["overlay_suppressed_for_coordinator"] = True
         sections.append(
@@ -535,42 +591,6 @@ def _bind_pre_dispatch_context(
             "- Board verbs: `fractalpus board create|link|transition|close|audit` (e.g. `board transition --issue <I> --status in-review --comment \"PR #<N> (<sha>)\"`)\n"
             "- Daemon ops: `fractalpus autopilot status|start|stop`"
         )
-
-    if callable(load_cap) and ops_dir is not None:
-        def _stage_capsule() -> str:
-            return str(
-                load_cap(
-                    ops_dir=ops_dir,
-                    repo_root=resolved_cwd or pathlib.Path.cwd(),
-                    scope_id=slot,
-                )
-                or ""
-            ).strip()
-        parallel_stages["capsule"] = _stage_capsule
-
-    if resolved_cwd is not None and resolved_cwd.exists() and (owned_globs or prompt_text.strip()):
-        def _stage_memory_cone() -> str:
-            from fractalpus.memory_cone_injector import inject_cone_memory
-
-            cone_res = inject_cone_memory(
-                resolved_cwd,
-                owned_globs=owned_globs,
-                task_context=prompt_text[:500],
-                ops_dir=ops_dir,
-                record_ledger=False,
-            )
-            return str(getattr(cone_res, "block", "") or "").strip()
-        parallel_stages["memory_cone"] = _stage_memory_cone
-
-    if resolved_cwd is not None and resolved_cwd.exists() and owned_globs:
-        def _stage_cone_context() -> dict[str, Any] | None:
-            return None
-        parallel_stages["cone_context"] = _stage_cone_context
-
-    def _stage_smartscripts_cheat_card() -> tuple[str, list[str]]:
-        return _build_smartscripts_cheat_card(resolved_cwd, ops_dir)
-
-    parallel_stages["smartscripts_cheat_card"] = _stage_smartscripts_cheat_card
 
     if epic_issue is not None or ticket_issue is not None:
         def _stage_living_issue_context() -> dict[str, Any] | None:
@@ -584,9 +604,37 @@ def _bind_pre_dispatch_context(
                 ops_dir=ops_dir,
             )
 
-        parallel_stages["living_issue_context"] = _stage_living_issue_context
-
-    stage_results, _stage_tel = _lf()._run_pre_dispatch_stages_parallel(parallel_stages)
+        if dry_run:
+            _li_start = time.perf_counter()
+            stage_results: dict[str, Any] = {"living_issue_context": _stage_living_issue_context()}
+            _stage_tel: dict[str, Any] = {
+                "living_issue_context": {
+                    "status": "ok",
+                    "elapsed_ms": round((time.perf_counter() - _li_start) * 1000.0, 2),
+                },
+                "_wall_ms": {"elapsed_ms": round((time.perf_counter() - _li_start) * 1000.0, 2)},
+            }
+        else:
+            parallel_stages["living_issue_context"] = _stage_living_issue_context
+            stage_results, _stage_tel = _lf()._run_pre_dispatch_stages_parallel(
+                parallel_stages,
+                timeout_s=min(2.5, _lf()._get_pre_dispatch_timeout_s()),
+            )
+    else:
+        if dry_run:
+            stage_results = {}
+            _stage_tel = {}
+        else:
+            stage_results, _stage_tel = _lf()._run_pre_dispatch_stages_parallel(
+                parallel_stages,
+                timeout_s=min(2.5, _lf()._get_pre_dispatch_timeout_s()),
+            )
+    cb_timings: dict[str, float] = {}
+    for _st_name, _st_info in (_stage_tel or {}).items():
+        if isinstance(_st_info, dict) and "elapsed_ms" in _st_info:
+            cb_timings[f"{_st_name}_ms"] = round(float(_st_info["elapsed_ms"]), 2)
+    if preloaded_capsule_injection is not None:
+        cb_timings["capsule_dedup_skipped"] = 0.0
 
     # 1. Resolved specialization overlay (fail-closed RoleBoundaryFirewall validation)
     ov_res = stage_results.get("overlay")
@@ -661,8 +709,12 @@ def _bind_pre_dispatch_context(
         meta["cones_safe_parallel"] = safe
         meta["cones_edge_count"] = edge_cnt
 
-    # 3. Verified ShiftCapsuleV1 (deduplicated if already injected in cmd_launch_one)
-    cap_inj = str(stage_results.get("capsule") or "").strip()
+    # 3. Verified ShiftCapsuleV1 (reused from single_prepare when provided to avoid duplicate I/O)
+    cap_inj = (
+        str(preloaded_capsule_injection).strip()
+        if preloaded_capsule_injection is not None
+        else str(stage_results.get("capsule") or "").strip()
+    )
     if cap_inj:
         meta["capsule_injected"] = True
         meta["capsule_sha256"] = hashlib.sha256(cap_inj.encode("utf-8")).hexdigest()[:16]
@@ -705,7 +757,11 @@ def _bind_pre_dispatch_context(
                 sections.append(f"### Cone Context (Merkle-Fresh)\n{cc_text}")
 
     # 5. Stigmergic bus bridge pre-launch route & claim return value
-    bridge_summary = _lf()._extract_bridge_route_summary(bridge_result)
+    bridge_summary = (
+        _lf()._extract_bridge_route_summary(bridge_result)
+        if bridge_result is not None
+        else {}
+    )
     if bridge_summary:
         parts = [f"{k}={v}" for k, v in bridge_summary.items()]
         sections.append(f"### Stigmergic Pre-Dispatch Route\n- {', '.join(parts)}")
@@ -744,6 +800,7 @@ def _bind_pre_dispatch_context(
         else (bool(eff_squad_id) or (not auto_overlay_disabled and bool(selected_overlay_ids)))
     )
     if should_resolve_chemistry or (not _is_coord and not auto_overlay_disabled):
+        t_sr = time.perf_counter()
         try:
             from fractalpus.roles import select_role
 
@@ -775,16 +832,16 @@ def _bind_pre_dispatch_context(
                 meta["selection_gear"] = str(getattr(sel, "selection_gear", "") or "")
         except Exception as exc:  # noqa: BLE001 - fail-open if fractalpus.roles unavailable
             _LOG.debug("Role selection unavailable, skipping role metadata binding: %s", exc)
+        cb_timings["select_role_ms"] = round((time.perf_counter() - t_sr) * 1000.0, 2)
     elif auto_overlay_disabled and (accepted_squad_id or selected_overlay_ids):
         meta["squad_chemistry_suppressed"] = True
 
-    # 7. Ghost Hands auto-route & isolated per-lane lease (fail-open)
-    gh_section, gh_meta = _lf().enrich_lane_with_ghost_hands_context(
-        prompt_text=prompt_text,
-        title=title,
-        tags=tags,
-        slot=slot,
-    )
+    # 7. Ghost Hands auto-route & isolated per-lane lease (executed concurrently above; fail-open)
+    gh_res = stage_results.get("ghost_hands")
+    if isinstance(gh_res, tuple) and len(gh_res) == 2:
+        gh_section, gh_meta = gh_res
+    else:
+        gh_section, gh_meta = "", {}
     if gh_section:
         sections.append(gh_section)
     if gh_meta:
@@ -833,9 +890,11 @@ def _bind_pre_dispatch_context(
         membrane_input = raw_sections_text
         if (
             not _is_coord
+            and not dry_run
             and len(membrane_input) > 1600
             and os.environ.get("FRACTALPUS_SKIP_S2_BRIEFING", "").strip() != "1"
         ):
+            t_s2 = time.perf_counter()
             try:
                 from fractalpus.intel.hook_accelerators import synthesize_lane_briefing
 
@@ -857,6 +916,7 @@ def _bind_pre_dispatch_context(
                     sections.insert(0, f"### Synthesized Lane Briefing\n{synth['briefing'].strip()}")
             except Exception:  # noqa: BLE001 - pre-existing fail-open briefing fallback
                 meta.setdefault("triad_briefing_engine", "s0_compact")
+            cb_timings["s2_briefing_ms"] = round((time.perf_counter() - t_s2) * 1000.0, 2)
         else:
             meta["triad_briefing_engine"] = "s0_compact"
         block = "## Pre-Dispatch Binding\n\n" + "\n\n".join(sections)
@@ -892,6 +952,8 @@ def _bind_pre_dispatch_context(
         "level": str(norm_bus_lvl or level or "").strip().lower(),
         "gear": str(meta.get("selection_gear") or "cruise").strip().lower(),
     }
+    cb_timings["context_binding_total_ms"] = round((time.perf_counter() - t_cb_start) * 1000.0, 2)
+    meta["phase_timings_ms"] = cb_timings
     return bound_prompt, meta, effective_overlay, resolved_overlay_id
 
 

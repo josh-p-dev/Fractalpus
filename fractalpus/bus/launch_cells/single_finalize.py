@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
@@ -25,6 +26,7 @@ def finalize_launch_one_lane(
     budget_ops_dir: pathlib.Path,
 ) -> int:
     """Mint shift card, record hashes/receipts, retire predecessor L0, emit summary JSON."""
+    t_finalize_start = time.perf_counter()
     lf = _lf()
     cid = disp["cid"]
     used_model = disp["used_model"]
@@ -154,17 +156,23 @@ def finalize_launch_one_lane(
         if effective_overlay.get("squad_overlay"):
             card_extra["squad_overlay"] = effective_overlay["squad_overlay"]
             rec["squad_overlay"] = effective_overlay["squad_overlay"]
-    pcp_hashes = ob._render_launch_pcp_hashes(
-        card=card_obj,
-        workspace_root=worker_root,
-        overlay=effective_overlay,
+    t_fin_step = time.perf_counter()
+    pcp_hashes = (
+        {}
+        if bool(getattr(args, "dry_run", False))
+        else ob._render_launch_pcp_hashes(
+            card=card_obj,
+            workspace_root=worker_root,
+            overlay=effective_overlay,
+        )
     )
+    fin_pcp_hashes_ms = round((time.perf_counter() - t_fin_step) * 1000.0, 2)
     card_extra.update(pcp_hashes)
     if pcp_hashes.get("overlay_receipt_sha256") and auto_overlay_id:
         card_extra["auto_overlay_id"] = auto_overlay_id
     if pre_spec_one:
         card_extra.update({k: v for k, v in pre_spec_one.items() if k != "specialist_memory_projection"})
-    else:
+    elif not bool(getattr(args, "dry_run", False)):
         spec_info = ob._record_launch_specialization(
             ops_dir=budget_ops_dir,
             conversation_id=cid,
@@ -187,17 +195,23 @@ def finalize_launch_one_lane(
     if canonical_sq_one:
         card_extra["squad_id"] = canonical_sq_one
         rec["squad_id"] = canonical_sq_one
-    rdr = ob._emit_launch_routing_receipt(
-        ops_dir=budget_ops_dir,
-        conversation_id=cid,
-        budget_reservation_id=str(rec.get("budget_reservation_id") or ""),
-        slot=args.slot,
-        level=pcp_level,
-        role=pcp_role,
-        model=used_model or resolved_model,
-        tags=tags,
-        dispatch_policy=launch_dispatch_policy,
+    t_fin_step = time.perf_counter()
+    rdr = (
+        None
+        if bool(getattr(args, "dry_run", False))
+        else ob._emit_launch_routing_receipt(
+            ops_dir=budget_ops_dir,
+            conversation_id=cid,
+            budget_reservation_id=str(rec.get("budget_reservation_id") or ""),
+            slot=args.slot,
+            level=pcp_level,
+            role=pcp_role,
+            model=used_model or resolved_model,
+            tags=tags,
+            dispatch_policy=launch_dispatch_policy,
+        )
     )
+    fin_routing_receipt_ms = round((time.perf_counter() - t_fin_step) * 1000.0, 2)
     if isinstance(rdr, dict):
         if rdr.get("receipt_id"):
             card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
@@ -300,6 +314,37 @@ def finalize_launch_one_lane(
     if norm_bus_lvl == "l2" and len(raw_owned_globs) >= 1 and all("*" not in g for g in raw_owned_globs):
         rec["warning"] = "SNIPER_FAST_PATH_RECOMMENDED"
 
+    finalize_total_ms = round((time.perf_counter() - t_finalize_start) * 1000.0, 2)
+    phase_timings_ms: dict[str, Any] = {}
+    outer_timings = getattr(args, "_launch_phase_timings_ms", None)
+    if isinstance(outer_timings, dict):
+        phase_timings_ms.update(outer_timings)
+    prep_timings = ctx.get("phase_timings_ms")
+    if isinstance(prep_timings, dict):
+        phase_timings_ms["prepare"] = dict(prep_timings)
+    disp_timings = disp.get("phase_timings_ms")
+    if isinstance(disp_timings, dict):
+        phase_timings_ms["dispatch"] = dict(disp_timings)
+    cb_timings = (pre_dispatch_binding or {}).get("phase_timings_ms")
+    if isinstance(cb_timings, dict):
+        phase_timings_ms["context_binding"] = dict(cb_timings)
+    phase_timings_ms["finalize"] = {
+        "pcp_hashes_ms": fin_pcp_hashes_ms,
+        "routing_receipt_ms": fin_routing_receipt_ms,
+        "finalize_total_ms": finalize_total_ms,
+    }
+    launch_start_perf = getattr(args, "_launch_start_perf", None)
+    if isinstance(launch_start_perf, (int, float)):
+        phase_timings_ms["total_ms"] = round((time.perf_counter() - launch_start_perf) * 1000.0, 2)
+    else:
+        phase_timings_ms["total_ms"] = round(
+            float((prep_timings or {}).get("prepare_total_ms") or 0.0)
+            + float((disp_timings or {}).get("dispatch_total_ms") or 0.0)
+            + finalize_total_ms,
+            2,
+        )
+    rec["phase_timings_ms"] = phase_timings_ms
+
     lf._emit_bus_decision_effect(
         action="cmd_launch_one",
         consumer_id="org_bus.single_launch_consumer",
@@ -309,7 +354,12 @@ def finalize_launch_one_lane(
         receipt_id=f"launch_one:{cid}",
         effective=True,
         ops_dir=budget_ops_dir,
-        detail={"slot": str(args.slot), "level": pcp_level, "role": pcp_role},
+        detail={
+            "slot": str(args.slot),
+            "level": pcp_level,
+            "role": pcp_role,
+            "phase_timings_ms": phase_timings_ms,
+        },
     )
 
     print(json.dumps(rec), flush=True)

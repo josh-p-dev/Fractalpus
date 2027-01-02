@@ -32,27 +32,65 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from fractalpus.strangler_cells.rsi_metrics_helpers import (  # noqa: E402
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
     DEFAULT_MIN_SAMPLES as _DEFAULT_MIN_SAMPLES,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
     LEVEL_BASE_DEPTH as _LEVEL_BASE_DEPTH,
-    _build_tree_structure,
-    _fmt_duration,
-    _fmt_optional_metric,
-    _format_compact_summary,
-    _format_tree_node_label,
-    _is_number,
-    _natural_wave_key,
-    _norm_level,
-    _norm_role,
-    _normalize_tree_records,
-    _strip_internal_fields,
-    _tree_node_sort_key,
-    compute_wave_deltas,
-    detect_parent_cid_anomalies,
-    levenshtein_distance,
-    render_ascii_tree,
-    render_markdown,
-    render_text,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _build_tree_structure as _build_tree_structure,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _fmt_duration as _fmt_duration,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _fmt_optional_metric as _fmt_optional_metric,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _format_compact_summary as _format_compact_summary,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _format_tree_node_label as _format_tree_node_label,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _is_number as _is_number,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _natural_wave_key as _natural_wave_key,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _norm_level as _norm_level,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _norm_role as _norm_role,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _normalize_tree_records as _normalize_tree_records,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _strip_internal_fields as _strip_internal_fields,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    _tree_node_sort_key as _tree_node_sort_key,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    compute_wave_deltas as compute_wave_deltas,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    detect_parent_cid_anomalies as detect_parent_cid_anomalies,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    levenshtein_distance as levenshtein_distance,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    render_ascii_tree as render_ascii_tree,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    render_markdown as render_markdown,
+)
+from fractalpus.strangler_cells.rsi_metrics_helpers import (
+    render_text as render_text,
 )
 
 try:

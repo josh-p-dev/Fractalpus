@@ -23,6 +23,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.security.pqc_crypto import (
+    BUILTIN_PQC_ALGS,
+    DEFAULT_PQC_ALG,
+    ERR_MALFORMED_ENVELOPE,
+    KeyPair,
+    SignatureEnvelopeV2,
+    VerificationResult,
+    sign_envelope,
+    verify_envelope,
+)
 from fractalpus.smartscripts.cross_project_compounding import (
     DEFAULT_STORE_RELPATH,
     REDACTED_PATH_PLACEHOLDER,
@@ -37,6 +47,8 @@ from fractalpus.smartscripts.cross_project_compounding import (
 )
 
 FEDERATION_BUNDLE_SCHEMA = "smartscript.v2.federation.bundle.v1"
+PACK_ENVELOPE_V2_SCHEMA = "pack_envelope.v2"
+SIGNATURE_ALG_SLH_DSA_SHAKE_256F = DEFAULT_PQC_ALG
 SIGNATURE_ALG_HMAC_SHA256 = "hmac-sha256"
 DEFAULT_KEY_ID = "default"
 FEDERATION_META_KEY = "_federation"
@@ -223,6 +235,107 @@ def _verify_outbound_share_consent(
     except Exception as exc:
         raise FederationConsentError(str(exc)) from exc
     return dict(result) if isinstance(result, Mapping) else {"ok": True}
+
+
+@dataclass(frozen=True, slots=True)
+class PackEnvelopeV2:
+    """FIPS 205 PackEnvelopeV2 wrapper around :class:`SignatureEnvelopeV2`."""
+
+    envelope: SignatureEnvelopeV2
+    schema_version: str = PACK_ENVELOPE_V2_SCHEMA
+
+    @property
+    def signature_alg(self) -> str:
+        return self.envelope.alg
+
+    @property
+    def alg(self) -> str:
+        return self.envelope.alg
+
+    @property
+    def key_id(self) -> str:
+        return self.envelope.key_id
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "signature_alg": self.envelope.alg,
+            "key_id": self.envelope.key_id,
+            "envelope": self.envelope.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PackEnvelopeV2:
+        if not isinstance(data, Mapping):
+            msg = "PackEnvelopeV2 must be a mapping"
+            raise TypeError(msg)
+        raw_schema = data.get("schema_version")
+        if raw_schema != PACK_ENVELOPE_V2_SCHEMA:
+            msg = f"Unsupported PackEnvelopeV2 schema_version: {raw_schema!r}"
+            raise ValueError(msg)
+        raw_env = data.get("envelope")
+        if not isinstance(raw_env, Mapping):
+            msg = "Missing or invalid 'envelope' mapping in PackEnvelopeV2"
+            raise TypeError(msg)
+        env = SignatureEnvelopeV2.from_dict(dict(raw_env))
+        raw_alg = data.get("signature_alg")
+        if raw_alg is not None and (
+            not isinstance(raw_alg, str) or raw_alg.strip().lower() != env.alg
+        ):
+            msg = f"PackEnvelopeV2 signature_alg mismatch: {raw_alg!r} != {env.alg!r}"
+            raise ValueError(msg)
+        raw_key_id = data.get("key_id")
+        if raw_key_id is not None and (
+            not isinstance(raw_key_id, str) or raw_key_id != env.key_id
+        ):
+            msg = f"PackEnvelopeV2 key_id mismatch: {raw_key_id!r} != {env.key_id!r}"
+            raise ValueError(msg)
+        return cls(envelope=env, schema_version=PACK_ENVELOPE_V2_SCHEMA)
+
+
+def sign_pack_envelope_v2(
+    payload: bytes | str,
+    keypair: KeyPair,
+    *,
+    alg: str = DEFAULT_PQC_ALG,
+    deterministic: bool = False,
+) -> dict[str, Any]:
+    """Sign ``payload`` with FIPS 205 PQC and return a ``PackEnvelopeV2`` dict."""
+    env = sign_envelope(payload, keypair, alg=alg, deterministic=deterministic)
+    return PackEnvelopeV2(envelope=env).to_dict()
+
+
+def verify_pack_envelope_v2(
+    envelope_dict: Mapping[str, Any] | PackEnvelopeV2,
+    public_key: bytes,
+    *,
+    payload: bytes | str | None = None,
+    pqc_strict: bool = True,
+) -> VerificationResult:
+    """Verify a ``PackEnvelopeV2`` dict or instance (fail-closed)."""
+    if isinstance(envelope_dict, PackEnvelopeV2):
+        pack_env = envelope_dict
+    else:
+        try:
+            pack_env = PackEnvelopeV2.from_dict(envelope_dict)
+        except (TypeError, ValueError) as exc:
+            alg = (
+                str(envelope_dict.get("signature_alg") or "unknown")
+                if isinstance(envelope_dict, Mapping)
+                else "unknown"
+            )
+            return VerificationResult(
+                ok=False,
+                alg=alg,
+                error_code=ERR_MALFORMED_ENVELOPE,
+                detail=str(exc),
+            )
+    return verify_envelope(
+        pack_env.envelope,
+        public_key,
+        payload=payload,
+        pqc_strict=pqc_strict,
+    )
 
 
 @dataclass
@@ -539,6 +652,27 @@ def _detect_federation_leaks(payload: Any) -> list[str]:
     return leaks
 
 
+def _strip_pqc_sig_b64_for_leak_scan(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Exclude ``signature.envelope.signature_b64`` from secret regex scans.
+
+    FIPS 205 SLH-DSA base64 signatures are large pseudorandom blobs that
+    routinely contain substrings matching secret-prefix regexes. All other
+    bundle and envelope fields remain fully scanned.
+    """
+    sig = data.get("signature")
+    if not isinstance(sig, Mapping) or sig.get("schema_version") != PACK_ENVELOPE_V2_SCHEMA:
+        return dict(data)
+    env = sig.get("envelope")
+    if not isinstance(env, Mapping) or "signature_b64" not in env:
+        return dict(data)
+    scrubbed_env = {k: v for k, v in env.items() if k != "signature_b64"}
+    scrubbed_sig = dict(sig)
+    scrubbed_sig["envelope"] = scrubbed_env
+    scrubbed = dict(data)
+    scrubbed["signature"] = scrubbed_sig
+    return scrubbed
+
+
 def _materialize_repo_paths(value: Any, dest_root_resolved: Path) -> Any:
     if isinstance(value, str):
         if REPO_ROOT_PLACEHOLDER not in value:
@@ -601,6 +735,21 @@ def _resolve_verification_key(
         return signing_key
     if keyring is not None and key_id is None and len(keyring) == 1:
         return next(iter(keyring.values()))
+    return None
+
+
+def _resolve_pqc_public_key(
+    *,
+    key_id: str | None,
+    public_key: bytes | None,
+    pqc_keyring: Mapping[str, bytes] | None,
+) -> bytes | None:
+    if pqc_keyring is not None and key_id is not None and key_id in pqc_keyring:
+        return pqc_keyring[key_id]
+    if public_key is not None:
+        return public_key
+    if pqc_keyring is not None and key_id is None and len(pqc_keyring) == 1:
+        return next(iter(pqc_keyring.values()))
     return None
 
 
@@ -679,6 +828,8 @@ def export_federation_bundle(
     source_repo_id: str | None = None,
     target_repo: str | None = None,
     consent_receipt: Mapping[str, Any] | None = None,
+    keypair: KeyPair | None = None,
+    signature_alg: str | None = None,
     signing_key: str | bytes | None = None,
     key_id: str | None = None,
     strict_zero_secret: bool = True,
@@ -797,7 +948,28 @@ def export_federation_bundle(
     signed = False
     sig_alg: str | None = None
     resolved_key_id: str | None = None
-    if signing_key is not None:
+    if keypair is not None:
+        requested_alg = (signature_alg or keypair.alg or DEFAULT_PQC_ALG).strip().lower()
+        env = sign_envelope(
+            bundle_sha256.encode("utf-8"),
+            keypair,
+            alg=requested_alg,
+            deterministic=True,
+        )
+        pack_env = PackEnvelopeV2(envelope=env)
+        bundle_dict["signature"] = pack_env.to_dict()
+        sig_alg = env.alg
+        resolved_key_id = env.key_id
+        signed = True
+    elif signing_key is not None:
+        if signature_alg is not None:
+            norm_sig_alg = signature_alg.strip().lower()
+            if norm_sig_alg in BUILTIN_PQC_ALGS:
+                raise FederationIntegrityError(
+                    f"PQC signature_alg {norm_sig_alg!r} requires a KeyPair."
+                )
+            if norm_sig_alg != SIGNATURE_ALG_HMAC_SHA256:
+                raise FederationIntegrityError(f"Unsupported signature_alg: {signature_alg!r}")
         resolved_key_id = (key_id or DEFAULT_KEY_ID).strip()
         sig_alg = SIGNATURE_ALG_HMAC_SHA256
         bundle_dict["signature"] = {
@@ -806,9 +978,14 @@ def export_federation_bundle(
             "signature_hex": _compute_hmac_hex(bundle_sha256, signing_key),
         }
         signed = True
+    elif signature_alg is not None and signature_alg.strip().lower() in BUILTIN_PQC_ALGS:
+        raise FederationIntegrityError(
+            f"PQC signature_alg {signature_alg!r} requires a KeyPair."
+        )
 
+    scan_payload = _strip_pqc_sig_b64_for_leak_scan(bundle_dict)
     if strict_zero_secret:
-        final_leaks = _detect_federation_leaks(bundle_dict)
+        final_leaks = _detect_federation_leaks(scan_payload)
         if final_leaks:
             raise FederationLeakError(
                 "Final bundle failed zero-secret check: " + "; ".join(final_leaks)
@@ -824,7 +1001,7 @@ def export_federation_bundle(
         source_repo_name=logical_repo_id,
         target_repo=resolved_target_repo,
         pack_sha256=bundle_sha256,
-        payload=bundle_dict,
+        payload=scan_payload,
         yes=yes,
         force=force,
         auto_approve=auto_approve,
@@ -875,12 +1052,14 @@ def _load_bundle(bundle_or_path: FederationBundle | Mapping[str, Any] | Path | s
 def verify_federation_bundle(
     bundle_or_path: FederationBundle | Mapping[str, Any] | Path | str,
     *,
+    public_key: bytes | None = None,
+    pqc_keyring: Mapping[str, bytes] | None = None,
     signing_key: str | bytes | None = None,
     keyring: Mapping[str, str | bytes] | None = None,
     require_signature: bool = True,
     raise_on_error: bool = False,
 ) -> FederationVerificationReceipt:
-    """Verify schema, digests, HMAC-SHA256 signature, path safety, and zero-secret checks."""
+    """Verify schema, digests, PackEnvelopeV2 or HMAC-SHA256 signature, path safety, and zero-secret checks."""
     errors: list[str] = []
     leaks: list[str] = []
     verified_pack_ids: list[str] = []
@@ -1016,37 +1195,74 @@ def verify_federation_bundle(
     elif signed:
         raw_sig_alg = sig_obj.get("signature_alg")
         raw_sig_key_id = sig_obj.get("key_id")
-        raw_sig_hex = sig_obj.get("signature_hex")
+        raw_sig_schema = sig_obj.get("schema_version")
         sig_alg = raw_sig_alg if isinstance(raw_sig_alg, str) else ""
         sig_key_id = (raw_sig_key_id or None) if isinstance(raw_sig_key_id, str) else None
-        sig_hex = raw_sig_hex if isinstance(raw_sig_hex, str) else ""
         if raw_sig_key_id is not None and not isinstance(raw_sig_key_id, str):
             errors.append(f"invalid_signature_key_id:{raw_sig_key_id!r}")
-        if not isinstance(raw_sig_alg, str) or sig_alg != SIGNATURE_ALG_HMAC_SHA256:
-            errors.append(f"unsupported_signature_alg:{raw_sig_alg!r}")
-        elif not isinstance(raw_sig_hex, str) or not sig_hex:
-            errors.append("missing_signature_hex")
-        elif not re.fullmatch(r"[0-9a-f]{64}", sig_hex):
-            errors.append(f"invalid_signature_hex:{sig_hex!r}")
-        elif not expected_bundle_sha:
-            errors.append("signature_cannot_verify_unserializable_bundle")
-        else:
-            key = _resolve_verification_key(
-                key_id=sig_key_id,
-                signing_key=signing_key,
-                keyring=keyring,
-            )
-            if key is None:
-                errors.append(f"missing_verification_key:key_id={sig_key_id!r}")
+
+        is_pqc_envelope = (
+            raw_sig_schema == PACK_ENVELOPE_V2_SCHEMA
+            or sig_alg.strip().lower() in BUILTIN_PQC_ALGS
+            or "envelope" in sig_obj
+        )
+        if is_pqc_envelope:
+            try:
+                pack_env = PackEnvelopeV2.from_dict(sig_obj)
+            except (TypeError, ValueError) as exc:
+                errors.append(f"invalid_pack_envelope_v2:{exc}")
             else:
-                expected_sig = _compute_hmac_hex(expected_bundle_sha, key)
-                if not hmac.compare_digest(expected_sig, sig_hex):
-                    errors.append(f"signature_mismatch:key_id={sig_key_id!r}")
+                sig_alg = pack_env.alg
+                sig_key_id = pack_env.key_id
+                if not expected_bundle_sha:
+                    errors.append("signature_cannot_verify_unserializable_bundle")
+                else:
+                    pk = _resolve_pqc_public_key(
+                        key_id=sig_key_id,
+                        public_key=public_key,
+                        pqc_keyring=pqc_keyring,
+                    )
+                    if pk is None:
+                        errors.append(f"missing_pqc_public_key:key_id={sig_key_id!r}")
+                    else:
+                        vr = verify_pack_envelope_v2(
+                            pack_env,
+                            pk,
+                            payload=expected_bundle_sha.encode("utf-8"),
+                            pqc_strict=True,
+                        )
+                        if not vr.ok:
+                            errors.append(
+                                f"pqc_signature_invalid:{vr.error_code or 'INVALID'}:{vr.detail or ''}"
+                            )
+        else:
+            raw_sig_hex = sig_obj.get("signature_hex")
+            sig_hex = raw_sig_hex if isinstance(raw_sig_hex, str) else ""
+            if not isinstance(raw_sig_alg, str) or sig_alg != SIGNATURE_ALG_HMAC_SHA256:
+                errors.append(f"unsupported_signature_alg:{raw_sig_alg!r}")
+            elif not isinstance(raw_sig_hex, str) or not sig_hex:
+                errors.append("missing_signature_hex")
+            elif not re.fullmatch(r"[0-9a-f]{64}", sig_hex):
+                errors.append(f"invalid_signature_hex:{sig_hex!r}")
+            elif not expected_bundle_sha:
+                errors.append("signature_cannot_verify_unserializable_bundle")
+            else:
+                key = _resolve_verification_key(
+                    key_id=sig_key_id,
+                    signing_key=signing_key,
+                    keyring=keyring,
+                )
+                if key is None:
+                    errors.append(f"missing_verification_key:key_id={sig_key_id!r}")
+                else:
+                    expected_sig = _compute_hmac_hex(expected_bundle_sha, key)
+                    if not hmac.compare_digest(expected_sig, sig_hex):
+                        errors.append(f"signature_mismatch:key_id={sig_key_id!r}")
     elif require_signature:
         errors.append("missing_required_signature")
 
-    # Zero-secret and path-traversal scan across entire bundle.
-    found_leaks = _detect_federation_leaks(data)
+    # Zero-secret and path-traversal scan across entire bundle (excluding PQC base64 blob).
+    found_leaks = _detect_federation_leaks(_strip_pqc_sig_b64_for_leak_scan(data))
     if found_leaks:
         leaks.extend(found_leaks)
         errors.extend(f"leak:{item}" for item in found_leaks)
@@ -1124,6 +1340,8 @@ def import_federation_bundle(
     dest_repo: Path | str,
     *,
     store_dir: Path | str | None = None,
+    public_key: bytes | None = None,
+    pqc_keyring: Mapping[str, bytes] | None = None,
     signing_key: str | bytes | None = None,
     keyring: Mapping[str, str | bytes] | None = None,
     require_signature: bool = True,
@@ -1143,6 +1361,8 @@ def import_federation_bundle(
 
     verification = verify_federation_bundle(
         bundle_or_path,
+        public_key=public_key,
+        pqc_keyring=pqc_keyring,
         signing_key=signing_key,
         keyring=keyring,
         require_signature=require_signature,
@@ -1590,10 +1810,12 @@ __all__ = [
     "DEFAULT_STORE_RELPATH",
     "FEDERATION_BUNDLE_SCHEMA",
     "FEDERATION_META_KEY",
+    "PACK_ENVELOPE_V2_SCHEMA",
     "REDACTED_PATH_PLACEHOLDER",
     "REDACTED_SECRET_PLACEHOLDER",
     "REPO_ROOT_PLACEHOLDER",
     "SIGNATURE_ALG_HMAC_SHA256",
+    "SIGNATURE_ALG_SLH_DSA_SHAKE_256F",
     "SMARTSCRIPT_V2_SCHEMA",
     "FederationBundle",
     "FederationConsentError",
@@ -1603,11 +1825,14 @@ __all__ = [
     "FederationIntegrityError",
     "FederationLeakError",
     "FederationVerificationReceipt",
+    "PackEnvelopeV2",
     "canonical_json_bytes",
     "compute_sha256_digest",
     "export_federation_bundle",
     "import_federation_bundle",
     "main",
     "sanitize_federation_pack",
+    "sign_pack_envelope_v2",
     "verify_federation_bundle",
+    "verify_pack_envelope_v2",
 ]

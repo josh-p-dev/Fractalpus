@@ -1,4 +1,3 @@
-# cli-only-intentional: reason=WX-1 adapter wired into depot_v040_crucible; runtime seam wiring tracked in follow-up wave expiry=2027-02-15
 """Antigravity Bus ephemeral micro-agent adapter & failure-to-upgrade bridge.
 
 Provides two composable organs for ``smartscript-depot`` without introducing any
@@ -24,6 +23,7 @@ Provides two composable organs for ``smartscript-depot`` without introducing any
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -54,6 +54,7 @@ __all__ = [
     "create_bus_harness_adapter",
     "diagnose_degraded_packs",
     "diagnose_pack_health",
+    "dispatch_depot_uri",
     "route_failure_to_upgrade",
     "scrub_airlock_payload",
 ]
@@ -946,3 +947,224 @@ def auto_recover_degraded_pack(
         "upgrade_result": upgrade_result.to_dict(),
         "provenance": upgrade_result.provenance,
     }
+
+
+def _scrub_value_recursive(value: Any, findings: list[str]) -> Any:
+    """Recursively redact secrets inside JSON-like containers."""
+    if isinstance(value, str):
+        redacted, found = scrub_airlock_payload(value)
+        for name in found:
+            if name not in findings:
+                findings.append(name)
+        return redacted
+    if isinstance(value, Mapping):
+        return {str(k): _scrub_value_recursive(v, findings) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_value_recursive(item, findings) for item in value]
+    if isinstance(value, tuple):
+        return [_scrub_value_recursive(item, findings) for item in value]
+    return value
+
+
+def dispatch_depot_uri(
+    uri: str,
+    inputs: Mapping[str, Any] | None = None,
+    *,
+    dry_run: bool = False,
+    harness_adapter: BusEphemeralHarnessAdapter | None = None,
+    privacy: str = "standard",
+) -> dict[str, Any]:
+    """Dispatch a ``depot://`` URI through airlock scrubbing and privacy checks.
+
+    - ``depot://context/descend`` delegates to
+      ``fractalpus.bridges.ssdepot_client.descend_context`` when available.
+    - General ``depot://<pack_or_path>`` delegates to
+      ``fractalpus.bridges.ssdepot_client.run_depot_pack``, or to
+      ``harness_adapter.invoke`` when ``harness_adapter`` is explicitly passed
+      or ``inputs["mode"] == "harness"``.
+    """
+    raw_uri = uri if isinstance(uri, str) else str(uri)
+    normalized_uri = raw_uri.strip()
+    if not normalized_uri.startswith("depot://"):
+        return {
+            "ok": False,
+            "uri": normalized_uri,
+            "provenance": PROVENANCE_INTEL_UNAVAILABLE,
+            "dry_run": bool(dry_run),
+            "airlock_findings": [],
+            "error": f"invalid depot URI (must start with 'depot://'): {raw_uri!r}",
+        }
+
+    findings: list[str] = []
+    scrubbed_uri, uri_findings = scrub_airlock_payload(normalized_uri)
+    for name in uri_findings:
+        if name not in findings:
+            findings.append(name)
+
+    raw_inputs = dict(inputs) if isinstance(inputs, Mapping) else {}
+    scrubbed_inputs = _scrub_value_recursive(raw_inputs, findings)
+    mode = str(scrubbed_inputs.get("mode") or "").strip().lower()
+    use_harness = mode == "harness" or (
+        harness_adapter is not None and scrubbed_uri != "depot://context/descend"
+    )
+
+    is_local = (
+        bool(harness_adapter.is_local)
+        if use_harness and harness_adapter is not None
+        else (not use_harness)
+    )
+    allowed, policy_reason = check_privacy_policy(privacy, is_local=is_local)
+    if not allowed:
+        return {
+            "ok": False,
+            "uri": scrubbed_uri,
+            "provenance": PROVENANCE_INTEL_UNAVAILABLE,
+            "dry_run": bool(dry_run),
+            "airlock_findings": findings,
+            "error": policy_reason or "privacy policy refused invocation",
+        }
+
+    if use_harness:
+        if harness_adapter is None:
+            return {
+                "ok": False,
+                "uri": scrubbed_uri,
+                "provenance": PROVENANCE_INTEL_UNAVAILABLE,
+                "dry_run": bool(dry_run),
+                "airlock_findings": findings,
+                "error": "harness_adapter is required when mode='harness'",
+            }
+        payload_for_harness = dict(scrubbed_inputs)
+        if dry_run:
+            payload_for_harness.setdefault("dry_run", True)
+        receipt = harness_adapter.invoke(
+            f"dispatch {scrubbed_uri}",
+            payload=payload_for_harness,
+            privacy=privacy,
+        )
+        merged_findings = list(findings)
+        for name in receipt.airlock_findings:
+            if name not in merged_findings:
+                merged_findings.append(name)
+        response: dict[str, Any] = {
+            "ok": bool(receipt.ok),
+            "uri": scrubbed_uri,
+            "provenance": receipt.provenance,
+            "dry_run": bool(dry_run),
+            "airlock_findings": merged_findings,
+            "result": receipt.to_dict(),
+        }
+        if not receipt.ok:
+            response["error"] = (
+                receipt.reason
+                or receipt.stderr_summary
+                or "harness dispatch failed"
+            )
+        return response
+
+    try:
+        from fractalpus.bridges import ssdepot_client
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "uri": scrubbed_uri,
+            "provenance": PROVENANCE_INTEL_UNAVAILABLE,
+            "dry_run": bool(dry_run),
+            "airlock_findings": findings,
+            "error": f"ssdepot_client unavailable: {exc}",
+        }
+
+    if scrubbed_uri == "depot://context/descend":
+        descend_fn = getattr(ssdepot_client, "descend_context", None)
+        if not callable(descend_fn):
+            return {
+                "ok": False,
+                "uri": scrubbed_uri,
+                "provenance": PROVENANCE_INTEL_UNAVAILABLE,
+                "dry_run": bool(dry_run),
+                "airlock_findings": findings,
+                "error": "ssdepot_client.descend_context is unavailable",
+            }
+        query = str(scrubbed_inputs.get("query") or "architecture invariants")
+        path = scrubbed_inputs.get("path")
+        allowed_scopes = scrubbed_inputs.get("allowed_scopes")
+        max_tokens = scrubbed_inputs.get("max_tokens")
+        try:
+            raw_result = descend_fn(
+                query,
+                path=path,
+                allowed_scopes=allowed_scopes,
+                max_tokens=max_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "uri": scrubbed_uri,
+                "provenance": PROVENANCE_INTEL_UNAVAILABLE,
+                "dry_run": bool(dry_run),
+                "airlock_findings": findings,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        res_dict = dict(raw_result) if isinstance(raw_result, Mapping) else {"value": raw_result}
+        ok = bool(res_dict.get("ok", False))
+        response = {
+            "ok": ok,
+            "uri": scrubbed_uri,
+            "provenance": PROVENANCE_S0_DETERMINISTIC if ok else PROVENANCE_INTEL_UNAVAILABLE,
+            "dry_run": bool(dry_run),
+            "airlock_findings": findings,
+            "result": json.loads(json.dumps(res_dict, default=str)),
+        }
+        if not ok:
+            response["error"] = str(
+                res_dict.get("error") or res_dict.get("missing_hint") or "descend_context failed"
+            )
+        return response
+
+    target = scrubbed_uri.removeprefix("depot://").strip("/")
+    if not target:
+        return {
+            "ok": False,
+            "uri": scrubbed_uri,
+            "provenance": PROVENANCE_INTEL_UNAVAILABLE,
+            "dry_run": bool(dry_run),
+            "airlock_findings": findings,
+            "error": "depot URI must specify a pack or path after 'depot://'",
+        }
+
+    run_fn = getattr(ssdepot_client, "run_depot_pack", None)
+    if not callable(run_fn):
+        return {
+            "ok": False,
+            "uri": scrubbed_uri,
+            "provenance": PROVENANCE_INTEL_UNAVAILABLE,
+            "dry_run": bool(dry_run),
+            "airlock_findings": findings,
+            "error": "ssdepot_client.run_depot_pack is unavailable",
+        }
+    try:
+        raw_result = run_fn(target, scrubbed_inputs, dry_run=bool(dry_run))
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "uri": scrubbed_uri,
+            "provenance": PROVENANCE_INTEL_UNAVAILABLE,
+            "dry_run": bool(dry_run),
+            "airlock_findings": findings,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    res_dict = dict(raw_result) if isinstance(raw_result, Mapping) else {"value": raw_result}
+    ok = bool(res_dict.get("ok", False))
+    response = {
+        "ok": ok,
+        "uri": scrubbed_uri,
+        "provenance": PROVENANCE_S0_DETERMINISTIC if ok else PROVENANCE_INTEL_UNAVAILABLE,
+        "dry_run": bool(dry_run),
+        "airlock_findings": findings,
+        "result": json.loads(json.dumps(res_dict, default=str)),
+    }
+    if not ok:
+        response["error"] = str(
+            res_dict.get("error") or res_dict.get("missing_hint") or "run_depot_pack failed"
+        )
+    return response

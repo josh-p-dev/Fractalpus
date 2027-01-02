@@ -7,11 +7,14 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fractalpus.bridges.ssdepot_v021_bridge import (
+from fractalpus.bridges.ssdepot_client import (
     descend_context,
     explain_dag,
+    list_depot_packs,
     probe_depot_capabilities,
+    run_depot_pack,
     run_race,
+    verify_depot_pack,
 )
 from fractalpus.commands import CommandSpec
 from fractalpus.depot.contribution_packager import (
@@ -110,6 +113,69 @@ def _format_human_race(result: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _parse_kv_inputs(raw_items: list[str] | None) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    for item in raw_items or ():
+        if "=" not in item:
+            raise ValueError(f"Invalid --input value {item!r}; expected K=V.")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Invalid --input key in {item!r}; key must be non-empty.")
+        parsed[key] = value
+    return parsed
+
+
+def _format_human_list(result: dict[str, Any]) -> list[str]:
+    packs = result.get("packs") or []
+    count = result.get("count", len(packs) if isinstance(packs, list) else 0)
+    lines = [f"packs: {count}"]
+    if isinstance(packs, list):
+        for item in packs:
+            if isinstance(item, dict):
+                pid = item.get("pack_id") or item.get("id") or item.get("name") or "?"
+                meta = [
+                    f"{k}={item[k]}"
+                    for k in ("version", "format", "pack_format", "source")
+                    if item.get(k)
+                ]
+                suffix = f" ({', '.join(meta)})" if meta else ""
+                lines.append(f"  - {pid}{suffix}")
+            else:
+                lines.append(f"  - {item}")
+    return lines
+
+
+def _format_human_run(result: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for key in ("pack_id", "route", "status", "ok", "dry_run", "summary"):
+        if key in result and result[key] is not None and result[key] != "":
+            lines.append(f"{key}: {result[key]}")
+    for key in ("output", "result", "depot_result"):
+        value = result.get(key)
+        if value is not None:
+            if isinstance(value, (dict, list)):
+                lines.append(f"{key}: {json.dumps(value, sort_keys=True, default=str)}")
+            else:
+                lines.append(f"{key}: {value}")
+    return lines
+
+
+def _format_human_verify(result: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for key in ("target", "ok", "valid", "verified", "status", "summary"):
+        if key in result and result[key] is not None and result[key] != "":
+            lines.append(f"{key}: {result[key]}")
+    for key in ("errors", "warnings", "details"):
+        value = result.get(key)
+        if value:
+            if isinstance(value, (dict, list)):
+                lines.append(f"{key}: {json.dumps(value, sort_keys=True, default=str)}")
+            else:
+                lines.append(f"{key}: {value}")
+    return lines
+
+
 def _format_human(action: str, result: dict[str, Any]) -> str:
     installed = bool(result.get("installed", False))
     version = result.get("version") or result.get("ssdepot_version") or "unknown"
@@ -119,6 +185,13 @@ def _format_human(action: str, result: dict[str, Any]) -> str:
         hint = result.get("missing_hint")
         if hint:
             lines.append(f"hint: {hint}")
+        if action in ("list", "run", "verify"):
+            if action == "list":
+                lines.extend(_format_human_list(result))
+            elif action == "run":
+                lines.extend(_format_human_run(result))
+            elif action == "verify":
+                lines.extend(_format_human_verify(result))
         error = result.get("error")
         if error:
             lines.append(f"error: {error}")
@@ -132,6 +205,12 @@ def _format_human(action: str, result: dict[str, Any]) -> str:
         lines.extend(_format_human_descend(result))
     elif action == "race":
         lines.extend(_format_human_race(result))
+    elif action == "list":
+        lines.extend(_format_human_list(result))
+    elif action == "run":
+        lines.extend(_format_human_run(result))
+    elif action == "verify":
+        lines.extend(_format_human_verify(result))
 
     error = result.get("error")
     if error:
@@ -254,9 +333,7 @@ def cmd_depot(args: argparse.Namespace) -> int:
     if action == "package-contribution":
         return _handle_package_contribution(args, as_json=as_json)
 
-    if action == "package-contribution":
-        return _handle_package_contribution(args, as_json=as_json)
-
+    rc = 0
     if action == "status":
         result = probe_depot_capabilities()
     elif action == "explain":
@@ -270,6 +347,46 @@ def cmd_depot(args: argparse.Namespace) -> int:
         timeout_raw = getattr(args, "timeout", None)
         timeout_s = 5.0 if timeout_raw is None else float(timeout_raw)
         result = run_race(spec=getattr(args, "spec", None), timeout_s=timeout_s)
+    elif action == "list":
+        result = list_depot_packs(
+            store_dir=getattr(args, "store_dir", None),
+            pattern=getattr(args, "pattern", None),
+        )
+    elif action == "run":
+        pack_id = getattr(args, "pack_id", None) or getattr(args, "pack", None)
+        if not pack_id:
+            err = {"ok": False, "error_type": "ValueError", "message": "Missing pack_id (positional or --pack)."}
+            print(json.dumps(err, indent=2, sort_keys=True) if as_json else err["message"])
+            return 1
+        try:
+            inputs = _parse_kv_inputs(getattr(args, "input", None))
+        except ValueError as exc:
+            err = {"ok": False, "error_type": "ValueError", "message": str(exc)}
+            print(json.dumps(err, indent=2, sort_keys=True) if as_json else err["message"])
+            return 1
+        dry_run = bool(getattr(args, "dry_run", False))
+        store_dir = getattr(args, "store_dir", None)
+        if str(pack_id).strip().startswith("depot://") and store_dir is None:
+            from fractalpus.do_router import dispatch_do
+
+            result = dispatch_do(str(pack_id).strip(), dry_run=dry_run, stack_context=inputs or None)
+            rc = 0 if result.get("status") == "ok" else 1
+        else:
+            result = run_depot_pack(
+                str(pack_id),
+                inputs or None,
+                dry_run=dry_run,
+                store_dir=store_dir,
+            )
+            rc = 0 if result.get("ok", True) else 1
+    elif action == "verify":
+        target = getattr(args, "target_pos", None) or getattr(args, "target", None)
+        if not target:
+            err = {"ok": False, "error_type": "ValueError", "message": "Missing target (positional or --target)."}
+            print(json.dumps(err, indent=2, sort_keys=True) if as_json else err["message"])
+            return 1
+        result = verify_depot_pack(target)
+        rc = 0 if result.get("ok", True) else 1
     else:
         result = probe_depot_capabilities()
         action = "status"
@@ -278,7 +395,7 @@ def cmd_depot(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
     else:
         print(_format_human(action, result))
-    return 0
+    return rc
 
 
 def register_parser(
@@ -286,7 +403,7 @@ def register_parser(
 ) -> argparse.ArgumentParser:
     p_depot = subparsers.add_parser(
         "depot",
-        help="Inspect and invoke the optional ssdepot v0.21 bridge.",
+        help="Inspect, list, run, and verify Smartscript-Depot packs via the canonical bridge.",
     )
     p_depot.add_argument("--json", action="store_true", default=False, help="Output JSON.")
     p_depot.set_defaults(func=cmd_depot, depot_command="status")
@@ -295,10 +412,46 @@ def register_parser(
 
     p_status = depot_sub.add_parser(
         "status",
-        help="Probe ssdepot v0.21 installation status and capabilities.",
+        help="Probe Smartscript-Depot installation status and capabilities.",
     )
     p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
     p_status.set_defaults(func=cmd_depot, depot_command="status")
+
+    p_list = depot_sub.add_parser(
+        "list",
+        help="List available depot and SmartScript packs.",
+    )
+    p_list.add_argument("--store-dir", default=None, help="Optional local pack store directory.")
+    p_list.add_argument("--pattern", default=None, help="Optional substring or glob pattern filter.")
+    p_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
+    p_list.set_defaults(func=cmd_depot, depot_command="list")
+
+    p_run = depot_sub.add_parser(
+        "run",
+        help="Run a depot pack or depot:// URI via the unified router.",
+    )
+    p_run.add_argument("pack_id", nargs="?", default=None, help="Pack identifier or depot:// URI.")
+    p_run.add_argument("--pack", default=None, help="Pack identifier or depot:// URI (alternative to positional).")
+    p_run.add_argument(
+        "--input",
+        action="append",
+        default=[],
+        metavar="K=V",
+        help="Repeatable key=value input parameter.",
+    )
+    p_run.add_argument("--dry-run", action="store_true", default=False, help="Simulate without side effects.")
+    p_run.add_argument("--store-dir", default=None, help="Optional local pack store directory.")
+    p_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
+    p_run.set_defaults(func=cmd_depot, depot_command="run")
+
+    p_verify = depot_sub.add_parser(
+        "verify",
+        help="Verify a depot pack or manifest certificate.",
+    )
+    p_verify.add_argument("target_pos", metavar="target", nargs="?", default=None, help="Pack ID or manifest path.")
+    p_verify.add_argument("--target", default=None, help="Pack ID or manifest path (alternative to positional).")
+    p_verify.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
+    p_verify.set_defaults(func=cmd_depot, depot_command="verify")
 
     p_explain = depot_sub.add_parser(
         "explain",
@@ -354,7 +507,7 @@ def register_parser(
 
 COMMAND_SPEC = CommandSpec(
     name="depot",
-    help="Inspect and invoke the optional ssdepot v0.21 bridge.",
+    help="Inspect, list, run, and verify Smartscript-Depot packs via the canonical bridge.",
     register_parser=register_parser,
     handler=cmd_depot,
     group="lab",

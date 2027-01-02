@@ -44,11 +44,7 @@ except ImportError:
     _HAS_ALGEBRA = _HAS_FACTORY = _HAS_META_DO_ROUTER = False
 
 _DEPOT_ACTIVE: bool = bool(_HAS_ALGEBRA and _HAS_FACTORY and _depot_sign_receipt is not None)
-_ALGEBRA_PIPELINE: str = (
-    "smartscript_depot.algebra(Pipe>>FanOut|SmartScriptFactory)"
-    if _DEPOT_ACTIVE
-    else "stdlib_fallback"
-)
+_ALGEBRA_PIPELINE: str = "smartscript_depot.algebra(Pipe>>FanOut|SmartScriptFactory)" if _DEPOT_ACTIVE else "stdlib_fallback"
 _EPHEMERAL_SECRET: str | None = None
 
 
@@ -196,7 +192,13 @@ def dispatch_do(
         "env": env,
         "pin_manager": pin_mgr,
     }
-    if _PIPELINE_CLS is not None:
+    if intent.strip().startswith("depot://"):
+        payload = _run_guards(ctx)
+        if payload is None:
+            from fractalpus.bridges.ssdepot_client import run_depot_pack
+            dres = run_depot_pack(intent.strip(), stack_context if isinstance(stack_context, Mapping) else None, dry_run=dry_run)
+            payload = {"status": "ok" if dres.get("ok", True) else "error", "route": "DEPOT_URI", "depot_result": dres}
+    elif _PIPELINE_CLS is not None:
         res = _PIPELINE_CLS.graph(ctx, ExecContext(inputs=ctx))
         payload = res.value[0] if isinstance(res.value, tuple) else res.value
     else:

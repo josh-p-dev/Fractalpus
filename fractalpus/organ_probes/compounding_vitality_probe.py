@@ -39,6 +39,7 @@ SCHEMA_VERSION = "1.0"
 REPORT_TYPE = "COMPOUNDING_VITALITY"
 DEFAULT_STALENESS_HOURS = 72.0
 DEFAULT_MIN_NATIVE_HIT_RATE = 0.5
+DEFAULT_NATIVE_ROUTING_WINDOW_HOURS = 24.0
 
 _SKIP_SCAN_DIRS = frozenset(
     {
@@ -556,10 +557,26 @@ def _extract_routing_engine(row: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_row_timestamp(row: dict[str, Any]) -> datetime | None:
+    for key in (*_TIMESTAMP_KEYS, "ts", "timestamp"):
+        dt = _parse_iso_utc(row.get(key))
+        if dt is not None:
+            return dt
+    detail = row.get("detail")
+    if isinstance(detail, dict):
+        for key in (*_TIMESTAMP_KEYS, "ts", "timestamp"):
+            dt = _parse_iso_utc(detail.get(key))
+            if dt is not None:
+                return dt
+    return None
+
+
 def _evaluate_loop4_native_routing(
     ops_dir: Path,
     *,
     min_native_hit_rate: float,
+    now_utc: datetime | None = None,
+    window_hours: float | None = DEFAULT_NATIVE_ROUTING_WINDOW_HOURS,
 ) -> dict[str, Any]:
     candidates: list[Path] = []
     for name in (
@@ -579,8 +596,14 @@ def _evaluate_loop4_native_routing(
             if p.is_file() and p not in candidates:
                 candidates.append(p)
 
+    now = now_utc or datetime.now(timezone.utc)
+    use_window = window_hours is not None and float(window_hours) > 0.0
+    cutoff = (now - timedelta(hours=float(window_hours))) if use_window else None
+
     native_hits = 0
     python_fallback_hits = 0
+    historical_excluded_events = 0
+    untimestamped_events = 0
     sources_scanned: list[str] = []
 
     for path in candidates:
@@ -590,6 +613,15 @@ def _evaluate_loop4_native_routing(
         sources_scanned.append(path.name)
         for row in rows:
             cls = _extract_routing_engine(row)
+            if cls is None:
+                continue
+            if cutoff is not None:
+                row_ts = _extract_row_timestamp(row)
+                if row_ts is None:
+                    untimestamped_events += 1
+                elif row_ts < cutoff:
+                    historical_excluded_events += 1
+                    continue
             if cls == "native":
                 native_hits += 1
             elif cls == "python_fallback":
@@ -617,6 +649,10 @@ def _evaluate_loop4_native_routing(
         "total_routing_events": total,
         "native_hit_rate": hit_rate,
         "min_native_hit_rate": min_native_hit_rate,
+        "window_hours": float(window_hours) if use_window else None,
+        "window_cutoff_utc": cutoff.isoformat() if cutoff is not None else None,
+        "historical_excluded_events": historical_excluded_events,
+        "untimestamped_events": untimestamped_events,
         "violations": violations,
     }
 
@@ -651,6 +687,7 @@ def evaluate_compounding_vitality(
     strict: bool = False,
     staleness_hours: float = DEFAULT_STALENESS_HOURS,
     min_native_hit_rate: float = DEFAULT_MIN_NATIVE_HIT_RATE,
+    native_routing_window_hours: float | None = DEFAULT_NATIVE_ROUTING_WINDOW_HOURS,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Evaluate all 4 live compounding loops for ``repo_root``."""
@@ -669,6 +706,8 @@ def evaluate_compounding_vitality(
     loop4 = _evaluate_loop4_native_routing(
         ops_dir,
         min_native_hit_rate=min_native_hit_rate,
+        now_utc=now,
+        window_hours=native_routing_window_hours,
     )
 
     loops = {
@@ -878,6 +917,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_MIN_NATIVE_HIT_RATE,
         help="Minimum healthy ratio of native routing hits over total routing events.",
     )
+    parser.add_argument(
+        "--native-routing-window-hours",
+        type=float,
+        default=DEFAULT_NATIVE_ROUTING_WINDOW_HOURS,
+        help="Trailing window in hours for Loop 4 native routing receipts (<=0 evaluates all-time history).",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     report = evaluate_compounding_vitality(
@@ -885,6 +930,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         strict=args.strict,
         staleness_hours=args.staleness_hours,
         min_native_hit_rate=args.min_native_hit_rate,
+        native_routing_window_hours=args.native_routing_window_hours,
     )
     if args.emit_json:
         print(json.dumps(report, indent=2, sort_keys=True))

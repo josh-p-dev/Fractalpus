@@ -26,8 +26,8 @@ _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 
 _GH_BINDING_CACHE_TTL_S = 60.0
 _GH_BINDING_CACHE_LOCK = threading.Lock()
-_ROUTE_BUDGET_WINDOWS_DEFAULT_S = 5.0
-_ROUTE_BUDGET_POSIX_DEFAULT_S = 3.0
+_ROUTE_BUDGET_WINDOWS_DEFAULT_S = 8.0
+_ROUTE_BUDGET_POSIX_DEFAULT_S = 5.0
 _ROUTE_BUDGET_DEFAULT_S = (
     _ROUTE_BUDGET_WINDOWS_DEFAULT_S
     if sys.platform == "win32"
@@ -269,8 +269,34 @@ def _run_route_model_bounded(
             hit = _ROUTE_MEMO_CACHE.get(memo_key)
         if hit is not None:
             ts, cached_model, cached_policy = hit
-            if 0.0 <= (now - ts) < _ROUTE_MEMO_TTL_S and cached_model:
-                return cached_model, (copy.deepcopy(cached_policy) if isinstance(cached_policy, dict) else cached_policy)
+            if (
+                0.0 <= (now - ts) < _ROUTE_MEMO_TTL_S
+                and cached_model
+                and _route_cache.is_verified_native_policy(cached_policy)
+            ):
+                policy_out = (
+                    copy.deepcopy(cached_policy)
+                    if isinstance(cached_policy, dict)
+                    else cached_policy
+                )
+                if isinstance(policy_out, dict):
+                    policy_out["cache_hit"] = True
+                    policy_out["cache_source"] = "in_process_route_memo"
+                sr = policy_out.get("selection_receipt") if isinstance(policy_out, dict) else None
+                _route_cache.append_routing_receipt(
+                    cwd,
+                    routing_engine="native",
+                    level=norm_bus_lvl,
+                    role=pcp_role,
+                    model=cached_model,
+                    gear=gear_key,
+                    topology=str(sr.get("topology") or "") if isinstance(sr, dict) else "",
+                    fallback_reason=None,
+                    binary_sha256=binary_sha256,
+                    cache_hit=True,
+                    source="in_process_route_memo",
+                )
+                return cached_model, policy_out
         disk_hit = _route_cache.load_cached_route_decision(
             repo_root=cwd,
             level=norm_bus_lvl,
@@ -384,25 +410,29 @@ def _run_route_model_bounded(
             cache_hit=False,
             source="single_prepare_live",
         )
-    if use_memo and memo_key is not None and str(model or "").strip():
+    # Strict honesty: only cache verified native decisions (never poison memo or disk with fallbacks).
+    if (
+        use_memo
+        and memo_key is not None
+        and str(model or "").strip()
+        and _route_cache.is_verified_native_policy(policy)
+    ):
         with _ROUTE_MEMO_LOCK:
             _ROUTE_MEMO_CACHE[memo_key] = (
                 time.time(),
                 model,
                 copy.deepcopy(policy) if isinstance(policy, dict) else policy,
             )
-        # Strict honesty: persistent warm cache ONLY stores verified native decisions.
-        if _route_cache.is_verified_native_policy(policy):
-            _route_cache.store_cached_route_decision(
-                repo_root=cwd,
-                level=norm_bus_lvl,
-                role=pcp_role,
-                gear=gear_key,
-                binary_sha256=binary_sha256,
-                config_fingerprint=config_fp,
-                model=model,
-                policy=policy,
-            )
+        _route_cache.store_cached_route_decision(
+            repo_root=cwd,
+            level=norm_bus_lvl,
+            role=pcp_role,
+            gear=gear_key,
+            binary_sha256=binary_sha256,
+            config_fingerprint=config_fp,
+            model=model,
+            policy=policy,
+        )
     return model, policy
 
 

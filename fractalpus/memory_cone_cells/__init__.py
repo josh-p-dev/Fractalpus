@@ -1,0 +1,93 @@
+"""Drop-in Strangler-Fig cells for ``fractalpus.memory_cone_injector``."""
+
+from __future__ import annotations
+
+from fractalpus.memory_cone_cells.cache_and_queries import (
+    PheromoneEntry,
+    _CachedOpsState,
+    _compute_ops_signature,
+    _load_ops_state_cached,
+    _load_sqlite_rows_cached,
+    _PprCandidate,
+    _query_json_pheromones,
+    _query_sqlite_pheromones,
+    _resolve_board_db_path,
+    _resolve_git_common_dir_pure,
+    _sqlite_db_sig,
+    _stat_sig,
+)
+from fractalpus.memory_cone_cells.cone_matching import (
+    _build_cone_profile,
+    _ConeProfile,
+    _extract_globs_from_shift_card,
+    _is_scar_record,
+    _is_structurally_eligible,
+    _is_valid_at_time,
+    _json_pheromone_matches_cone,
+    _pheromone_scope_matches_cone,
+    _record_matches_cone,
+    extract_owned_globs,
+)
+from fractalpus.memory_cone_cells.ledger_and_rerank import (
+    ConeInjectionResult,
+    _emit_ledger_receipt,
+    build_cone_ledger_records,
+    rerank_scars_with_jev,
+)
+from fractalpus.memory_cone_cells.revocation_ops import (
+    _extract_capsule_and_key_ids,
+    _extract_signer_key_id,
+    _is_record_revoked,
+    _load_disk_revocations,
+    _merge_revocation_state,
+)
+from fractalpus.memory_cone_cells.s0_assembly import (
+    _assemble_cone_block_python,
+    _render_cone_block,
+    _try_native_cone_assembly,
+    _try_native_memory_ppr,
+    assemble_cone_block_s0,
+    resolve_cone_injection_max_chars,
+    resolve_memory_cone_s0_binary,
+)
+
+__all__ = [
+    "ConeInjectionResult",
+    "PheromoneEntry",
+    "_CachedOpsState",
+    "_ConeProfile",
+    "_PprCandidate",
+    "_assemble_cone_block_python",
+    "_build_cone_profile",
+    "_compute_ops_signature",
+    "_emit_ledger_receipt",
+    "_extract_capsule_and_key_ids",
+    "_extract_globs_from_shift_card",
+    "_extract_signer_key_id",
+    "_is_record_revoked",
+    "_is_scar_record",
+    "_is_structurally_eligible",
+    "_is_valid_at_time",
+    "_json_pheromone_matches_cone",
+    "_load_disk_revocations",
+    "_load_ops_state_cached",
+    "_load_sqlite_rows_cached",
+    "_merge_revocation_state",
+    "_pheromone_scope_matches_cone",
+    "_query_json_pheromones",
+    "_query_sqlite_pheromones",
+    "_record_matches_cone",
+    "_render_cone_block",
+    "_resolve_board_db_path",
+    "_resolve_git_common_dir_pure",
+    "_sqlite_db_sig",
+    "_stat_sig",
+    "_try_native_cone_assembly",
+    "_try_native_memory_ppr",
+    "assemble_cone_block_s0",
+    "build_cone_ledger_records",
+    "extract_owned_globs",
+    "rerank_scars_with_jev",
+    "resolve_cone_injection_max_chars",
+    "resolve_memory_cone_s0_binary",
+]

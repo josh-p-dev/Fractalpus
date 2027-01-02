@@ -18,7 +18,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
-from fractalpus.storage_io import file_lock, locked_append_jsonl, locked_read_jsonl
+from fractalpus.storage_io import (
+    file_lock,
+    locked_append_jsonl,
+    locked_read_jsonl,
+    spool_files_for,
+)
 
 OUTCOMES_REL_PATH = pathlib.Path(".ops") / "roles" / "outcomes.jsonl"
 BANDIT_STATE_REL_PATH = pathlib.Path(".ops") / "roles" / "bandit_state.json"
@@ -28,6 +33,7 @@ AUTO_EVOLVE_STATE_REL_PATH = pathlib.Path(".ops") / "specialization" / ".auto_ev
 
 DEFAULT_PRIOR_ALPHA = 1.0
 DEFAULT_PRIOR_BETA = 1.0
+_OUTCOME_APPEND_LOCK_BUDGET_S = 0.05
 
 
 def _utc_now_iso() -> str:
@@ -77,10 +83,17 @@ def _auto_evolve_state_path(repo_root: pathlib.Path | str) -> pathlib.Path:
 
 
 def _count_jsonl_lines(path: pathlib.Path) -> int:
-    if not path.is_file():
-        return 0
-    with path.open("r", encoding="utf-8-sig") as fh:
-        return sum(1 for line in fh if line.strip())
+    total = 0
+    if path.is_file():
+        with path.open("r", encoding="utf-8-sig") as fh:
+            total += sum(1 for line in fh if line.strip())
+    for spool_path in spool_files_for(path):
+        try:
+            with spool_path.open("r", encoding="utf-8-sig") as fh:
+                total += sum(1 for line in fh if line.strip())
+        except OSError:
+            continue
+    return total
 
 
 _NON_VERIFIED_FIVE_STATES = frozenset(
@@ -118,7 +131,12 @@ def auto_evolve_trigger(
 
     now_iso = _utc_now_iso()
     if outcome is not None and mirror_outcome:
-        locked_append_jsonl(spec_outcomes_path, outcome.to_dict())
+        locked_append_jsonl(
+            spec_outcomes_path,
+            outcome.to_dict(),
+            lock_budget_s=_OUTCOME_APPEND_LOCK_BUDGET_S,
+            spool_on_timeout=True,
+        )
 
     with file_lock(state_path):
         prev_state: dict[str, Any] = {}
@@ -335,7 +353,7 @@ def load_role_outcomes(
 ) -> list[RoleOutcomeV1]:
     """Load append-only ``RoleOutcomeV1`` records from ``<repo>/.ops/roles/outcomes.jsonl``."""
     path = _outcomes_path(repo_root)
-    if not path.is_file():
+    if not path.is_file() and not spool_files_for(path):
         return []
     rows = locked_read_jsonl(path)
     results: list[RoleOutcomeV1] = []
@@ -453,7 +471,12 @@ def _emit_capability_ledger_receipt(
         "posterior_mean": bandit_entry.get("posterior_mean", 0.5),
         "recorded_utc": outcome.recorded_utc or _utc_now_iso(),
     }
-    locked_append_jsonl(ledger_path, receipt)
+    locked_append_jsonl(
+        ledger_path,
+        receipt,
+        lock_budget_s=_OUTCOME_APPEND_LOCK_BUDGET_S,
+        spool_on_timeout=True,
+    )
     return ledger_path
 
 
@@ -501,11 +524,21 @@ def record_role_outcome(
 
     outcomes_path = _outcomes_path(root)
     outcomes_path.parent.mkdir(parents=True, exist_ok=True)
-    locked_append_jsonl(outcomes_path, row_dict)
+    locked_append_jsonl(
+        outcomes_path,
+        row_dict,
+        lock_budget_s=_OUTCOME_APPEND_LOCK_BUDGET_S,
+        spool_on_timeout=True,
+    )
 
     spec_outcomes_path = _specialization_outcomes_path(root)
     spec_outcomes_path.parent.mkdir(parents=True, exist_ok=True)
-    locked_append_jsonl(spec_outcomes_path, row_dict)
+    locked_append_jsonl(
+        spec_outcomes_path,
+        row_dict,
+        lock_budget_s=_OUTCOME_APPEND_LOCK_BUDGET_S,
+        spool_on_timeout=True,
+    )
 
     bandit_path = _bandit_state_path(root)
     bandit_updated = False
@@ -566,8 +599,8 @@ __all__ = [
     "BANDIT_STATE_REL_PATH",
     "CAPABILITY_LEDGER_REL_PATH",
     "OUTCOMES_REL_PATH",
-    "RoleOutcomeV1",
     "SPECIALIZATION_OUTCOMES_REL_PATH",
+    "RoleOutcomeV1",
     "auto_evolve_trigger",
     "iter_role_outcome_summaries",
     "load_bandit_state",

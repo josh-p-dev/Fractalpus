@@ -329,6 +329,9 @@ def _emit_mesh_decision_effect(
             else "synthetic_test"
         )
         eff_flag = bool(effective and not crashed)
+        eff_state = "EFFECTIVE" if eff_flag else "INVOKED"
+        eff_detail = dict(detail) if isinstance(detail, Mapping) else {}
+        eff_detail.setdefault("effectiveness_state", eff_state)
         emit_fn = getattr(_ledger_emitter, "emit_decision_effect", None)
         if callable(emit_fn):
             return emit_fn(
@@ -348,7 +351,7 @@ def _emit_mesh_decision_effect(
                 ops_dir=ops_dir,
                 repo_root=repo_root,
                 execution_id=execution_id,
-                detail=detail,
+                detail=eff_detail,
             )
         record_fn = getattr(_ledger_emitter, "record_organ_activation", None)
         if not callable(record_fn):
@@ -368,7 +371,7 @@ def _emit_mesh_decision_effect(
         decision_effect = {
             "schema_version": "DecisionEffectV1",
             "producer_id": organ_id,
-            "claimed_state": "EFFECTIVE" if eff_flag else "INVOKED",
+            "claimed_state": eff_state,
             "provenance": canonical_prov,
             "crash_count": 1 if crashed else 0,
             "behavioral_delta": {
@@ -386,7 +389,7 @@ def _emit_mesh_decision_effect(
             latency_ms=latency_ms,
             tokens_saved_est=tokens_saved_est,
             cost_usd_saved=cost_usd_saved,
-            detail=detail,
+            detail=eff_detail,
             ops_dir=eff_ops,
             execution_id=execution_id,
             provenance=canonical_prov,

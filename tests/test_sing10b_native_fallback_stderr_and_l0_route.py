@@ -17,6 +17,7 @@ import hashlib
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -97,6 +98,203 @@ def test_redact_bucket_a_stderr_scrubs_secrets_and_local_paths() -> None:
             assert secret_val not in redacted, f"leaked {label}"
     assert "[REDACTED_SECRET]" in redacted
     assert "[REDACTED_PATH]" in redacted
+
+
+def test_redact_bucket_a_stderr_handles_quoted_json_and_multiword_secrets() -> None:
+    json_pwd = "fixture" + "_secret_" + "value"
+    multi_dq = "two" + " secret " + "words"
+    multi_sq = "single" + " quoted " + "secret"
+    api_val = "api" + " secret " + "token"
+    raw = (
+        '{"pass' + f'word": "{json_pwd}", "to' + f'ken": "{api_val}"}} '
+        'pass' + f'word="{multi_dq}" sec' + f"ret='{multi_sq}'"
+    )
+    redacted = redact_bucket_a_stderr(raw)
+    assert json_pwd not in redacted
+    assert api_val not in redacted
+    assert multi_dq not in redacted
+    assert multi_sq not in redacted
+    assert redacted.count("[REDACTED_SECRET]") >= 4
+
+
+def test_redact_bucket_a_stderr_linear_time_on_long_ascii() -> None:
+    unbroken = "a" * 20000
+    t0 = time.perf_counter()
+    out = redact_bucket_a_stderr(unbroken)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 100.0, f"redaction took {elapsed_ms:.1f}ms (expected <100ms)"
+    assert out.startswith("...[truncated ")
+
+
+def test_clean_success_skips_stderr_redaction(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fractalpus-native"
+    fake_bytes = b"clean-success-bin"
+    fake_bin.write_bytes(fake_bytes)
+    expected_sha = hashlib.sha256(fake_bytes).hexdigest()
+    ledger = tmp_path / ".ops" / "capability_ledger.jsonl"
+
+    dispatcher = NativeHotPathDispatcher(
+        tmp_path,
+        install_root=tmp_path,
+        breaker_path=tmp_path / ".ops" / "breaker.json",
+        ledger_path=ledger,
+        search_path=False,
+    )
+    proc = subprocess.CompletedProcess(
+        args=[str(fake_bin), "status"],
+        returncode=0,
+        stdout=b'{"ok": true}\n',
+        stderr=b"non-empty diagnostic warning",
+    )
+    with (
+        patch.object(
+            dispatcher,
+            "resolve_verified_unified_binary",
+            return_value=(fake_bin, _verified_vr(fake_bin, expected_sha), "test"),
+        ),
+        patch(
+            "fractalpus.native_cutover.dispatcher.subprocess.run",
+            return_value=proc,
+        ),
+        patch(
+            "fractalpus.native_cutover.dispatcher.redact_bucket_a_stderr",
+            side_effect=AssertionError("dispatcher must not redact stderr on clean success"),
+        ),
+        patch(
+            "fractalpus.native_cutover.policy.redact_bucket_a_stderr",
+            side_effect=AssertionError("policy must not redact stderr on clean success"),
+        ),
+    ):
+        res = dispatcher.dispatch(
+            "status",
+            ["status"],
+            fallback_fn=lambda: {"fallback": True},
+        )
+    assert res.used_native is True
+    assert res.stderr_tail == ""
+
+
+@pytest.mark.parametrize(
+    ("kind", "to_addr"),
+    [
+        ("BLOCKED", "@l0"),
+        ("GLOB_REQUEST", "@cos"),
+        ("CONTRACT_CHANGE", "@l1"),
+        ("PR_READY", "#pr-ready"),
+        ("pr-ready", "#pr-ready"),
+        ("MERGED", "#merged"),
+        ("DONE", "@parent"),
+        ("HANDOFF", "@cos"),
+        ("HEARTBEAT_ALERT", "@l0"),
+        ("PROGRESS", "@l0"),
+        ("DIGEST", "#digest"),
+    ],
+)
+def test_normalize_bus_route_preserves_all_canonical_envelopes_byte_for_byte(
+    kind: str,
+    to_addr: str,
+) -> None:
+    raw = json.dumps(
+        {
+            "to": to_addr,
+            "kind": kind,
+            "priority": "NORMAL",
+            "message": "canonical envelope",
+            "payload": {"slot": "s1", "level": "L1"},
+        }
+    ).encode("utf-8")
+    assert normalize_bus_route_stdin_payload("bus-comms", ["route"], raw) == raw
+
+
+def test_timeout_expired_preserves_redacted_stderr_in_receipt_and_ledger(
+    tmp_path: Path,
+) -> None:
+    s = _synthetic_secrets()
+    fake_bin = tmp_path / "fractalpus-native"
+    fake_bytes = b"timeout-test-bin"
+    fake_bin.write_bytes(fake_bytes)
+    expected_sha = hashlib.sha256(fake_bytes).hexdigest()
+    ledger = tmp_path / ".ops" / "capability_ledger.jsonl"
+
+    partial_stderr_bytes = (
+        'partial timeout pass' + f'word="two secret words" tok={s["sk_tok"]} p={s["win_path"]}'
+    ).encode("utf-8")
+    timeout_exc_bytes = subprocess.TimeoutExpired(
+        cmd=[str(fake_bin), "bus-comms", "route"],
+        timeout=1.0,
+        stderr=partial_stderr_bytes,
+    )
+
+    dispatcher = NativeHotPathDispatcher(
+        tmp_path,
+        install_root=tmp_path,
+        breaker_path=tmp_path / ".ops" / "breaker.json",
+        ledger_path=ledger,
+        search_path=False,
+    )
+    with (
+        patch.object(
+            dispatcher,
+            "resolve_verified_unified_binary",
+            return_value=(fake_bin, _verified_vr(fake_bin, expected_sha), "test"),
+        ),
+        patch(
+            "fractalpus.native_cutover.dispatcher.subprocess.run",
+            side_effect=timeout_exc_bytes,
+        ),
+    ):
+        res = dispatcher.dispatch(
+            "bus-comms",
+            ["route"],
+            fallback_fn=lambda: {"fallback": True},
+        )
+    assert res.used_native is False
+    assert res.reason == "native_timeout"
+    assert res.binary_sha256 == expected_sha
+    assert "partial timeout" in res.stderr_tail
+    assert "two secret words" not in res.stderr_tail
+    assert s["sk_tok"] not in res.stderr_tail
+    assert s["win_path"] not in res.stderr_tail
+
+    raw_ledger = ledger.read_text(encoding="utf-8")
+    assert "partial timeout" in raw_ledger
+    assert "two secret words" not in raw_ledger
+    assert s["sk_tok"] not in raw_ledger
+    assert s["win_path"] not in raw_ledger
+
+    # Front-door dispatch path also captures TimeoutExpired.stderr
+    fd_ledger = tmp_path / ".ops" / "fd_ledger.jsonl"
+    timeout_exc_str = subprocess.TimeoutExpired(
+        cmd=[str(fake_bin), "status"],
+        timeout=1.0,
+        stderr='{"sec' + f'ret": "json secret val"}} partial fd {s["posix_mac"]}',
+    )
+    with (
+        patch.object(
+            NativeHotPathDispatcher,
+            "resolve_verified_unified_binary",
+            return_value=(fake_bin, _verified_vr(fake_bin, expected_sha), "test"),
+        ),
+        patch(
+            "fractalpus.native_cutover.dispatcher.subprocess.run",
+            side_effect=timeout_exc_str,
+        ),
+    ):
+        fd_receipt = dispatch_front_door_cli(
+            ["status"],
+            repo_root=tmp_path,
+            install_root=tmp_path,
+            ledger_path=fd_ledger,
+            fallback_fn=lambda: "fb",
+        )
+    assert fd_receipt["reason"] == "native_timeout"
+    assert fd_receipt["binary_sha256"] == expected_sha
+    assert "partial fd" in fd_receipt["stderr_tail"]
+    assert "json secret val" not in fd_receipt["stderr_tail"]
+    assert s["posix_mac"] not in fd_receipt["stderr_tail"]
+    fd_raw = fd_ledger.read_text(encoding="utf-8")
+    assert "json secret val" not in fd_raw
+    assert s["posix_mac"] not in fd_raw
 
 
 def test_redact_bucket_a_stderr_scrubs_before_truncating() -> None:

@@ -164,3 +164,28 @@ def test_dry_run_does_not_mutate_and_tampered_receipt_fails(tmp_path: Path) -> N
     check = verify_parity_receipt(tampered)
     assert check["ok"] is False
     assert "receipt_sha384_mismatch" in check["violations"]
+
+
+def test_live_shadow_eviction_wrapper_returns_verified_sha384_receipt(tmp_path: Path) -> None:
+    from fractalpus.upgrade_cells import shadow_eviction
+
+    plugins_dir = tmp_path / "plugins"
+    live = _create_live_plugin(plugins_dir, "live-wrapper")
+    shadow = plugins_dir / ".fractalpus.stale"
+    shadow.mkdir(parents=True)
+    (shadow / "plugin.json").write_text('{"name":"fractalpus"}\n', encoding="utf-8")
+
+    expected_tree = compute_tree_sha384(live)
+    receipt = shadow_eviction.verify_shadow_eviction_parity(
+        plugins_dir,
+        dry_run=False,
+    )
+
+    assert receipt["ok"] is True
+    assert receipt["converged"] is True
+    assert receipt["evicted_count"] == 1
+    assert receipt["canonical_plugin_sha384_before"] == expected_tree
+    assert receipt["canonical_plugin_sha384_after"] == expected_tree
+    assert len(receipt["receipt_sha384"]) == 96
+    assert verify_parity_receipt(receipt)["ok"] is True
+    assert not shadow.exists()

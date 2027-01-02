@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.87] - 2027-01-02
+
+**P0 100%-Green Crucible Final (`Epic #10077`: `CRUC-F1..F9B`) & Epistemic Integrity (`Epic #10113`: `EI-1..EI-5`)** shipping **14 merged commits** since `v5.21.86`!
+
+### Fixed & Hardened — P0 100%-Green Crucible Final (`Epic #10077`)
+- **Blocking Windows Live Release Gate & `main` CI Restoration (`CRUC-F6 #10103`, `CRUC-F7 #10111`, `CRUC-F8 #10110`, `CRUC-F9A #10112`, `CRUC-F9B #10122`):** Wired blocking `verify-windows-live-install-upgrade` (`windows-latest`) and core selftest gates into `release.yml` and `ci.yml`; restored `gh_board.py --self-test` and `guard_universal_safety.py --self-test`; cleared `sys.path.insert`/bare `scripts` imports and reconciled packaging, codex hook parity, and topology defaults.
+- **Fast Windows Upgrade Swap, Crystallizer, SmartScripts DAG & CI-Triage Held-Rail Guards (`CRUC-F1-R2 #10121`, `CRUC-F3-R2 #10104`, `CRUC-F4 #10105`, `CRUC-F5-R2 #10106`):** Excluded non-runtime dirs and added EXDEV fallback in `plugin_recovery` for `<2s` Windows swap; wired SmartScripts auto-reconciliation and strict DAG write guard; emitted real executable `v1.py` and sealed `v1.manifest.json` in crystallizer; detected held `immutable_rail_modified` in `ci-triage`.
+
+### Fixed & Hardened — Epistemic Integrity (`Epic #10113`)
+- **Honest SmartScripts, Ledger, Crystallization, Capability Probes & Escalation Defaults (`EI-1..EI-5`: `#10124`, `#10125`, `#10126`, `#10120`, `#10123`):** Enforced truthful callable/step semantics and operational-vs-outcome separation; added unmeasured-savings gate and recommender quarantine in capability ledger; blocked crystallization reward-hacking on unverified and probe-only trajectories; enforced honest hands/creative packs and capability probes; restored advisory escalation default, custom-hook merge, and `objective_status` honesty.
+
 ## [5.21.86] - 2027-01-02
 
 **Crucible B & Live Windows Upgrade/Install Cures (`Epic #10064`), Round-2 Emergent Onboarding Refinements (`Epic #10062`), & Live RSI Cures / Cellular Decomposition (`Epic #10050` `SING-43`, `SING-44B`)** (**42/42 consecutive published green micro-releases!**) shipping **9 merged commits** since `v5.21.85`!

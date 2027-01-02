@@ -16,6 +16,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from fractalpus.ghost_hands.parallel_chrome_canon_verifier import (
+    ParallelChromeCanonReceipt,
+    verify_parallel_chrome_install_steps,
+)
+
 __all__ = [
     "BANNED_BYPASS_TOKENS",
     "HARDWARE_UI_ACTION_KINDS",
@@ -32,6 +37,7 @@ __all__ = [
     "evaluate_cc0_lane_readiness",
     "validate_hardware_only_steps",
     "validate_staging_path",
+    "verify_plan_canon_law1",
 ]
 
 HONESTY_LADDER_STATES: tuple[str, ...] = (
@@ -493,3 +499,18 @@ def evaluate_cc0_lane_readiness(
         "tier_b_pause_reasons": list(plan.tier_b_pause_reasons),
         "receipts": [r.to_dict() for r in receipts],
     }
+
+
+def verify_plan_canon_law1(
+    plan: ParallelCC0InstallPlan,
+    *,
+    require_non_empty: bool = False,
+    expected_sha384: str | None = None,
+) -> ParallelChromeCanonReceipt:
+    """Verify all planned steps across ``plan.lanes`` against Canon Law 1."""
+    all_steps: list[HardwareActionStep] = [step for lane in plan.lanes for step in lane.steps]
+    return verify_parallel_chrome_install_steps(
+        all_steps,
+        require_non_empty=require_non_empty,
+        expected_sha384=expected_sha384,
+    )

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.79] - 2027-01-02
+
+**`wheel_subpackage_parity` Cure (`#9581`), Windows UTF-8 `status` Fix (`#9585`), `SendMessage` 404 Recovery (`BH-16A`), `BH-9` (3/3), `BH-12C`, `BH-16B` & `BH-17` (3/3)** (**35/35 consecutive published green micro-releases!**) shipping **10 merged commits** since `v5.21.78`!
+
+### Fixed — Packaging, Windows UTF-8 Safety & Bus Reliability
+- **`fractalpus/arena/__init__.py` (`#9578`, `#9581`):** Restored `wheel_subpackage_parity` (`PASS`) in `fractalpus census`.
+- **Windows CP1252 `0x97` Em-Dash Fix (`#9584`, `#9585`):** Replaced non-ASCII em-dashes in `fractalpus/mission_control/tui.py` Health Verdict lines emitted by `fractalpus status` with plain ASCII `-`.
+- **`BH-16A` `SendMessage` HTTP 404 Recovery (`#9569`, `#9582`):** Eliminated silent inbox drop on `SendMessage` HTTP 404 responses.
+
+### Added & Accelerated — `BH-9` (3/3), `BH-12C`, `BH-16B` & `BH-17` (3/3)
+- **`BH-9B` & `BH-9C` (`#9528` `#9567`, `#9529` `#9549`):** Fast atomic skills & command registry index cache and zero-copy per-launch `PreDispatchSnapshot` caching (completing **`BH-9` 3/3**).
+- **`BH-12C` Strangler-Fig `peer_reviewer.py` (`#9542`, `#9562`):** Modular decomposition of `scripts/peer_reviewer.py`.
+- **`BH-16B` Lazy MCP `http.server` (`#9570`, `#9576`):** Lazy-loaded `http.server` in `session_multiplexer` and `http_transport`.
+- **`BH-17A`, `BH-17B` & `BH-17C` (`#9573` `#9579`, `#9574` `#9577`, `#9575` `#9580`):** Offline 30-second wow experience (`demo`/`start`), plain-English CLI error recovery hints, and offline `depot doctor` PQC readiness check (**Epic `BH-17` 3/3**).
+
 ## [5.21.78] - 2027-01-02
 
 **Beyond Horizon Wave 1+2 Complete (`BH-1..BH-8`) + P0 Release Gate Cure (`#9505`) + P1 `CL2 #9394` `claude -p` Defect-Zero Cure** (**34/34 consecutive published green micro-releases!**) shipping **26 merged commits** since `v5.21.77`!

@@ -1,4 +1,4 @@
-# Fractalpus (`5.21.78`)
+# Fractalpus (`5.21.79`)
 
 > **Multi-level agent organization OS** (*Octopus fractalis agenticus*). **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust Ghost Hands (`crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
 > **Start here:** Run `/fractalpus <goal>` in any normal Antigravity chat to bootstrap a dedicated `[L0]` project lead, or read [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
@@ -6,7 +6,7 @@
 ## Quickstart & Release Wheel
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.78/fractalpus-5.21.78-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.79/fractalpus-5.21.79-py3-none-any.whl
 # Or latest release / git+https://github.com/josh-p-dev/Fractalpus.git: https://github.com/josh-p-dev/Fractalpus/releases/latest
 # Track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -35,7 +35,7 @@ fractalpus upgrade --all-repos
 - **Dual-Mode Native Blood Core & 3-Layer Anti-Brick Shield:** `fractalpus-native/` (Blood crates with typed `needs`/`fails` effects; live crate count synced below) separates runtime SHA-256 binary dispatch (`scripts/dual_mode_dispatch.py` with fail-closed Python fallback) from cutover Pareto verdict gating (`fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py` `NativeParetoOracle`). Hooks are protected by pure-stdlib Bucket-A rules, `python -I -S -B` isolation canaries (`fractalpus/hook_isolation_canary.py`), and atomic A/B rollback + watchdog (`fractalpus/autopilot/daemon_supervisor.py`).
 - **Shift Budgets & `gear_state`:** Shift limits are `600/800` turns and `3500/4500` steps across live `fractalpus.config.json`, `pcp_rotation_compactions: 2` (`context_first_when_tokens_present: true`). `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
-## 229 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 230 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pass `--all` for legacy top-level command compatibility). Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`, `fractalpus stack-profile` -> `fractalpus init stack-profile`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 
@@ -199,7 +199,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus ui` — launch the local Fractalpus mission control and live telemetry web UI.
 
 <!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:START -->
-### Complete Auto-Generated CLI Command Index (`229` Commands)
+### Complete Auto-Generated CLI Command Index (`230` Commands)
 
 `fractalpus activation-sweeper` · `fractalpus anti-mock-gate` · `fractalpus arch-map` · `fractalpus arch-svg` · `fractalpus architect` · `fractalpus arena` · `fractalpus auction`
 `fractalpus auto-upgrade` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus autopilot-health` · `fractalpus autopilot-ipc`
@@ -230,9 +230,10 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 `fractalpus scorecard` · `fractalpus script` · `fractalpus script-hunt` · `fractalpus shadow-rsi` · `fractalpus shatter` · `fractalpus shift` · `fractalpus ship` · `fractalpus ship-sharded`
 `fractalpus showcase-airlock` · `fractalpus skill-config` · `fractalpus smartscript-compound` · `fractalpus smartscript-heal` · `fractalpus smartscript-native` · `fractalpus smartscripts`
 `fractalpus specialization` · `fractalpus speculative` · `fractalpus stack-profile` · `fractalpus start` · `fractalpus status` · `fractalpus studio` · `fractalpus supervisor-daemon`
-`fractalpus tablets` · `fractalpus team` · `fractalpus telemetry` · `fractalpus top` · `fractalpus topology` · `fractalpus train` · `fractalpus transfer-crucible` · `fractalpus triad-demo`
-`fractalpus truth-check` · `fractalpus ui` · `fractalpus upgrade` · `fractalpus upgrade-chaos` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus verify-falsify` · `fractalpus vitals`
-`fractalpus voi-plan` · `fractalpus watch` · `fractalpus wheel-purity` · `fractalpus wire` · `fractalpus wire-mesh` · `fractalpus witness-audit` · `fractalpus work-market` · `fractalpus worktree`
+`fractalpus swarm-summary` · `fractalpus tablets` · `fractalpus team` · `fractalpus telemetry` · `fractalpus top` · `fractalpus topology` · `fractalpus train` · `fractalpus transfer-crucible`
+`fractalpus triad-demo` · `fractalpus truth-check` · `fractalpus ui` · `fractalpus upgrade` · `fractalpus upgrade-chaos` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus verify-falsify`
+`fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus wheel-purity` · `fractalpus wire` · `fractalpus wire-mesh` · `fractalpus witness-audit` · `fractalpus work-market`
+`fractalpus worktree`
 <!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:END -->
 
 ## 48 Bundled Skills (`skills/*/SKILL.md`)
@@ -247,14 +248,14 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live `v5.21.78` Capabilities & Parity Snapshot
+## Live `v5.21.79` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.21.78` · `229` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `94` scripts · `106` native Blood crates (`fractalpus-native/`) · `12` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.21.79` · `230` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `94` scripts · `107` native Blood crates (`fractalpus-native/`) · `12` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus coupling-based 1-hop sniper fast path.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
-- **`v5.21.78` Highlights (`CHANGELOG.md`):** **P0 `#9505` (`#9527`):** Re-exported `_seed_manifest_payload` from `fractalpus.smartscripts.fleet_ops` and eliminated cold-import lock… · **`BH-2B` Universal BOM-Safe JSON & Atomic Config Writes (`#9477`, `#9499`):** `utf-8-sig` JSON reader and atomic non-wiping config writes. · **`codex_astra` Windows `.cmd`/`.bat` Shim & UTF-8 Stdin Fix (`#9466`, `#9492`):** Wrapped Windows batch shims safely with UTF-8 stdin…
+- **`v5.21.79` Highlights (`CHANGELOG.md`):** **`fractalpus/arena/__init__.py` (`#9578`, `#9581`):** Restored `wheel_subpackage_parity` (`PASS`) in `fractalpus census`. · **Windows CP1252 `0x97` Em-Dash Fix (`#9584`, `#9585`):** Replaced non-ASCII em-dashes in `fractalpus/mission_control/tui.py` Health… · **`BH-16A` `SendMessage` HTTP 404 Recovery (`#9569`, `#9582`):** Eliminated silent inbox drop on `SendMessage` HTTP 404 responses.
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
 

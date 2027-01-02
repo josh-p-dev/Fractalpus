@@ -39,7 +39,7 @@ include-package-data = false
 where = ["."]
 namespaces = true
 include = ["fractalpus", "fractalpus.*"]
-exclude = ["benchmarks*", "tests*", "fractalpus._plugin_root*"]
+exclude = ["benchmarks*", "tests*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

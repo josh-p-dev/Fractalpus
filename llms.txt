@@ -278,7 +278,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus coupling-based 1-hop sniper fast path.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
+- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=127`, `enabled_capabilities_count=15` (verify live receipts via `fractalpus capabilities --verify-live`).
 - **`v5.21.83` Highlights (`CHANGELOG.md`):** **Stripped-`PATH` Hook Auto-Upgrade Cure (`#9904` / `#9956`):** Rewrote chained bare `PATH` commands to quoted absolute paths so staged… · **Onboarding Truth & Wheel-Safe 6-Harness Wiring (`ONB-TRUTH-1 #9975`, `ONB-TRUTH-3 #9979`):** Polished `README.md` copy-paste fence with… · **Main CI Regression Cure (`#9899` / `#9953`):** Resolved 3 main pytest regressions.
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
